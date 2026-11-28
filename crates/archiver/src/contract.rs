@@ -163,7 +163,7 @@ fn capabilities() -> Vec<scalo::deployment::Capability> {
             .maturity("stable")
             .field(FieldSpec::string("destination").required().description("Destination URL; the scheme selects the backend (file:// | s3:// | gs:// | az:// | minio://)."))
             .field(FieldSpec::string("path_template").description("Path template under the routed destination; supported placeholders are {year}, {month}, {day}, {hour}, {minute}, {timestamp} and {seq}."))
-            .field(FieldSpec::enumeration("compression", ["none", "zstd", "lz4", "snappy", "gzip"]).description("Rolled-file compression codec."))
+            .field(FieldSpec::enumeration("compression", dfe_archiver_core::config::COMPRESSION_CODECS).schema_path("compression.codec").description("Rolled-file compression codec."))
             .children(vec![
                 Capability::service("file").description("Local filesystem (file://)."),
                 Capability::service("s3").description("Amazon S3 (s3://)."),

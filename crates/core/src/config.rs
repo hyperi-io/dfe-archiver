@@ -628,6 +628,9 @@ pub const KAFKA_EXPRESSION_FIELDS: [&str; 1] = ["_org_id"];
 /// no topic, so its `_source` is the first folder.
 pub const GRPC_EXPRESSION_FIELDS: [&str; 2] = ["_source", "_org_id"];
 
+/// The `compression.codec` values the config accepts, in the schema, the catalogue and validation.
+pub const COMPRESSION_CODECS: [&str; 5] = ["none", "zstd", "lz4", "snappy", "gzip"];
+
 /// Compression configuration
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(default)]
@@ -635,6 +638,7 @@ pub struct CompressionConfig {
     /// Compression codec: none, zstd (`.zst`), lz4 (LZ4 frame format, `.lz4`),
     /// snappy (snappy framing format, `.sz`), gzip (`.gz`). Each flush appends
     /// one frame or gzip member.
+    #[schemars(extend("enum" = COMPRESSION_CODECS))]
     pub codec: String,
 
     /// Compression level (codec-specific)

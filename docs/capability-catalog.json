@@ -28,7 +28,8 @@
           "lz4",
           "snappy",
           "gzip"
-        ]
+        ],
+        "schema_path": "compression.codec"
       }
     ],
     "children": [

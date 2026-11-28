@@ -7,7 +7,9 @@
 // Copyright:    (c) 2026 HYPERI PTY LIMITED
 
 use dfe_archiver_core::archive::{PATH_TEMPLATE_PLACEHOLDERS, unknown_placeholders};
-use dfe_archiver_core::config::{Config, ENV_PREFIX, TRANSPORT_GRPC, TRANSPORT_KAFKA};
+use dfe_archiver_core::config::{
+    COMPRESSION_CODECS, Config, ENV_PREFIX, TRANSPORT_GRPC, TRANSPORT_KAFKA,
+};
 use dfe_archiver_core::{Error, Result};
 use scalo::config::flat_env::{ApplyFlatEnv, Normalize};
 use std::path::{Path, PathBuf};
@@ -238,11 +240,10 @@ pub fn validate_config(config: &Config) -> Result<()> {
 
     require_gcs_key_json(config)?;
 
-    let valid_codecs = ["none", "zstd", "lz4", "snappy", "gzip"];
-    if !valid_codecs.contains(&config.compression.codec.as_str()) {
+    if !COMPRESSION_CODECS.contains(&config.compression.codec.as_str()) {
         return Err(Error::Config(format!(
             "compression.codec must be one of: {}",
-            valid_codecs.join(", ")
+            COMPRESSION_CODECS.join(", ")
         )));
     }
 

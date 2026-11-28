@@ -11,6 +11,9 @@
 #[global_allocator]
 static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 
+// A build at the x86-64-v3 floor refuses an older CPU with a message instead of SIGILL.
+scalo::require_cpu_floor!();
+
 use clap::{Parser, Subcommand};
 use dfe_archiver::config::{
     ConfigReloader, ReloaderConfig, SharedConfig, config_file, load_config, validate_config,

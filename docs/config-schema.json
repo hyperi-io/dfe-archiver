@@ -833,7 +833,14 @@
         "codec": {
           "description": "Compression codec: none, zstd (`.zst`), lz4 (LZ4 frame format, `.lz4`),\nsnappy (snappy framing format, `.sz`), gzip (`.gz`). Each flush appends\none frame or gzip member.",
           "type": "string",
-          "default": "zstd"
+          "default": "zstd",
+          "enum": [
+            "none",
+            "zstd",
+            "lz4",
+            "snappy",
+            "gzip"
+          ]
         },
         "level": {
           "description": "Compression level (codec-specific)",

@@ -807,6 +807,12 @@ $defs:
           one frame or gzip member.
         type: string
         default: zstd
+        enum:
+        - none
+        - zstd
+        - lz4
+        - snappy
+        - gzip
       level:
         description: Compression level (codec-specific)
         type: integer
