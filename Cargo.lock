@@ -1388,6 +1388,7 @@ dependencies = [
  "compact_str",
  "dashmap",
  "flate2",
+ "grippo",
  "indexmap 2.14.2",
  "jiff 1.0.3",
  "lz4_flex",
@@ -1397,7 +1398,6 @@ dependencies = [
  "serde",
  "serde_json",
  "snap",
- "sonic-rs",
  "tempfile",
  "thiserror",
  "tokio",
@@ -1965,6 +1965,17 @@ checksum = "9bd04d0d9c7079b416b458d2317aea4aa964c81938cb7c20f559758c4f422dc8"
 dependencies = [
  "arraydeque",
  "smallvec",
+]
+
+[[package]]
+name = "grippo"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6fe53392cd07bd47bb2be65c9c27a342327f55dfeeb024f336d07fef571cf9c8"
+dependencies = [
+ "memchr",
+ "thiserror",
+ "wide",
 ]
 
 [[package]]

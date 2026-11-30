@@ -67,7 +67,7 @@ async fn main() {
     let mut tasks = JoinSet::new();
 
     // Three producer tasks split RPS across small/medium/large payloads to
-    // exercise sonic-rs routing paths (when expression mode is configured)
+    // exercise expression routing's field reads (when expression mode is configured)
     // and the zstd compressor over different compressibility profiles.
     let small_rps = cfg.rps * 60 / 100; // 60% small
     let medium_rps = cfg.rps * 30 / 100; // 30% medium
@@ -295,7 +295,7 @@ fn small_payloads(org_cardinality: u32) -> Vec<Vec<u8>> {
 }
 
 fn medium_payloads(org_cardinality: u32) -> Vec<Vec<u8>> {
-    // ~1-2 KB events with nested objects to exercise sonic-rs nested paths
+    // ~1-2 KB events with nested objects to exercise routing's skip over nested values
     // and zstd block-level dictionaries (similar fields -> high compression).
     let mut out = Vec::new();
     for org in 0..org_cardinality {
