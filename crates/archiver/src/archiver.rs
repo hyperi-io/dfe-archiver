@@ -1359,7 +1359,7 @@ impl Archiver {
     fn route_batch(&self, messages: Vec<dfe_archiver_core::KafkaMessage>) -> RoutedBatch {
         // Phase 1a: Parallel route computation. `Router::route` is pure
         // (`&self, &KafkaMessage`) so par_iter is sound. Expression-routed
-        // configs do a sonic-rs JSON parse per message here.
+        // configs read their fields from each message's raw bytes here.
         let route_results: Vec<Option<dfe_archiver_core::routing::Routed>> =
             messages.par_iter().map(|msg| self.route_one(msg)).collect();
 

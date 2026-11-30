@@ -56,7 +56,8 @@ tokio-util = { version = ">=0.7.20, <0.8", features = ["time"] }
 
 serde = { version = ">=1.0.229, <2", features = ["derive"] }
 serde_json = ">=1.0.154, <2"
-sonic-rs = ">=0.5.11, <0.6"
+# Default features off: routing uses `json::Paths` alone, so no regex or serde layer comes in.
+grippo = { version = ">=0.1.0, <0.2", default-features = false, features = ["json-paths"] }
 
 thiserror = ">=2.0.21, <3"
 

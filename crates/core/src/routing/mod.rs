@@ -10,10 +10,16 @@ use crate::config::RoutingConfig;
 use crate::types::KafkaMessage;
 use crate::{Error, Result};
 use compact_str::CompactString;
-use scalo::parse_guard::{MAX_PARSE_DEPTH, json_depth_within};
-use sonic_rs::JsonValueTrait;
+use grippo::json::{Kind, Path, Paths, Slot, Slots, depth_within};
+use scalo::parse_guard::MAX_PARSE_DEPTH;
 use std::borrow::Cow;
+use std::cell::RefCell;
 use tracing::trace;
+
+thread_local! {
+    /// Scratch for [`Paths::read`], reused by every record a thread routes.
+    static SLOTS: RefCell<Slots> = const { RefCell::new(Slots::new()) };
+}
 
 /// The escape byte [`path_segment`] writes before two hex digits.
 const SEGMENT_ESCAPE: u8 = b'=';
@@ -84,13 +90,23 @@ pub struct Routed {
 /// Router for determining archive destination
 pub struct Router {
     config: RoutingConfig,
+    /// The expression fields, one path each in config order, read in one pass.
+    paths: Paths,
 }
 
 impl Router {
     /// Create new router
     #[must_use]
     pub fn new(config: RoutingConfig) -> Self {
-        Self { config }
+        let paths = Paths::new(
+            config
+                .expression_fields
+                .as_deref()
+                .unwrap_or_default()
+                .iter()
+                .map(|field| field_path(field)),
+        );
+        Self { config, paths }
     }
 
     /// The expression fields this router resolves, in the order
@@ -105,8 +121,8 @@ impl Router {
     /// # Errors
     ///
     /// In expression mode, [`Error::TooDeep`] for a payload nested past
-    /// [`MAX_PARSE_DEPTH`], which is never parsed, and [`Error::Routing`] for
-    /// one that is not JSON.
+    /// [`MAX_PARSE_DEPTH`], which is never read, and [`Error::Routing`] for
+    /// one that is not a JSON object or is malformed where a field is read.
     pub fn route(&self, message: &KafkaMessage) -> Result<Routed> {
         match self.config.mode.as_str() {
             "expression" => self.route_by_expression(message),
@@ -136,76 +152,78 @@ impl Router {
 
     /// Route by JSON field expressions
     fn route_by_expression(&self, message: &KafkaMessage) -> Result<Routed> {
-        // sonic-rs recurses per level with no limit, so a deep record would overflow the stack.
-        if !json_depth_within(&message.payload, MAX_PARSE_DEPTH) {
+        // A record nested past the bound every DFE reader shares is refused unread.
+        if !depth_within(&message.payload, MAX_PARSE_DEPTH) {
             return Err(Error::TooDeep {
                 max: MAX_PARSE_DEPTH,
             });
         }
-        // sonic-rs's own message quotes the payload around the failure, and this one is logged.
-        let json: sonic_rs::Value = sonic_rs::from_slice(&message.payload).map_err(|e| {
-            Error::Routing(format!(
-                "invalid JSON: {:?} error at line {}, column {}",
-                e.classify(),
-                e.line(),
-                e.column()
-            ))
-        })?;
 
         let fields = self.expression_fields();
-        let mut segments = Vec::with_capacity(fields.len() + 1);
+        let mut destination = String::new();
         // A record pushed with no routing key has no topic, so no topic folder.
         if !message.topic.is_empty() {
-            segments.push(path_segment(&message.topic).into_owned());
+            destination.push_str(&path_segment(&message.topic));
         }
         let mut fallback_fields = Vec::new();
 
-        for (index, field_path) in fields.iter().enumerate() {
-            let resolved = if let Some(value) =
-                extract_field(&json, field_path).filter(|value| !value.trim().is_empty())
-            {
-                // Record-carried, so attacker-controlled: one encoded segment.
-                if let Cow::Owned(encoded) = path_segment(&value) {
-                    encoded
+        SLOTS.with_borrow_mut(|slots| {
+            let values = self.paths.read(&message.payload, slots);
+            for ((index, field), slot) in fields.iter().enumerate().zip(values.iter()) {
+                let value = segment_text(slot)?.filter(|value| !value.trim().is_empty());
+                let resolved = if let Some(value) = &value {
+                    // Record-carried, so attacker-controlled: one encoded segment.
+                    path_segment(value)
                 } else {
-                    value
+                    fallback_fields.push(index);
+                    Cow::Borrowed(self.config.default_segment.as_str())
+                };
+                trace!(field = %field, value = %resolved, "Expression routing field");
+                if index > 0 || !message.topic.is_empty() {
+                    destination.push('/');
                 }
-            } else {
-                fallback_fields.push(index);
-                self.config.default_segment.clone()
-            };
-            trace!(field = %field_path, value = %resolved, "Expression routing field");
-            segments.push(resolved);
-        }
+                destination.push_str(&resolved);
+            }
+            Ok::<(), Error>(())
+        })?;
 
         Ok(Routed {
-            destination: CompactString::from(segments.join("/")),
+            destination: CompactString::from(destination),
             fallback_fields,
         })
     }
 }
 
-/// Extract field value from JSON using dot notation
-fn extract_field(json: &sonic_rs::Value, path: &str) -> Option<String> {
-    let parts: Vec<&str> = path.split('.').collect();
-    let mut current = json;
-
-    for part in parts {
-        current = current.get(part)?;
+/// A configured field as a path: each `.` steps into an object, and nothing
+/// else in the name is read as syntax.
+fn field_path(field: &str) -> Path {
+    match Path::from_keys(field.split('.')) {
+        Ok(path) => path,
+        Err(_) => unreachable!("invariant: `split` yields at least one key"),
     }
+}
 
-    if let Some(s) = current.as_str() {
-        Some(s.to_string())
-    } else if current.is_number() {
-        if let Some(n) = current.as_i64() {
-            Some(n.to_string())
-        } else if let Some(n) = current.as_u64() {
-            Some(n.to_string())
-        } else {
-            current.as_f64().map(|n| n.to_string())
-        }
-    } else {
-        current.as_bool().map(|b| b.to_string())
+/// The text a found value routes under: a string decoded, a number or boolean
+/// as the record writes it. `None` for a value that names no folder.
+///
+/// # Errors
+///
+/// [`Error::Routing`] for a record that is not a JSON object, or is malformed
+/// where the field was read. The message names neither the record nor its bytes.
+fn segment_text(slot: Slot<'_>) -> Result<Option<Cow<'_, str>>> {
+    match slot {
+        Slot::Found(raw) => Ok(match raw.kind() {
+            Kind::String => raw.to_str(),
+            Kind::Number | Kind::Bool => Some(Cow::Borrowed(raw.text())),
+            Kind::Null | Kind::Object | Kind::Array => None,
+        }),
+        Slot::WrongParentType(0) => Err(Error::Routing(String::from(
+            "the record is not a JSON object",
+        ))),
+        Slot::Malformed => Err(Error::Routing(String::from(
+            "invalid JSON where a routing field is read",
+        ))),
+        Slot::MissingKey | Slot::MissingParent(_) | Slot::WrongParentType(_) => Ok(None),
     }
 }
 
@@ -264,8 +282,11 @@ mod tests {
         });
         for payload in [
             r#"{"_org_id": ""}"#,
+            r#"{"_org_id": " "}"#,
             r#"{"_org_id": "  "}"#,
             r#"{"_org_id": null}"#,
+            r#"{"_org_id": []}"#,
+            r#"{"_org_id": {"id": "acme"}}"#,
         ] {
             let outcome = router
                 .route(&make_message("events", payload))
@@ -330,21 +351,100 @@ mod tests {
             default_segment: "fallback".to_string(),
         };
         let router = Router::new(config);
-        // The routing error is logged, so it names where the parse failed and none of the payload.
+        // The routing error is logged, so it names none of the payload.
         for payload in [
+            "",
             "this is not json",
-            r#"{"_org_id": "acme", "token": "hunter2" oops}"#,
+            r#"["acme"]"#,
+            r#"{"token": "hunter2" oops, "_org_id": "acme"}"#,
+            r#"{"_org_id": "acme"#,
         ] {
             let msg = make_message("events", payload);
-            let error = router
+            let refused = router
                 .route(&msg)
-                .expect_err("non-JSON payload should return Err")
-                .to_string();
-            assert!(error.contains("line 1, column"), "{error}");
+                .expect_err("a record routing cannot read should return Err");
+            assert!(matches!(refused, Error::Routing(_)), "{payload}: {refused}");
+            let error = refused.to_string();
             for fragment in ["not json", "hunter2", "acme", "oops"] {
                 assert!(!error.contains(fragment), "{error}");
             }
         }
+    }
+
+    /// The read stops at the last routing field, so bytes past it are not checked.
+    #[test]
+    fn a_record_malformed_only_past_its_routing_fields_routes_by_them() {
+        let router = router_in("expression");
+        let outcome = router
+            .route(&make_message(
+                "events",
+                r#"{"_org_id": "acme", "token": "hunter2" oops}"#,
+            ))
+            .expect("route");
+        assert_eq!(outcome.destination.as_str(), "events/acme");
+    }
+
+    #[test]
+    fn a_number_or_boolean_routes_under_its_text_as_the_record_writes_it() {
+        let router = router_in("expression");
+        for (payload, destination) in [
+            (r#"{"_org_id":1.50}"#, "events/1.50"),
+            (r#"{"_org_id":42}"#, "events/42"),
+            (r#"{"_org_id":-7}"#, "events/-7"),
+            (r#"{"_org_id":1e3}"#, "events/1e3"),
+            (
+                r#"{"_org_id":123456789012345678901234567890}"#,
+                "events/123456789012345678901234567890",
+            ),
+            (r#"{"_org_id":true}"#, "events/true"),
+        ] {
+            let outcome = router
+                .route(&make_message("events", payload))
+                .expect("route");
+            assert_eq!(outcome.destination.as_str(), destination, "{payload}");
+            assert!(outcome.fallback_fields.is_empty(), "{payload}");
+        }
+    }
+
+    #[test]
+    fn the_first_of_two_equal_keys_wins() {
+        let router = router_in("expression");
+        let outcome = router
+            .route(&make_message("events", r#"{"_org_id":"a","_org_id":"b"}"#))
+            .expect("route");
+        assert_eq!(outcome.destination.as_str(), "events/a");
+    }
+
+    #[test]
+    fn an_escaped_key_or_value_is_read_decoded() {
+        let router = router_in("expression");
+        let outcome = router
+            .route(&make_message("events", r#"{"\u005forg_id":"ac\u006de"}"#))
+            .expect("route");
+        assert_eq!(outcome.destination.as_str(), "events/acme");
+    }
+
+    /// Each `.` in a field steps into an object, so a literal dotted key is not read.
+    #[test]
+    fn a_dotted_field_steps_into_objects_only() {
+        let router = Router::new(RoutingConfig {
+            mode: "expression".to_string(),
+            expression_fields: Some(vec!["tags.event_type".to_string()]),
+            default_segment: "default".to_string(),
+        });
+        let nested = router
+            .route(&make_message("events", r#"{"tags":{"event_type":"auth"}}"#))
+            .expect("route");
+        assert_eq!(nested.destination.as_str(), "events/auth");
+        let dotted = router
+            .route(&make_message("events", r#"{"tags.event_type":"auth"}"#))
+            .expect("route");
+        assert_eq!(dotted.destination.as_str(), "events/default");
+        assert_eq!(dotted.fallback_fields, vec![0]);
+        let scalar = router
+            .route(&make_message("events", r#"{"tags":"auth"}"#))
+            .expect("route");
+        assert_eq!(scalar.destination.as_str(), "events/default");
     }
 
     #[test]
@@ -519,14 +619,6 @@ mod tests {
     /// The stack a Tokio or rayon worker thread gets by default.
     const WORKER_STACK: usize = 2 * 1024 * 1024;
 
-    /// A stack that holds 64 levels of `sonic_rs::Value` parsing, whose frames
-    /// are far larger in a debug build than in release.
-    const BOUND_STACK: usize = if cfg!(debug_assertions) {
-        16 * 1024 * 1024
-    } else {
-        WORKER_STACK
-    };
-
     /// Run `test` on a thread with `stack` bytes of stack, and fail unless it returns.
     fn on_stack(stack: usize, test: impl FnOnce() + Send + 'static) {
         std::thread::Builder::new()
@@ -588,7 +680,7 @@ mod tests {
 
     #[test]
     fn the_bound_is_64_levels() {
-        on_stack(BOUND_STACK, || {
+        on_stack(WORKER_STACK, || {
             let router = router_in("expression");
             // The object around the routing field is the first level.
             let at = format!(r#"{{"_org_id":"acme","n":{}}}"#, nested_array(63));
@@ -605,31 +697,25 @@ mod tests {
         });
     }
 
-    // ---- the depth scan's verdicts, which routing takes from scalo ----
+    // ---- the depth scan's verdicts, which routing takes from grippo ----
 
     #[test]
     fn flat_and_shallow_pass() {
-        assert!(json_depth_within(br"{}", MAX_PARSE_DEPTH));
-        assert!(json_depth_within(
-            br#"{"a":1,"b":[1,2,3]}"#,
-            MAX_PARSE_DEPTH
-        ));
-        assert!(json_depth_within(
-            br#"{"a":{"b":{"c":1}}}"#,
-            MAX_PARSE_DEPTH
-        ));
-        assert!(json_depth_within(b"", MAX_PARSE_DEPTH));
+        assert!(depth_within(br"{}", MAX_PARSE_DEPTH));
+        assert!(depth_within(br#"{"a":1,"b":[1,2,3]}"#, MAX_PARSE_DEPTH));
+        assert!(depth_within(br#"{"a":{"b":{"c":1}}}"#, MAX_PARSE_DEPTH));
+        assert!(depth_within(b"", MAX_PARSE_DEPTH));
     }
 
     #[test]
     fn exactly_at_the_bound_passes_and_one_over_fails() {
-        assert!(json_depth_within(nested_array(3).as_bytes(), 3));
-        assert!(!json_depth_within(nested_array(4).as_bytes(), 3));
-        assert!(json_depth_within(
+        assert!(depth_within(nested_array(3).as_bytes(), 3));
+        assert!(!depth_within(nested_array(4).as_bytes(), 3));
+        assert!(depth_within(
             nested_object(MAX_PARSE_DEPTH).as_bytes(),
             MAX_PARSE_DEPTH
         ));
-        assert!(!json_depth_within(
+        assert!(!depth_within(
             nested_object(MAX_PARSE_DEPTH + 1).as_bytes(),
             MAX_PARSE_DEPTH
         ));
@@ -638,34 +724,34 @@ mod tests {
     #[test]
     fn sibling_containers_do_not_add_up() {
         let wide = format!("[{}]", vec!["[[1]]"; 1000].join(","));
-        assert!(json_depth_within(wide.as_bytes(), 3));
+        assert!(depth_within(wide.as_bytes(), 3));
     }
 
     #[test]
     fn brackets_inside_strings_do_not_count() {
-        assert!(json_depth_within(br#"{"k":"{{{{{{{{[[[[["}"#, 2));
+        assert!(depth_within(br#"{"k":"{{{{{{{{[[[[["}"#, 2));
     }
 
     #[test]
     fn an_escaped_quote_keeps_the_string_open() {
-        assert!(json_depth_within(br#"{"k":"a\"{{{{{"}"#, 2));
+        assert!(depth_within(br#"{"k":"a\"{{{{{"}"#, 2));
     }
 
     #[test]
     fn an_escaped_backslash_closes_the_string() {
         // `\\` is one literal backslash, so the quote after it ends the string
         // and the brackets that follow are structure.
-        assert!(!json_depth_within(br#"["\\"[[[1]]]]"#, 3));
+        assert!(!depth_within(br#"["\\"[[[1]]]]"#, 3));
     }
 
     #[test]
     fn pathological_depth_is_refused() {
         for depth in [5_000, 20_000, 100_000] {
-            assert!(!json_depth_within(
+            assert!(!depth_within(
                 nested_array(depth).as_bytes(),
                 MAX_PARSE_DEPTH
             ));
-            assert!(!json_depth_within(
+            assert!(!depth_within(
                 nested_object(depth).as_bytes(),
                 MAX_PARSE_DEPTH
             ));
