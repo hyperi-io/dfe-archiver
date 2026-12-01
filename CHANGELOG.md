@@ -3,6 +3,13 @@
 Rendered by CI and committed back at the end of a release -- do not edit by
 hand. Release notes also appear on the GitHub Releases page, one per tag.
 
+## [1.7.55](https://github.com/hyperi-io/dfe-archiver/compare/v1.7.54...v1.7.55) (2026-12-01)
+
+### What's Changed
+* fix(docs): set the house diagram frontmatter by @catinspace-au in https://github.com/hyperi-io/dfe-archiver/pull/208
+* fix: rebuild on scalo 2.14.48 by @catinspace-au in https://github.com/hyperi-io/dfe-archiver/pull/209
+* fix: rebuild on scalo 2.14.52 by @catinspace-au in https://github.com/hyperi-io/dfe-archiver/pull/210
+
 ## [1.7.54](https://github.com/hyperi-io/dfe-archiver/compare/v1.7.53...v1.7.54) (2026-11-28)
 
 ### What's Changed
