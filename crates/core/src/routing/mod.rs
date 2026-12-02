@@ -10,7 +10,7 @@ use crate::config::RoutingConfig;
 use crate::types::KafkaMessage;
 use crate::{Error, Result};
 use compact_str::CompactString;
-use grippo::json::{Kind, Path, Paths, Slot, Slots, depth_within};
+use scalo::grippo::json::{Kind, Path, Paths, Slot, Slots, depth_within};
 use scalo::parse_guard::MAX_PARSE_DEPTH;
 use std::borrow::Cow;
 use std::cell::RefCell;

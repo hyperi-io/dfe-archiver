@@ -23,13 +23,13 @@ workspace = true
 
 [dependencies]
 # dlq-kafka: the file DLQ is a no-op on the charts' read-only rootfs.
-scalo = { workspace = true, features = ["transport-kafka", "scaling", "dlq", "dlq-kafka", "config-schema"] }
+# grippo-json-paths: routing's json::Paths and depth scan, with no regex or serde layer.
+scalo = { workspace = true, features = ["transport-kafka", "scaling", "dlq", "dlq-kafka", "config-schema", "grippo-json-paths"] }
 
 schemars = { workspace = true }
 
 serde = { workspace = true }
 serde_json = { workspace = true }
-grippo = { workspace = true }
 
 thiserror = { workspace = true }
 
