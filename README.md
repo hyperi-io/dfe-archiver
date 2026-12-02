@@ -50,7 +50,7 @@ Each store takes a block (`archive.s3`, `archive.minio`, `archive.gcs`, `archive
 
 ## Storage Backends
 
-Each destination is one URL plus its store's block. These four load and validate as written, and a test keeps them that way. The file is read as written, so `${VAR}` in it stays a literal string. Set store keys in the environment instead: `DFE_ARCHIVER_S3_ACCESS_KEY_ID` and `DFE_ARCHIVER_S3_SECRET_ACCESS_KEY` for S3, `AZURE_STORAGE_ACCOUNT_KEY` for Azure, or each SDK's credential chain ([docs/internals.md](docs/internals.md#storage-backends)).
+Each destination is one URL plus its store's block. These four load and validate as written, and a test keeps them that way. The file is read as written, so `${VAR}` in it stays a literal string. Set store keys in the environment instead: `DFE_ARCHIVER_S3_ACCESS_KEY_ID` and `DFE_ARCHIVER_S3_SECRET_ACCESS_KEY` for S3, `AZURE_STORAGE_ACCOUNT_KEY` for Azure, or each SDK's credential chain ([docs/storage.md](docs/storage.md#storage-backends)).
 
 ```yaml
 archive:
@@ -83,7 +83,8 @@ archive:
 ## Documentation
 
 - [docs/archiving.md](docs/archiving.md): what a file holds, where it goes, how long it stays and how to restore.
-- [docs/internals.md](docs/internals.md): the pipeline, buffers and writers, rolling, routing, compression and the storage backends.
+- [docs/internals.md](docs/internals.md): the pipeline, buffers and writers, rolling and scaling.
+- [docs/storage.md](docs/storage.md): routing, compression and the storage backends.
 - [docs/delivery.md](docs/delivery.md): at-least-once delivery, the DLQ, shutdown, restart and disk protection.
 - [docs/configuration.md](docs/configuration.md): the config cascade and every environment variable.
 - [docs/metrics.md](docs/metrics.md): every metric the archiver records itself.

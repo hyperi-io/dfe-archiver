@@ -126,7 +126,7 @@ A record refused for good, by the store, the codec or the nesting check, goes to
 | Part | Role | Page |
 |---|---|---|
 | Receive | The Kafka consumer or the Push listener, picked by `transport` | [Two transports, one pipeline](internals.md#two-transports-one-pipeline) |
-| Route | Topic, then routing fields, each segment encoded so it never names another directory | [Routing](internals.md#routing) |
+| Route | Topic, then routing fields, each segment encoded so it never names another directory | [Routing](storage.md#routing) |
 | Buffer | At most 64 hot buffers, a quarter of the memory limit between them | [Buffers and writers](internals.md#buffers-and-writers) |
 | Write | One open file per destination, compressed frames, rolled by size or age | [Files roll by compressed size or age](internals.md#files-roll-by-compressed-size-or-age) |
 | Delivery | Sync or upload, then release. The DLQ, shutdown and disk limits | [delivery.md](delivery.md) |
