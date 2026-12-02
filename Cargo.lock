@@ -1395,7 +1395,6 @@ dependencies = [
  "compact_str",
  "dashmap",
  "flate2",
- "grippo",
  "indexmap 2.14.2",
  "jiff 1.0.3",
  "lz4_flex",
@@ -1977,9 +1976,9 @@ dependencies = [
 
 [[package]]
 name = "grippo"
-version = "0.1.3"
+version = "0.2.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4aa740b6e57b5a8f3c63d60c5c107aa35b94033faf1442f20ce9c4fcc21b0159"
+checksum = "77edb14be0f9235a55ce8c0e65b3013bcd733bab811cf4f4e840d9486b56446c"
 dependencies = [
  "aho-corasick",
  "hmac",
@@ -3797,7 +3796,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b6e4d69d0fa3e7f6f9cf6b53a0e83e4fc99ba3586f65ce166cff30bd13bb4ad2"
 dependencies = [
  "heck",
- "itertools 0.14.0",
+ "itertools 0.15.0",
  "log",
  "multimap",
  "petgraph",
@@ -3818,7 +3817,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1ad9c5423459fa2f729b8d9235fab810aa29628b171467744fc86d21460ad70d"
 dependencies = [
  "anyhow",
- "itertools 0.14.0",
+ "itertools 0.15.0",
  "proc-macro2",
  "quote",
  "syn 2.0.119",
@@ -4507,9 +4506,9 @@ dependencies = [
 
 [[package]]
 name = "scalo"
-version = "2.14.55"
+version = "2.14.63"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "dd6a26b87d778e6dabb7cdde39e02b21db1cb9431bd5c576e76494f69d2c3058"
+checksum = "1511eb1fcddf5cde31eedbd73c44841bace98abc537ce809adda4568fc4623e0"
 dependencies = [
  "arc-swap",
  "axum",
@@ -4548,7 +4547,6 @@ dependencies = [
  "prost-build",
  "prost-types",
  "rdkafka",
- "regex",
  "reqwest",
  "rmpv",
  "rustls",
