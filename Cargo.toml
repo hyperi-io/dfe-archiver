@@ -108,7 +108,9 @@ tokio-test = ">=0.4.6, <0.5"
 test-log = { version = ">=0.2.21, <0.3", features = ["trace"] }
 walkdir = ">=2.5, <3"
 reqwest = ">=0.13.5, <0.14"
-rdkafka = { version = ">=0.40.0, <0.41", features = ["dynamic-linking"] }
+# No linking feature: scalo's transport-kafka picks it per target, and rdkafka-sys
+# fails with two. See scalo-rs docs/deployment/native-deps.md.
+rdkafka = { version = ">=0.40.0, <0.41", default-features = false, features = ["tokio"] }
 # Same major line as the other DFE apps, so the container-hygiene helpers match.
 testcontainers = ">=0.28.0, <0.29"
 # Azure Shared Key signing, to create the blob container object_store cannot.
