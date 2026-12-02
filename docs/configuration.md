@@ -71,7 +71,7 @@ The archiver resolves its config file (`--config`, else `DFE_ARCHIVER_CONFIG`, e
 | `DFE_ARCHIVER_S3_ENDPOINT` | `archive.s3.endpoint` | AWS |
 | `DFE_ARCHIVER_S3_ALLOW_HTTP` | `archive.s3.allow_http` (`true`, `1` or `yes`) | `false` |
 
-The store SDKs read the `AWS_*`, `GOOGLE_*` and `AZURE_*` variables ([internals.md](internals.md#storage-backends)).
+The store SDKs read the `AWS_*`, `GOOGLE_*` and `AZURE_*` variables ([storage.md](storage.md#storage-backends)).
 
 ## scalo runtime variables
 

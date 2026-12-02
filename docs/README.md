@@ -13,7 +13,8 @@
 How dfe-archiver is built, and how to run it.
 
 - [Archiving](archiving.md) -- what a file holds, where it goes, how long it stays and how to restore
-- [How the archiver works](internals.md) -- the pipeline, buffers and writers, rolling, routing, compression and the storage backends
+- [How the archiver works](internals.md) -- the pipeline, buffers and writers, rolling and scaling
+- [Where records land](storage.md) -- routing, compression and the storage backends
 - [Delivery](delivery.md) -- at-least-once delivery, the DLQ, shutdown, restart and disk protection
 - [Configuration reference](configuration.md) -- the config cascade and every environment variable
 - [Metrics reference](metrics.md) -- every metric the archiver records itself
