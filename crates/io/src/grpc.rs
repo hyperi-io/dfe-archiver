@@ -56,7 +56,7 @@ impl PushTransportAdapter {
     ) -> Result<Self> {
         let transport_config = transport_config(config)?;
         info!(
-            listen = ?transport_config.listen,
+            listen = transport_config.listen.as_deref().unwrap_or_default(),
             tls = transport_config.listen_tls.is_some(),
             governed = governor.is_some(),
             "Binding the scalo Push listener"
