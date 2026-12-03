@@ -1234,22 +1234,49 @@ const LOW_PORT_FIRST: u16 = 5100;
 /// How many ports past [`LOW_PORT_FIRST`] are probed.
 const LOW_PORT_SPAN: u16 = 900;
 
+/// Lock files for the ports this process has picked, held until it exits.
+static HELD_PORTS: std::sync::Mutex<Vec<std::fs::File>> = std::sync::Mutex::new(Vec::new());
+
+/// An exclusive lock on `port` that every test process on this host honours,
+/// or `None` when another process holds it.
+fn claim_port(port: u16) -> Option<std::fs::File> {
+    let dir = std::env::temp_dir().join("dfe-archiver-test-ports");
+    std::fs::create_dir_all(&dir).ok()?;
+    let lock = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(dir.join(format!("{port}.lock")))
+        .ok()?;
+    lock.try_lock().ok()?;
+    Some(lock)
+}
+
 /// A host port below 10240, where this host's ephemeral range starts, that
-/// nothing listens on right now.
+/// nothing listens on right now and no other test process on this host picked.
 ///
 /// Docker publishes a random mapping from the ephemeral range, so a container
-/// these tests start is mapped to a fixed port from here instead. The probe
-/// starts at an offset from the process id, so the two test processes nextest
-/// runs at once rarely try the same port first. `taken` skips ports an earlier
-/// attempt found Docker could not bind.
+/// these tests start is mapped to a fixed port from here instead. The bind probe
+/// alone races a second process between the probe and Docker's bind, so the
+/// port is locked first and the lock is held until this process exits. `taken`
+/// skips ports an earlier attempt found Docker could not bind.
 pub fn free_low_port(taken: &[u16]) -> u16 {
     let offset = u16::try_from(std::process::id() % u32::from(LOW_PORT_SPAN)).unwrap_or(0);
-    (0..LOW_PORT_SPAN)
+    let (port, lock) = (0..LOW_PORT_SPAN)
         .map(|step| LOW_PORT_FIRST + (offset + step) % LOW_PORT_SPAN)
-        .find(|port| {
-            !taken.contains(port) && std::net::TcpListener::bind(("0.0.0.0", *port)).is_ok()
+        .filter(|port| !taken.contains(port))
+        .find_map(|port| {
+            let lock = claim_port(port)?;
+            std::net::TcpListener::bind(("0.0.0.0", port))
+                .is_ok()
+                .then_some((port, lock))
         })
-        .expect("a free host port between 5100 and 6000")
+        .expect("a free host port between 5100 and 6000");
+    HELD_PORTS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .push(lock);
+    port
 }
 
 /// How long a container these tests start may take to report it is up.

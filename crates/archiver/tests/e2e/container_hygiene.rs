@@ -97,6 +97,33 @@ fn suite_label_identifies_this_repo() {
     assert_eq!(TEST_SUITE_LABEL.1, "dfe-archiver-integration");
 }
 
+/// Concurrent picks of a fixed low port never hand out the same port twice.
+///
+/// Docker binds the port some time after the pick, so two processes that both
+/// probed it free would both start a container on it and one would fail with
+/// "port is already allocated".
+#[test]
+fn concurrent_low_port_picks_are_all_different() {
+    const PICKERS: usize = 32;
+    let start = std::sync::Arc::new(std::sync::Barrier::new(PICKERS));
+    let pickers: Vec<std::thread::JoinHandle<u16>> = (0..PICKERS)
+        .map(|_| {
+            let start = std::sync::Arc::clone(&start);
+            std::thread::spawn(move || {
+                start.wait();
+                common::free_low_port(&[])
+            })
+        })
+        .collect();
+    let mut ports: Vec<u16> = pickers
+        .into_iter()
+        .map(|picker| picker.join().expect("picker thread"))
+        .collect();
+    ports.sort_unstable();
+    ports.dedup();
+    assert_eq!(ports.len(), PICKERS, "two picks returned the same port");
+}
+
 /// A REAL container carries the name and labels, and is gone afterwards.
 ///
 /// The tests above only exercise `container_name`, which proves the helper
