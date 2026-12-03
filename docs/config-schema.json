@@ -58,6 +58,7 @@
       "$ref": "#/$defs/GrpcConfig",
       "default": {
         "listen": "0.0.0.0:6000",
+        "listen_tls": null,
         "recv_buffer_size": 10000,
         "recv_timeout_ms": 100,
         "max_message_size": 16777216,
@@ -449,6 +450,18 @@
           ],
           "default": "0.0.0.0:6000"
         },
+        "listen_tls": {
+          "description": "TLS for `listen`: scalo's server `tls` section, with its profile,\ncertificate, key, client CAs and `client_auth`. Unset, the listener\nserves plaintext.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ServerTlsConfig"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
         "recv_buffer_size": {
           "description": "Records buffered from incoming RPCs before the sender is held.",
           "type": "integer",
@@ -478,6 +491,112 @@
           }
         }
       }
+    },
+    "ServerTlsConfig": {
+      "description": "The `tls:` section every TLS server reads: a profile, and where its\ncertificate, key and client CA come from.\n\nThe certificate and key each take a `*_file` path or a `*_secret` spec,\nnever both, and the client CA takes `ca_files` or `ca_secret`. A spec is\nanything `scalo::secrets::resolve` reads (`vault:`, `file:`, `aws:`,\n`env:`) and needs the `secrets` feature.\n\n```yaml\ntls:\n  profile: strong\n  cert_file: /etc/tls/tls.crt       # or cert_secret: vault:kv/app/tls:cert\n  key_file: /etc/tls/tls.key        # or key_secret\n  ca_files: /etc/tls/ca.crt         # or a list, or ca_secret\n  client_auth: none                 # none | optional | required\n  reload_interval_secs: 30\n  handshake_timeout_ms: 10000\n```",
+      "type": "object",
+      "properties": {
+        "profile": {
+          "description": "`strong` (default), `commercial` or `cnsa2`.",
+          "$ref": "#/$defs/CryptoProfile",
+          "default": "strong"
+        },
+        "cert_file": {
+          "description": "PEM certificate chain, leaf first.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "cert_secret": {
+          "description": "Secret spec for the PEM certificate chain.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "key_file": {
+          "description": "PEM private key.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "key_secret": {
+          "description": "Secret spec for the PEM private key.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "ca_files": {
+          "description": "PEM CA files client certificates must chain to. One path or a list.",
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            }
+          ],
+          "default": []
+        },
+        "ca_secret": {
+          "description": "Secret spec for the PEM CA bundle.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "client_auth": {
+          "description": "Whether clients are asked for a certificate. Default `none`.",
+          "$ref": "#/$defs/ClientAuth",
+          "default": "none"
+        },
+        "reload_interval_secs": {
+          "description": "How often the sources are re-read, in seconds. `0` turns reload off.\nDefault 30.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0,
+          "default": 30
+        },
+        "handshake_timeout_ms": {
+          "description": "How long a client has to finish its handshake, in milliseconds.\nDefault 10,000.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0,
+          "default": 10000
+        }
+      },
+      "additionalProperties": false
+    },
+    "ClientAuth": {
+      "description": "Whether a server asks clients for a certificate.",
+      "oneOf": [
+        {
+          "description": "No client certificate is asked for.",
+          "type": "string",
+          "const": "none"
+        },
+        {
+          "description": "A client certificate is checked against the CA when one is presented.",
+          "type": "string",
+          "const": "optional"
+        },
+        {
+          "description": "Every client presents a certificate that chains to the CA.",
+          "type": "string",
+          "const": "required"
+        }
+      ]
     },
     "ArchiveConfig": {
       "description": "Archive output configuration",
