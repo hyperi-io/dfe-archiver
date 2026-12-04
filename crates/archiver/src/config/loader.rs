@@ -64,11 +64,10 @@ fn init_cascade(config_file: Option<&str>) {
 /// 3. Config file (YAML), which `config_path` (`--config`) names
 /// 4. Hard-coded defaults
 ///
-/// The app's own sections are read straight from the config file. Sections
-/// scalo owns (`version_check`, `metrics`, `logger`, `self_regulation`,
-/// `scaling`) come from the cascade `init_cascade` sets up, where
-/// the same file is the settings layer and a `<PREFIX>_SECTION__KEY` env var
-/// outranks it.
+/// The file is the settings layer of a cascade, and a `<PREFIX>_SECTION__KEY`
+/// env var outranks it, for the app's own sections and for the ones scalo owns
+/// (`version_check`, `metrics`, `logger`, `self_regulation`, `scaling`), which
+/// read the cascade `init_cascade` sets up.
 ///
 /// # Errors
 ///
@@ -138,12 +137,27 @@ fn refuse_removed_env(prefix: &str) -> Result<()> {
     Ok(())
 }
 
-/// Load configuration from YAML file
+/// Load configuration from a YAML file, read through a cascade over it so a
+/// nested env var reaches the app's own fields.
 fn load_from_file(path: &str) -> Result<Config> {
     let content = std::fs::read_to_string(path)
         .map_err(|e| Error::Config(format!("failed to read config file '{path}': {e}")))?;
 
-    scalo::yaml::from_str(&content, path, scalo::yaml::Profile::Config)
+    // The file parse gives located errors, which the cascade's does not.
+    scalo::yaml::from_str::<Config>(&content, path, scalo::yaml::Profile::Config)
+        .map_err(|e| Error::Config(format!("failed to parse config file: {e}")))?;
+
+    // A cascade per call, as the global one keeps the first file a process loaded.
+    let cascade = scalo::config::Config::new(scalo::config::ConfigOptions {
+        env_prefix: ENV_PREFIX.to_string(),
+        config_paths: vec![PathBuf::from(path)],
+        search_standard_paths: false,
+        load_dotenv: false,
+        ..Default::default()
+    })
+    .map_err(|e| Error::Config(format!("failed to parse config file: {e}")))?;
+    cascade
+        .unmarshal()
         .map_err(|e| Error::Config(format!("failed to parse config file: {e}")))
 }
 
@@ -420,6 +434,31 @@ mod tests {
                 "--config {cli:?}, {CONFIG_ENV} {env:?}"
             );
         }
+    }
+
+    /// A nested env var reaches its field beside a config file, over what the
+    /// file sets and where the file sets nothing.
+    #[test]
+    fn nested_env_reaches_a_field_under_a_config_file() {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let path = dir.path().join("config.yaml");
+        std::fs::write(
+            &path,
+            "transport: grpc\ngrpc:\n  listen: \"0.0.0.0:6000\"\nbuffer:\n  flush_bytes: 4096\n",
+        )
+        .expect("write config");
+
+        let config = temp_env::with_vars(
+            [
+                (format!("{ENV_PREFIX}_GRPC__LISTEN"), Some("127.0.0.1:7001")),
+                (format!("{ENV_PREFIX}_BUFFER__FLUSH_RECORDS"), Some("17")),
+            ],
+            || load_from_file(path.to_str().expect("utf-8 path")),
+        )
+        .expect("config loads");
+        assert_eq!(config.grpc.listen.as_deref(), Some("127.0.0.1:7001"));
+        assert_eq!(config.buffer.flush_records, 17);
+        assert_eq!(config.buffer.flush_bytes, 4096);
     }
 
     /// A key the archiver no longer reads is ignored, so a config file that
