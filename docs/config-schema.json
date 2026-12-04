@@ -34,7 +34,7 @@
         "sasl_username": null,
         "sasl_password": null,
         "tls": {
-          "profile": "strong",
+          "profile": "standard",
           "trust": "native",
           "ca_paths": [],
           "client_cert_path": null,
@@ -245,7 +245,7 @@
           "description": "scalo's client TLS section, read with an `SSL` protocol. A private CA\nis `trust: bundle` with `ca_paths`.",
           "$ref": "#/$defs/ClientTlsConfig",
           "default": {
-            "profile": "strong",
+            "profile": "standard",
             "trust": "native",
             "ca_paths": [],
             "client_cert_path": null,
@@ -303,9 +303,9 @@
       "type": "object",
       "properties": {
         "profile": {
-          "description": "`strong` (default), `commercial` or `cnsa2`. Per-profile settings, such\nas `allow_tls12`, live in the `tls.profiles` cascade section.",
+          "description": "`standard` (default), `cnsa2` or `cnsa2-strict`. Per-profile\nsettings, such as `allow_tls12`, live in the `tls.profiles` cascade\nsection.",
           "$ref": "#/$defs/CryptoProfile",
-          "default": "strong"
+          "default": "standard"
         },
         "trust": {
           "description": "`native` (default), `platform` or `bundle`, as in [`TrustChoice`].",
@@ -368,22 +368,22 @@
       "additionalProperties": false
     },
     "CryptoProfile": {
-      "description": "A named TLS profile. `strong` is the default.",
+      "description": "A named TLS profile. `standard` is the default.",
       "oneOf": [
         {
-          "description": "TLS 1.3 only unless the profile sets `allow_tls12`, AES-256-GCM,\nChaCha20 and AES-128-GCM, hybrid post-quantum key exchange first.",
+          "description": "TLS 1.3, and TLS 1.2 only with `allow_tls12`, AES-256-GCM, hybrid\npost-quantum key exchange first with a classical fallback.",
           "type": "string",
-          "const": "strong"
+          "const": "standard"
         },
         {
-          "description": "TLS 1.3 and 1.2, every ECDHE AEAD suite, hybrid post-quantum key\nexchange first: the cheapest profile that is still current.",
-          "type": "string",
-          "const": "commercial"
-        },
-        {
-          "description": "TLS 1.3 only, AES-256-GCM, ML-KEM-1024 then P-384, ECDSA P-384 and\nML-DSA-87 signatures. The CNSA 2.0 shape.",
+          "description": "TLS 1.3 only, AES-256-GCM, ML-KEM-1024 then SecP384r1MLKEM1024 then\nP-384, ECDSA P-384 and ML-DSA-87 signatures. The CNSA 2.0 shape.",
           "type": "string",
           "const": "cnsa2"
+        },
+        {
+          "description": "TLS 1.3 only, AES-256-GCM, ML-KEM-1024 and ML-DSA-87 signatures, with\nno classical fallback. The CNSA 2.0 TLS 1.3 profile.",
+          "type": "string",
+          "const": "cnsa2-strict"
         }
       ]
     },
@@ -493,13 +493,13 @@
       }
     },
     "ServerTlsConfig": {
-      "description": "The `tls:` section every TLS server reads: a profile, and where its\ncertificate, key and client CA come from.\n\nThe certificate and key each take a `*_file` path or a `*_secret` spec,\nnever both, and the client CA takes `ca_files` or `ca_secret`. A spec is\nanything `scalo::secrets::resolve` reads (`vault:`, `file:`, `aws:`,\n`env:`) and needs the `secrets` feature.\n\n```yaml\ntls:\n  profile: strong\n  cert_file: /etc/tls/tls.crt       # or cert_secret: vault:kv/app/tls:cert\n  key_file: /etc/tls/tls.key        # or key_secret\n  ca_files: /etc/tls/ca.crt         # or a list, or ca_secret\n  client_auth: none                 # none | optional | required\n  reload_interval_secs: 30\n  handshake_timeout_ms: 10000\n```",
+      "description": "The `tls:` section every TLS server reads: a profile, and where its\ncertificate, key and client CA come from.\n\nThe certificate and key each take a `*_file` path or a `*_secret` spec,\nnever both, and the client CA takes `ca_files` or `ca_secret`. A spec is\nanything `scalo::secrets::resolve` reads (`vault:`, `file:`, `aws:`,\n`env:`) and needs the `secrets` feature.\n\n```yaml\ntls:\n  profile: standard\n  cert_file: /etc/tls/tls.crt       # or cert_secret: vault:kv/app/tls:cert\n  key_file: /etc/tls/tls.key        # or key_secret\n  ca_files: /etc/tls/ca.crt         # or a list, or ca_secret\n  client_auth: none                 # none | optional | required\n  reload_interval_secs: 30\n  handshake_timeout_ms: 10000\n```",
       "type": "object",
       "properties": {
         "profile": {
-          "description": "`strong` (default), `commercial` or `cnsa2`.",
+          "description": "`standard` (default), `cnsa2` or `cnsa2-strict`.",
           "$ref": "#/$defs/CryptoProfile",
-          "default": "strong"
+          "default": "standard"
         },
         "cert_file": {
           "description": "PEM certificate chain, leaf first.",
