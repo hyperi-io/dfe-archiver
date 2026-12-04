@@ -54,25 +54,13 @@ impl PushTransportAdapter {
         config: &GrpcConfig,
         governor: Option<&SelfRegulationGovernor>,
     ) -> Result<Self> {
-        let listen = config
-            .listen
-            .as_ref()
-            .ok_or_else(|| Error::Config("grpc.listen is required on transport: grpc".into()))?;
+        let transport_config = transport_config(config)?;
         info!(
-            listen = %listen,
+            listen = transport_config.listen.as_deref().unwrap_or_default(),
+            tls = transport_config.listen_tls.is_some(),
             governed = governor.is_some(),
             "Binding the scalo Push listener"
         );
-
-        let transport_config = TransportGrpcConfig {
-            listen: Some(listen.clone()),
-            // Receive only: the archiver is a terminal stage, it sends nothing on.
-            endpoint: None,
-            recv_buffer_size: config.recv_buffer_size,
-            recv_timeout_ms: config.recv_timeout_ms,
-            max_message_size: config.max_message_size,
-            ..Default::default()
-        };
 
         let builder =
             GrpcTransport::builder(&transport_config).acknowledgements(config.acknowledgements);
@@ -180,6 +168,27 @@ impl PushTransportAdapter {
     }
 }
 
+/// scalo's receive-only transport config for the archiver's `grpc` section.
+///
+/// # Errors
+/// Returns an error when `config.listen` is unset.
+fn transport_config(config: &GrpcConfig) -> Result<TransportGrpcConfig> {
+    let listen = config
+        .listen
+        .as_ref()
+        .ok_or_else(|| Error::Config("grpc.listen is required on transport: grpc".into()))?;
+    Ok(TransportGrpcConfig {
+        listen: Some(listen.clone()),
+        listen_tls: config.listen_tls.clone(),
+        // Receive only: the archiver is a terminal stage, it sends nothing on.
+        endpoint: None,
+        recv_buffer_size: config.recv_buffer_size,
+        recv_timeout_ms: config.recv_timeout_ms,
+        max_message_size: config.max_message_size,
+        ..Default::default()
+    })
+}
+
 /// The guarantee of the unarmed Push listener: best effort, because the
 /// archive sink cannot confirm in time, unless acknowledgements are off.
 fn direct_guarantee(
@@ -212,5 +221,25 @@ mod tests {
             direct_guarantee(AcknowledgementsConfig::new(false)),
             (DeliveryGuarantee::BestEffort, GuaranteeReason::AcksDisabled)
         );
+    }
+
+    /// `grpc.listen_tls` reaches scalo's Push listener beside `listen`.
+    #[test]
+    fn listen_tls_reaches_the_transport_config() {
+        let tls = scalo::tls::ServerTlsConfig {
+            profile: scalo::tls::CryptoProfile::Cnsa2,
+            ..scalo::tls::ServerTlsConfig::from_files("/etc/tls/tls.crt", "/etc/tls/tls.key")
+        };
+        let config = GrpcConfig {
+            listen_tls: Some(tls.clone()),
+            ..GrpcConfig::default()
+        };
+        let transport = transport_config(&config).expect("listen is set");
+        assert_eq!(transport.listen.as_deref(), Some("0.0.0.0:6000"));
+        assert_eq!(transport.listen_tls, Some(tls));
+        assert_eq!(transport.endpoint, None);
+
+        let plaintext = transport_config(&GrpcConfig::default()).expect("listen is set");
+        assert_eq!(plaintext.listen_tls, None);
     }
 }

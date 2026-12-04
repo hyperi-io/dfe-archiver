@@ -699,6 +699,33 @@ mod tests {
 
         validate_config(&config).expect("a direct config with no grpc block is valid");
         assert_eq!(config.grpc.listen.as_deref(), Some("0.0.0.0:6000"));
+        assert_eq!(config.grpc.listen_tls, None, "no section serves plaintext");
+    }
+
+    /// A `grpc.listen_tls` section loads into scalo's server TLS config.
+    #[test]
+    fn test_direct_transport_listen_tls_loads() {
+        use scalo::tls::{ClientAuth, CryptoProfile, ServerTlsConfig};
+
+        let config: Config = scalo::yaml::from_str(
+            "transport: grpc\ngrpc:\n  listen_tls:\n    profile: cnsa2\n    \
+             cert_file: /etc/tls/tls.crt\n    key_file: /etc/tls/tls.key\n    \
+             ca_files: /etc/tls/ca.crt\n    client_auth: required\n",
+            "config.yaml",
+            scalo::yaml::Profile::Config,
+        )
+        .expect("a listen_tls section loads");
+
+        validate_config(&config).expect("a TLS listener config is valid");
+        assert_eq!(
+            config.grpc.listen_tls,
+            Some(ServerTlsConfig {
+                profile: CryptoProfile::Cnsa2,
+                ca_files: vec!["/etc/tls/ca.crt".into()],
+                client_auth: ClientAuth::Required,
+                ..ServerTlsConfig::from_files("/etc/tls/tls.crt", "/etc/tls/tls.key")
+            })
+        );
     }
 
     #[test]

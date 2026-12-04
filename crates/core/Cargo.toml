@@ -24,7 +24,8 @@ workspace = true
 [dependencies]
 # dlq-kafka: the file DLQ is a no-op on the charts' read-only rootfs.
 # grippo-json-paths: routing's json::Paths and depth scan, with no regex or serde layer.
-scalo = { workspace = true, features = ["transport-kafka", "scaling", "dlq", "dlq-kafka", "config-schema", "grippo-json-paths"] }
+# tls: the Push listener's `grpc.listen_tls` section.
+scalo = { workspace = true, features = ["transport-kafka", "scaling", "dlq", "dlq-kafka", "config-schema", "grippo-json-paths", "tls"] }
 
 schemars = { workspace = true }
 
