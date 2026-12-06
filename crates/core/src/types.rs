@@ -8,6 +8,7 @@
 
 use compact_str::CompactString;
 use scalo::transport::KafkaToken;
+use scalo::transport::kafka::KafkaAssignment;
 use std::sync::Arc;
 
 /// Message received from Kafka
@@ -130,56 +131,88 @@ impl From<&KafkaMessage> for KafkaOffset {
     }
 }
 
-/// The offsets of one partition inside an [`OffsetSet`].
+/// The offsets one partition read under one assignment, inside an
+/// [`OffsetSet`].
 #[derive(Debug)]
-struct PartitionOffsets {
+struct PartitionOffsets<A> {
     topic: Arc<str>,
     partition: i32,
+    assignment: A,
     offsets: Vec<i64>,
 }
 
-impl PartitionOffsets {
-    fn holds(&self, token: &KafkaToken) -> bool {
-        self.partition == token.partition
-            && (Arc::ptr_eq(&self.topic, &token.topic) || *self.topic == *token.topic)
+impl<A: Copy + Eq> PartitionOffsets<A> {
+    fn holds(&self, topic: &Arc<str>, partition: i32, assignment: A) -> bool {
+        self.partition == partition
+            && self.assignment == assignment
+            && (Arc::ptr_eq(&self.topic, topic) || *self.topic == **topic)
     }
 }
 
-/// Offsets grouped by partition, eight bytes each.
+/// Add `offset` to the group of its topic, partition and assignment, trying
+/// the group at `at` first, and return the index of the group it joined.
+fn push_offset<A: Copy + Eq>(
+    groups: &mut Vec<PartitionOffsets<A>>,
+    at: usize,
+    topic: &Arc<str>,
+    partition: i32,
+    assignment: A,
+    offset: i64,
+) -> usize {
+    let at = if groups
+        .get(at)
+        .is_some_and(|group| group.holds(topic, partition, assignment))
+    {
+        at
+    } else {
+        groups
+            .iter()
+            .position(|group| group.holds(topic, partition, assignment))
+            .unwrap_or_else(|| {
+                groups.push(PartitionOffsets {
+                    topic: Arc::clone(topic),
+                    partition,
+                    assignment,
+                    offsets: Vec::new(),
+                });
+                groups.len() - 1
+            })
+    };
+    if let Some(group) = groups.get_mut(at) {
+        group.offsets.push(offset);
+    }
+    at
+}
+
+/// Offsets grouped by partition and the assignment that read them, eight
+/// bytes each.
 ///
 /// An open archive file holds the offset of every record in it until the file
-/// completes, up to a roll interval of intake, so the topic and partition are
-/// stored once per partition rather than per record.
+/// completes, up to a roll interval of intake, so the topic, partition and
+/// assignment are stored once per group rather than per record. A partition
+/// read under two assignments keeps two groups, so each rebuilt token keeps
+/// the assignment `recv` stamped.
 #[derive(Debug, Default)]
 pub struct OffsetSet {
-    partitions: Vec<PartitionOffsets>,
+    partitions: Vec<PartitionOffsets<KafkaAssignment>>,
 }
 
 impl OffsetSet {
     /// Add `offsets`, in any order.
     pub fn extend(&mut self, offsets: impl IntoIterator<Item = KafkaOffset>) {
-        // Records arrive in runs from one partition, so the last one matched
+        // Records arrive in runs from one partition, so the last group matched
         // is tried before the others are searched.
         let mut at = 0;
         for offset in offsets {
             let token = offset.into_token();
-            if !self.partitions.get(at).is_some_and(|p| p.holds(&token)) {
-                at = self
-                    .partitions
-                    .iter()
-                    .position(|p| p.holds(&token))
-                    .unwrap_or_else(|| {
-                        self.partitions.push(PartitionOffsets {
-                            topic: Arc::clone(&token.topic),
-                            partition: token.partition,
-                            offsets: Vec::new(),
-                        });
-                        self.partitions.len() - 1
-                    });
-            }
-            if let Some(held) = self.partitions.get_mut(at) {
-                held.offsets.push(token.offset);
-            }
+            at = push_offset(
+                &mut self.partitions,
+                at,
+                &token.topic,
+                token.partition,
+                token.assignment(),
+                token.offset,
+            );
         }
     }
 
@@ -200,16 +233,20 @@ impl OffsetSet {
         self.partitions.iter().all(|p| p.offsets.is_empty())
     }
 
-    /// The commit token of every offset in the set.
+    /// The commit token of every offset in the set, with the assignment that
+    /// read it.
     #[must_use]
     pub fn tokens(&self) -> Vec<KafkaToken> {
         let mut tokens = Vec::with_capacity(self.len());
         for held in &self.partitions {
-            tokens.extend(
-                held.offsets.iter().map(|&offset| {
-                    KafkaToken::new(Arc::clone(&held.topic), held.partition, offset)
-                }),
-            );
+            tokens.extend(held.offsets.iter().map(|&offset| {
+                KafkaToken::with_assignment(
+                    Arc::clone(&held.topic),
+                    held.partition,
+                    offset,
+                    held.assignment,
+                )
+            }));
         }
         tokens
     }
@@ -299,6 +336,48 @@ mod tests {
                 ("other".to_string(), 0, 5),
             ]
         );
+    }
+
+    /// Each token comes back with the assignment of the token `recv` handed
+    /// out.
+    #[test]
+    fn an_offset_set_returns_the_assignments_recv_handed_out() {
+        let handed_out: Vec<KafkaToken> = [10, 11, 12]
+            .into_iter()
+            .map(|at| KafkaToken::new(Arc::from("events"), 0, at))
+            .collect();
+        let mut set = OffsetSet::default();
+        set.extend(handed_out.iter().cloned().map(KafkaOffset::new));
+        let mut settled = OffsetSet::default();
+        settled.append(&mut set);
+
+        let released = settled.tokens();
+        assert_eq!(released, handed_out);
+        for (released, handed_out) in released.iter().zip(&handed_out) {
+            assert_eq!(
+                released.assignment(),
+                handed_out.assignment(),
+                "offset {} was released under another assignment",
+                handed_out.offset
+            );
+        }
+    }
+
+    /// A partition read again under a second assignment keeps a group for
+    /// each, so no offset is released under the other one's assignment.
+    #[test]
+    fn a_partition_held_under_two_assignments_keeps_both() {
+        let topic: Arc<str> = Arc::from("events");
+        let mut groups: Vec<PartitionOffsets<u8>> = Vec::new();
+        let mut at = 0;
+        for (assignment, offset) in [(1, 10), (1, 11), (2, 10), (2, 11), (1, 12)] {
+            at = push_offset(&mut groups, at, &topic, 0, assignment, offset);
+        }
+        let held: Vec<(u8, Vec<i64>)> = groups
+            .iter()
+            .map(|group| (group.assignment, group.offsets.clone()))
+            .collect();
+        assert_eq!(held, vec![(1, vec![10, 11, 12]), (2, vec![10, 11])]);
     }
 
     /// Appending moves the offsets, so a settled file cannot be released twice.

@@ -3808,7 +3808,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b6e4d69d0fa3e7f6f9cf6b53a0e83e4fc99ba3586f65ce166cff30bd13bb4ad2"
 dependencies = [
  "heck",
- "itertools 0.14.0",
+ "itertools 0.15.0",
  "log",
  "multimap",
  "petgraph",
@@ -3829,7 +3829,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1ad9c5423459fa2f729b8d9235fab810aa29628b171467744fc86d21460ad70d"
 dependencies = [
  "anyhow",
- "itertools 0.14.0",
+ "itertools 0.15.0",
  "proc-macro2",
  "quote",
  "syn 2.0.119",
@@ -4518,9 +4518,9 @@ dependencies = [
 
 [[package]]
 name = "scalo"
-version = "2.14.68"
+version = "2.14.71"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9cc3dbad5ed67067f723b85647afa868237e603fa09dc38e5f2d59cbf1e12ba8"
+checksum = "d307a4e57fbd24e46467d42d0e7eca3ee81dd781d989516396ef7e800b42a230"
 dependencies = [
  "arc-swap",
  "axum",
@@ -4594,6 +4594,7 @@ dependencies = [
  "uuid",
  "windows",
  "windows-registry 0.100.0",
+ "zeroize",
  "zstd",
 ]
 
