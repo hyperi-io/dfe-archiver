@@ -45,8 +45,8 @@ cast_precision_loss = "allow"
 dfe-archiver-core = { path = "crates/core" }
 dfe-archiver-io = { path = "crates/io" }
 
-# The floor moves with `release.helm.library` in .hyperi-ci.yaml.
-scalo = { version = ">=2.14.63, <3" }
+# The grippo 0.4.0 branch of scalo, whose manifest has the 0.0.0 placeholder a `[patch]` can't match.
+scalo = { git = "https://github.com/hyperi-io/scalo-rs", rev = "0e15a94fee8574e1b3cb78bfebf4cb22a7091791" }
 
 # Config-schema derivation. Same range as scalo so cargo unifies to one schemars.
 schemars = { version = ">=1.2.3, <2", default-features = false, features = ["std", "derive", "preserve_order"] }
