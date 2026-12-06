@@ -123,7 +123,7 @@ impl ServiceApp for App {
                 roll_interval_secs,
                 bytes_per_held_record = HELD_OFFSET_BYTES,
                 held_bytes_at_10k_records_per_sec = roll_interval_secs * 10_000 * HELD_OFFSET_BYTES,
-                "archive.roll_interval_secs holds every record's offset in memory until its file completes, about 64 bytes a record, so memory grows with intake times the interval"
+                "archive.roll_interval_secs holds every record's offset in memory until its file completes, about 32 bytes a record, so memory grows with intake times the interval"
             );
         }
         debug!(
