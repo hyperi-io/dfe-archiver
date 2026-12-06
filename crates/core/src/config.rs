@@ -159,8 +159,8 @@ pub const DEFAULT_ROLL_INTERVAL_SECS: u64 = 3600;
 pub const HELD_OFFSETS_ROLL_WARN_SECS: u64 = 900;
 
 /// Approximate memory each held record costs: scalo's offset tracking plus the
-/// archive writer's own copy.
-pub const HELD_OFFSET_BYTES: u64 = 32;
+/// archive writer's copy of its commit token.
+pub const HELD_OFFSET_BYTES: u64 = 64;
 
 impl Config {
     /// Whether records arrive on the Push listener rather than a broker.
@@ -420,7 +420,7 @@ pub struct ArchiveConfig {
     /// Rolling trigger: interval in seconds. Unset, it is 300 while the Kafka
     /// consumer holds offsets (`transport: kafka` with
     /// `kafka.acknowledgements.enabled`, the default) or on `transport: grpc`,
-    /// and 3600 otherwise. Every record in an open file keeps about 32 bytes
+    /// and 3600 otherwise. Every record in an open file keeps about 64 bytes
     /// of held offset in memory until the file completes, and on `grpc` a kill
     /// loses what the open files hold. A configured value always wins, and
     /// one above 900 with offsets held logs a warning at startup.

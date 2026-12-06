@@ -130,88 +130,44 @@ impl From<&KafkaMessage> for KafkaOffset {
     }
 }
 
-/// The offsets of one partition inside an [`OffsetSet`].
-#[derive(Debug)]
-struct PartitionOffsets {
-    topic: Arc<str>,
-    partition: i32,
-    offsets: Vec<i64>,
-}
-
-impl PartitionOffsets {
-    fn holds(&self, token: &KafkaToken) -> bool {
-        self.partition == token.partition
-            && (Arc::ptr_eq(&self.topic, &token.topic) || *self.topic == *token.topic)
-    }
-}
-
-/// Offsets grouped by partition, eight bytes each.
+/// The commit tokens of the records an archive file holds, as `recv` handed
+/// them out.
 ///
-/// An open archive file holds the offset of every record in it until the file
-/// completes, up to a roll interval of intake, so the topic and partition are
-/// stored once per partition rather than per record.
+/// Each token records the partition assignment that read its record. One
+/// rebuilt from the offset could release a copy read again after a rebalance.
 #[derive(Debug, Default)]
 pub struct OffsetSet {
-    partitions: Vec<PartitionOffsets>,
+    tokens: Vec<KafkaToken>,
 }
 
 impl OffsetSet {
     /// Add `offsets`, in any order.
     pub fn extend(&mut self, offsets: impl IntoIterator<Item = KafkaOffset>) {
-        // Records arrive in runs from one partition, so the last one matched
-        // is tried before the others are searched.
-        let mut at = 0;
-        for offset in offsets {
-            let token = offset.into_token();
-            if !self.partitions.get(at).is_some_and(|p| p.holds(&token)) {
-                at = self
-                    .partitions
-                    .iter()
-                    .position(|p| p.holds(&token))
-                    .unwrap_or_else(|| {
-                        self.partitions.push(PartitionOffsets {
-                            topic: Arc::clone(&token.topic),
-                            partition: token.partition,
-                            offsets: Vec::new(),
-                        });
-                        self.partitions.len() - 1
-                    });
-            }
-            if let Some(held) = self.partitions.get_mut(at) {
-                held.offsets.push(token.offset);
-            }
-        }
+        self.tokens
+            .extend(offsets.into_iter().map(KafkaOffset::into_token));
     }
 
     /// Move every offset of `other` into this set.
     pub fn append(&mut self, other: &mut Self) {
-        self.partitions.append(&mut other.partitions);
+        self.tokens.append(&mut other.tokens);
     }
 
     /// How many offsets the set holds.
     #[must_use]
     pub fn len(&self) -> usize {
-        self.partitions.iter().map(|p| p.offsets.len()).sum()
+        self.tokens.len()
     }
 
     /// Whether the set holds no offset.
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.partitions.iter().all(|p| p.offsets.is_empty())
+        self.tokens.is_empty()
     }
 
     /// The commit token of every offset in the set.
     #[must_use]
     pub fn tokens(&self) -> Vec<KafkaToken> {
-        let mut tokens = Vec::with_capacity(self.len());
-        for held in &self.partitions {
-            tokens.extend(
-                held.offsets.iter().map(|&offset| {
-                    KafkaToken::new(Arc::clone(&held.topic), held.partition, offset)
-                }),
-            );
-        }
-        tokens
+        self.tokens.clone()
     }
 }
 
@@ -299,6 +255,31 @@ mod tests {
                 ("other".to_string(), 0, 5),
             ]
         );
+    }
+
+    /// Each token comes back as `recv` handed it out, never rebuilt from its
+    /// offset: every topic below is its own allocation, so a rebuilt token
+    /// would share the first one's.
+    #[test]
+    fn an_offset_set_returns_the_tokens_recv_handed_out() {
+        let handed_out: Vec<KafkaToken> = [10, 11, 12]
+            .into_iter()
+            .map(|at| KafkaToken::new(Arc::from("events"), 0, at))
+            .collect();
+        let mut set = OffsetSet::default();
+        set.extend(handed_out.iter().cloned().map(KafkaOffset::new));
+        let mut settled = OffsetSet::default();
+        settled.append(&mut set);
+
+        let released = settled.tokens();
+        assert_eq!(released, handed_out);
+        for (released, handed_out) in released.iter().zip(&handed_out) {
+            assert!(
+                Arc::ptr_eq(&released.topic, &handed_out.topic),
+                "offset {} was released with a rebuilt token",
+                handed_out.offset
+            );
+        }
     }
 
     /// Appending moves the offsets, so a settled file cannot be released twice.

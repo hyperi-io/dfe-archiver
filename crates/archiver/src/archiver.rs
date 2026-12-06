@@ -2516,10 +2516,10 @@ mod tests {
     use std::time::Duration;
     use tokio_util::sync::CancellationToken;
 
-    /// Held offsets may take a quarter of the memory limit, at 32 bytes each.
+    /// Held offsets may take a quarter of the memory limit, at 64 bytes each.
     #[test]
-    fn the_held_record_cap_is_a_quarter_of_memory_at_32_bytes_a_record() {
-        assert_eq!(held_record_cap(1024 * 1024 * 1024), 8 * 1024 * 1024);
+    fn the_held_record_cap_is_a_quarter_of_memory_at_64_bytes_a_record() {
+        assert_eq!(held_record_cap(1024 * 1024 * 1024), 4 * 1024 * 1024);
         assert_eq!(held_record_cap(0), 1, "a zero limit still caps");
     }
 
