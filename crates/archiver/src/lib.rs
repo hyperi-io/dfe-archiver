@@ -33,7 +33,8 @@ pub use dfe_archiver_core::config::{
 };
 
 /// The archiver's version-check defaults: the releases endpoint the check
-/// targets, with scalo's own defaults for everything else.
+/// targets and the `releases` TLS exception its public CA chain needs on
+/// `cnsa2`, with scalo's own defaults for everything else.
 ///
 /// Sits UNDER the config cascade, so any `version_check.*` key a deployment
 /// sets wins -- `enabled: false` in the config file, or the
@@ -44,6 +45,16 @@ pub use dfe_archiver_core::config::{
 pub fn version_check_defaults() -> scalo::version_check::VersionCheckConfig {
     scalo::version_check::VersionCheckConfig {
         api_url: "https://releases.hyperi.io/api/v1/check".into(),
+        tls: scalo::tls::ClientTlsConfig {
+            exception: Some(
+                scalo::tls::TlsException::new(
+                    "releases",
+                    "the releases endpoint serves a public CA chain on ECDSA P-256",
+                )
+                .signatures(["public_pki"]),
+            ),
+            ..Default::default()
+        },
         ..Default::default()
     }
 }

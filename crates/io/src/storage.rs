@@ -20,7 +20,7 @@ use object_store::{
     ClientConfigKey, ClientOptions, MultipartUpload, ObjectStore, ObjectStoreExt, PutPayload,
 };
 use scalo::config::sensitive::SensitiveString;
-use scalo::tls::ClientTlsConfig;
+use scalo::tls::{ClientTls, ClientTlsConfig, TlsError, TlsException};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -704,16 +704,17 @@ impl ObjectStoreBackend {
             setting_on(client(ClientConfigKey::AllowHttp))
                 .then_some("s3.allow_http or AWS_ALLOW_HTTP"),
         )?;
-        if let Some(endpoint) = builder.get_config_value(&AmazonS3ConfigKey::Endpoint) {
+        let endpoint = builder.get_config_value(&AmazonS3ConfigKey::Endpoint);
+        if let Some(endpoint) = &endpoint {
             transport.check_endpoint(
                 "s3",
                 "s3.endpoint or AWS_ENDPOINT",
-                Some(&endpoint),
+                Some(endpoint),
                 scalo::env::is_production(),
             )?;
         }
         let store = builder
-            .with_http_connector(transport.connector("s3")?)
+            .with_http_connector(transport.connector("s3", s3_public_cloud(endpoint.as_deref()))?)
             .build()
             .map_err(|e| Error::storage_with("failed to create S3 client", e))?;
 
@@ -765,7 +766,7 @@ impl ObjectStoreBackend {
             .with_secret_access_key(config.secret_key.expose())
             .with_region("us-east-1") // MinIO doesn't care but object_store requires it
             .with_allow_http(!config.use_ssl)
-            .with_http_connector(transport.connector("minio")?);
+            .with_http_connector(transport.connector("minio", None)?);
 
         let store = builder
             .build()
@@ -813,7 +814,7 @@ impl ObjectStoreBackend {
             setting_on(client(ClientConfigKey::AllowHttp)).then_some("GOOGLE_ALLOW_HTTP"),
         )?;
         let store = builder
-            .with_http_connector(transport.connector("gcs")?)
+            .with_http_connector(transport.connector("gcs", Some(gcs_public_cloud()))?)
             .build()
             .map_err(|e| Error::storage_with("failed to create GCS client", e))?;
 
@@ -865,8 +866,14 @@ impl ObjectStoreBackend {
             transport.check_endpoint("azure", "azure.use_emulator", None, is_production)?;
         }
 
+        let public_cloud = azure_public_cloud(
+            builder
+                .get_config_value(&AzureConfigKey::Endpoint)
+                .as_deref(),
+            setting_on(builder.get_config_value(&AzureConfigKey::UseEmulator)),
+        );
         let store = builder
-            .with_http_connector(transport.connector("azure")?)
+            .with_http_connector(transport.connector("azure", public_cloud)?)
             .build()
             .map_err(|e| Error::storage_with("failed to create Azure client", e))?;
 
@@ -969,8 +976,13 @@ impl From<&ArchiveConfig> for StoreTransport {
 }
 
 impl StoreTransport {
-    /// The connector every client of `backend` is built through.
-    fn connector(&self, backend: &str) -> Result<ProfileConnector> {
+    /// The connector every client of `backend` is built through, on
+    /// [`client_tls`](Self::client_tls).
+    fn connector(
+        &self,
+        backend: &str,
+        public_cloud: Option<TlsException>,
+    ) -> Result<ProfileConnector> {
         if self.tls.server_name.is_some() {
             return Err(Error::Config(
                 "archive.tls.server_name is not taken: the store endpoint's host is the name checked"
@@ -978,12 +990,28 @@ impl StoreTransport {
             ));
         }
         let tls = self
-            .tls
-            .client_tls()
+            .client_tls(backend, public_cloud)
             .and_then(|tls| scalo::tls::build_client_tls(&tls))
             .map_err(|e| Error::Config(format!("archive.tls: {e}")))?;
         info!(backend, profile = %self.tls.profile, "Object store client TLS profile");
         Ok(ProfileConnector { tls })
+    }
+
+    /// `archive.tls` for `backend`, taking `public_cloud` as its exception when
+    /// the section names none and its profile takes one.
+    fn client_tls(
+        &self,
+        backend: &str,
+        public_cloud: Option<TlsException>,
+    ) -> std::result::Result<ClientTls, TlsError> {
+        let mut tls = self.tls.client_tls()?;
+        if let Some(exception) = public_cloud
+            && tls.exception.is_none()
+            && tls.profile.takes_exceptions()
+        {
+            tls = tls.with_exception(exception);
+        }
+        Ok(tls.with_connection(backend))
     }
 
     /// Refuse a plain `http://` `endpoint` off loopback at `setting` when
@@ -1008,6 +1036,59 @@ impl StoreTransport {
              set archive.allow_insecure_transport to opt in"
         )))
     }
+}
+
+/// `signatures: public_pki` alone, for a store on a public cloud's own
+/// endpoint, which presents a public CA chain `cnsa2` can't verify.
+fn public_pki(name: &str, reason: &str) -> TlsException {
+    TlsException::new(name, reason).signatures(["public_pki"])
+}
+
+/// The exception an S3 client takes on AWS's own endpoint: `endpoint` unset,
+/// or a host under `amazonaws.com`.
+fn s3_public_cloud(endpoint: Option<&str>) -> Option<TlsException> {
+    endpoint
+        .is_none_or(|endpoint| host_under(endpoint, "amazonaws.com"))
+        .then(|| {
+            public_pki(
+                "aws-s3",
+                "AWS S3 and STS serve public CA chains signed with RSA",
+            )
+        })
+}
+
+/// The exception a GCS client takes, since it always calls Google's own endpoints.
+fn gcs_public_cloud() -> TlsException {
+    public_pki(
+        "gcs",
+        "Google Cloud Storage and its OAuth endpoint serve public CA chains on ECDSA P-256",
+    )
+}
+
+/// The exception an Azure client takes on Azure's own endpoint: off the
+/// emulator, with `endpoint` unset or a host under `core.windows.net`.
+fn azure_public_cloud(endpoint: Option<&str>, emulator: bool) -> Option<TlsException> {
+    (!emulator && endpoint.is_none_or(|endpoint| host_under(endpoint, "core.windows.net"))).then(
+        || {
+            public_pki(
+                "azure-blob",
+                "Azure Blob Storage and Entra ID serve public CA chains signed with RSA",
+            )
+        },
+    )
+}
+
+/// Whether `endpoint`'s host is `domain` or a name under it.
+fn host_under(endpoint: &str, domain: &str) -> bool {
+    reqwest::Url::parse(endpoint)
+        .ok()
+        .and_then(|url| url.host_str().map(str::to_ascii_lowercase))
+        .is_some_and(|host| {
+            host == domain
+                || host
+                    .strip_suffix(domain)
+                    .is_some_and(|name| name.ends_with('.'))
+        })
 }
 
 /// Whether `endpoint` is a plain `http://` URL whose host is not loopback.
@@ -3439,55 +3520,85 @@ mod tests {
         }
     }
 
-    /// A P-384 CA in a PEM file, and a P-384 leaf for 127.0.0.1 it signed.
-    struct P384Chain {
+    /// A CA in a PEM file, and a leaf for 127.0.0.1 it signed, both on `alg`.
+    struct TestChain {
         ca_file: tempfile::NamedTempFile,
         leaf: rustls::pki_types::CertificateDer<'static>,
         key: rustls::pki_types::PrivateKeyDer<'static>,
     }
 
-    fn p384_chain() -> P384Chain {
-        let ca_key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P384_SHA384).unwrap();
+    fn test_chain(alg: &'static rcgen::SignatureAlgorithm) -> TestChain {
+        let ca_key = rcgen::KeyPair::generate_for(alg).unwrap();
         let mut ca_params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
         ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
         let ca = ca_params.self_signed(&ca_key).unwrap();
         let issuer = rcgen::Issuer::new(ca_params, ca_key);
-        let leaf_key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P384_SHA384).unwrap();
+        let leaf_key = rcgen::KeyPair::generate_for(alg).unwrap();
         let leaf = rcgen::CertificateParams::new(vec!["127.0.0.1".to_string()])
             .unwrap()
             .signed_by(&leaf_key, &issuer)
             .unwrap();
         let mut ca_file = tempfile::NamedTempFile::new().unwrap();
         std::io::Write::write_all(&mut ca_file, ca.pem().as_bytes()).unwrap();
-        P384Chain {
+        TestChain {
             ca_file,
             leaf: leaf.der().clone(),
             key: rustls::pki_types::PrivatePkcs8KeyDer::from(leaf_key.serialize_der()).into(),
         }
     }
 
-    /// An HTTPS server on scalo's `profile` that answers one request with 200,
-    /// returning the group it agreed, or `None` when the handshake failed.
-    fn profile_tls_server(
-        profile: scalo::tls::CryptoProfile,
-        chain: &P384Chain,
+    /// The servers the store client is tried against.
+    #[derive(Debug, Clone, Copy)]
+    enum Server {
+        /// scalo's `cnsa2`, on a P-384 chain.
+        Cnsa2,
+        /// TLS 1.3 on X25519, P-256 and P-384, on a P-256 chain: the groups
+        /// a public cloud store offers, on a chain `cnsa2` can't verify.
+        PublicOnP256,
+    }
+
+    impl Server {
+        /// The server's config, and the CA file a client trusts it by.
+        fn config(self) -> (rustls::ServerConfig, TestChain) {
+            let (provider, versions, chain) = match self {
+                Self::Cnsa2 => {
+                    let settings = scalo::tls::ProfileSettings::new(
+                        scalo::tls::CryptoProfile::Cnsa2,
+                        scalo::tls::KeyShare::default(),
+                    );
+                    let versions = settings.versions();
+                    let chain = test_chain(&rcgen::PKCS_ECDSA_P384_SHA384);
+                    (settings.provider(), versions, chain)
+                }
+                Self::PublicOnP256 => {
+                    use rustls::crypto::aws_lc_rs::kx_group;
+                    let provider = rustls::crypto::CryptoProvider {
+                        kx_groups: vec![kx_group::X25519, kx_group::SECP256R1, kx_group::SECP384R1],
+                        ..rustls::crypto::aws_lc_rs::default_provider()
+                    };
+                    let chain = test_chain(&rcgen::PKCS_ECDSA_P256_SHA256);
+                    (Arc::new(provider), vec![&rustls::version::TLS13], chain)
+                }
+            };
+            let config = rustls::ServerConfig::builder_with_provider(provider)
+                .with_protocol_versions(&versions)
+                .unwrap()
+                .with_no_client_auth()
+                .with_single_cert(vec![chain.leaf.clone()], chain.key.clone_key())
+                .unwrap();
+            (config, chain)
+        }
+    }
+
+    /// An HTTPS server on `tls` that answers one request with 200, returning
+    /// the group it agreed, or `None` when the handshake failed.
+    fn tls_server(
+        tls: rustls::ServerConfig,
     ) -> (
         std::net::SocketAddr,
         std::thread::JoinHandle<Option<rustls::NamedGroup>>,
     ) {
-        let settings = scalo::tls::ProfileSettings::new(
-            profile,
-            &scalo::tls::TlsProfiles::default(),
-            scalo::tls::KeyShare::default(),
-        );
-        let tls = Arc::new(
-            rustls::ServerConfig::builder_with_provider(settings.provider())
-                .with_protocol_versions(settings.versions())
-                .unwrap()
-                .with_no_client_auth()
-                .with_single_cert(vec![chain.leaf.clone()], chain.key.clone_key())
-                .unwrap(),
-        );
+        let tls = Arc::new(tls);
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let server = std::thread::spawn(move || {
@@ -3521,22 +3632,34 @@ mod tests {
         (addr, server)
     }
 
-    /// The store client takes its profile from `archive.tls`: an S3-compatible
-    /// store reached through the backend agrees the group the profile leads with.
+    /// The store client runs `archive.tls`: `cnsa2` agrees ML-KEM-1024 with a
+    /// `cnsa2` store, and reaches a store on a P-256 chain only through an
+    /// exception taking `public_pki`.
     #[tokio::test]
-    async fn the_store_client_handshakes_on_its_configured_profile() {
+    async fn the_store_client_handshakes_on_cnsa2_and_its_exception() {
         let (_dir, staging) = staging();
+        let operator_exception =
+            || public_pki("operator-ca", "the operator's store signs with P-256");
         let cases = [
-            ("standard", "standard", rustls::NamedGroup::X25519MLKEM768),
-            ("cnsa2", "standard", rustls::NamedGroup::MLKEM1024),
-            ("cnsa2", "cnsa2", rustls::NamedGroup::MLKEM1024),
+            (Server::Cnsa2, None, Some(rustls::NamedGroup::MLKEM1024)),
+            (
+                Server::Cnsa2,
+                Some(operator_exception()),
+                Some(rustls::NamedGroup::MLKEM1024),
+            ),
+            (Server::PublicOnP256, None, None),
+            (
+                Server::PublicOnP256,
+                Some(operator_exception()),
+                Some(rustls::NamedGroup::secp384r1),
+            ),
         ];
-        for (client_profile, server_profile, agreed) in cases {
-            let chain = p384_chain();
-            let (addr, server) = profile_tls_server(server_profile.parse().unwrap(), &chain);
+        for (server_kind, exception, agreed) in cases {
+            let (config, chain) = server_kind.config();
+            let (addr, server) = tls_server(config);
             let transport = StoreTransport {
                 tls: ClientTlsConfig {
-                    profile: client_profile.parse().unwrap(),
+                    exception: exception.clone(),
                     trust: scalo::tls::TrustChoice::Bundle,
                     ca_paths: vec![chain.ca_file.path().to_path_buf()],
                     ..ClientTlsConfig::default()
@@ -3570,9 +3693,86 @@ mod tests {
 
             assert_eq!(
                 server_saw,
-                Some(agreed),
-                "{client_profile} -> {server_profile}"
+                agreed,
+                "{server_kind:?}, exception {:?}",
+                exception.as_ref().map(TlsException::name)
             );
+        }
+    }
+
+    /// The public cloud exceptions reach a store on that cloud's own endpoint
+    /// alone, and never one `archive.tls` already widens or holds to
+    /// `cnsa2-strict`.
+    #[test]
+    fn a_public_cloud_exception_reaches_only_that_clouds_endpoint() {
+        let name = |exception: Option<TlsException>| exception.map(|e| e.name().to_string());
+        let s3 = [
+            (None, Some("aws-s3")),
+            (Some("https://s3.us-east-1.amazonaws.com"), Some("aws-s3")),
+            (
+                Some("https://bucket.vpce-0a1.s3.us-east-1.vpce.amazonaws.com"),
+                Some("aws-s3"),
+            ),
+            (Some("https://minio.example.internal:9000"), None),
+            (Some("https://notamazonaws.com"), None),
+            (Some("https://amazonaws.com.example.internal"), None),
+        ];
+        for (endpoint, want) in s3 {
+            assert_eq!(
+                name(s3_public_cloud(endpoint)).as_deref(),
+                want,
+                "{endpoint:?}"
+            );
+        }
+        let azure = [
+            (None, false, Some("azure-blob")),
+            (
+                Some("https://account.blob.core.windows.net"),
+                false,
+                Some("azure-blob"),
+            ),
+            (None, true, None),
+            (Some("http://azurite:10000/devstoreaccount1"), false, None),
+            (Some("https://blob.example.internal"), false, None),
+        ];
+        for (endpoint, emulator, want) in azure {
+            assert_eq!(
+                name(azure_public_cloud(endpoint, emulator)).as_deref(),
+                want,
+                "{endpoint:?}, emulator {emulator}"
+            );
+        }
+
+        let transport = |profile: &str, exception: Option<TlsException>| StoreTransport {
+            tls: ClientTlsConfig {
+                profile: profile.parse().unwrap(),
+                exception,
+                ..ClientTlsConfig::default()
+            },
+            allow_insecure_transport: false,
+        };
+        let operator = public_pki("operator-ca", "the operator's store signs with RSA");
+        let cases = [
+            ("cnsa2", None, Some(gcs_public_cloud()), Some("gcs")),
+            ("cnsa2", None, None, None),
+            (
+                "cnsa2",
+                Some(operator.clone()),
+                Some(gcs_public_cloud()),
+                Some("operator-ca"),
+            ),
+            ("cnsa2-strict", None, Some(gcs_public_cloud()), None),
+        ];
+        for (profile, configured, public_cloud, want) in cases {
+            let tls = transport(profile, configured)
+                .client_tls("gcs", public_cloud)
+                .unwrap();
+            assert_eq!(
+                tls.exception.as_ref().map(TlsException::name),
+                want,
+                "{profile}"
+            );
+            assert_eq!(tls.connection.as_deref(), Some("gcs"));
         }
     }
 

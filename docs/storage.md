@@ -66,3 +66,15 @@ A store's block (`archive.s3`, `archive.minio`, `archive.gcs`, `archive.azure`) 
 CI tests GCS listing and deletion on an emulator but no upload, which needs a live bucket ([testing.md](testing.md)).
 
 An S3 endpoint over plain `http://` needs `archive.s3.allow_http: true`, and without it the client rejects every request. With `APP_ENV=production`, a plain `http://` endpoint off loopback (`archive.s3.endpoint` or `AWS_ENDPOINT`, MinIO with `use_ssl: false`, `archive.azure.endpoint`, `archive.azure.use_emulator`) fails startup unless `archive.allow_insecure_transport: true`. `archive.tls` is scalo's client TLS section and reaches every store client, so `archive.tls.ca_paths` adds a private CA to the OS roots. A client that permits plain HTTP warns at startup, and one told to skip certificate checks (`AWS_ALLOW_INVALID_CERTIFICATES` and its Google and Azure twins) does not start in production. Keys from a Secret go in as environment variables ([configuration.md](configuration.md#environment-variables)).
+
+## Store TLS
+
+`archive.tls.profile` is `cnsa2` (default) or `cnsa2-strict`, and `cnsa2` accepts only ECDSA P-384 and ML-DSA-87 signatures. The public clouds serve public CA chains on RSA or P-256, so a client on a cloud's own endpoint takes an exception with `signatures: public_pki` when `archive.tls.exception` names none:
+
+| Store | Exception | Applies to |
+|---|---|---|
+| S3 | `aws-s3` | no endpoint, or a host under `amazonaws.com` |
+| GCS | `gcs` | every client |
+| Azure | `azure-blob` | no endpoint and no emulator, or a host under `core.windows.net` |
+
+MinIO and any other endpoint run `archive.tls` as written. An `archive.tls.exception` replaces the default on every store, and `cnsa2-strict` takes none. scalo logs the exception in use when the client is built at startup. The exception's keys are scalo's: [exceptions](https://github.com/hyperi-io/scalo-rs/blob/main/docs/tls-profiles.md#exceptions).
