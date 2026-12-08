@@ -37,7 +37,7 @@ On `kafka` an empty `kafka.topics` turns on discovery, re-read every `kafka.topi
 
 `grpc` lets a deployment with no broker still archive. The previous stage pushes each record to the listener on `grpc.listen`, by default `0.0.0.0:6000`, the contract's push port. The listener answers a push once its records are queued, because a record is released when its file completes, long after any sender's deadline. So the archive copy on `grpc` is at-most-once, and `pipeline_delivery_guarantee` reports `best_effort` with reason `sink_cannot_confirm`, or `acks_disabled` under `grpc.acknowledgements.enabled: false`. There is no broker to dead-letter to, so the DLQ is off.
 
-`grpc.listen_tls` serves the listener over TLS. It is scalo's server `tls` section, with `profile`, `cert_file`, `key_file`, `ca_files` and `client_auth` (scalo-rs `docs/api/tls.md`). Unset, the listener serves plaintext.
+`grpc.listen_tls` serves the listener over TLS. It is scalo's server `tls` section, with `profile`, `cert_file`, `key_file`, `ca_files` and `client_auth` (scalo-rs `docs/api/tls.md`). Unset, the listener serves plaintext, which production (`APP_ENV=production`) refuses off loopback unless `grpc.allow_insecure_transport` is `true`.
 
 The binary compiles in scalo's `transport-kafka` and `transport-grpc` alone, and `validate_config` rejects any other `transport`.
 

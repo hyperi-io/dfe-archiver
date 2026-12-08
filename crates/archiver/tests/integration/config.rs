@@ -221,9 +221,10 @@ fn a_dotenv_in_a_parent_directory_is_not_loaded() {
 
 /// Every flat suffix `Config::apply_flat_env` reads, with a value that moves
 /// the setting off its default.
-const FLAT_ENV_CASES: [(&str, &str); 31] = [
+const FLAT_ENV_CASES: [(&str, &str); 32] = [
     ("TRANSPORT", "grpc"),
     ("GRPC_LISTEN", "0.0.0.0:7000"),
+    ("GRPC_ALLOW_INSECURE_TRANSPORT", "true"),
     ("KAFKA_BROKERS", "broker-a:9092,broker-b:9092"),
     ("KAFKA_GROUP_ID", "group-x"),
     ("KAFKA_TOPICS", "topic-a,topic-b"),
