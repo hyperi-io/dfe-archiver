@@ -34,7 +34,7 @@
 #[allow(unused_imports)]
 use crate::common;
 use dfe_archiver::config::ArchiveConfig;
-use dfe_archiver::io::{ObjectStoreBackend, create_backend};
+use dfe_archiver::io::{ObjectStoreBackend, StoreTransport, create_backend};
 use dfe_archiver::storage::StorageBackend;
 
 /// The GCS read, list and delete paths, against a real emulator.
@@ -57,9 +57,14 @@ async fn test_gcs_read_list_and_delete() {
     }
 
     let prefix = format!("test-read-{}", std::process::id());
-    let backend =
-        ObjectStoreBackend::new_gcs(&gcs.config, prefix.clone(), 8 * 1024 * 1024, &staging)
-            .expect("create GCS backend");
+    let backend = ObjectStoreBackend::new_gcs(
+        &gcs.config,
+        &StoreTransport::default(),
+        prefix.clone(),
+        8 * 1024 * 1024,
+        &staging,
+    )
+    .expect("create GCS backend");
 
     // Seed three objects under the prefix and one outside it, so list_prefix has
     // something to exclude as well as something to find.
@@ -170,6 +175,7 @@ async fn test_gcs_basic_operations() {
 
     let backend = ObjectStoreBackend::new_gcs(
         &gcs.config,
+        &StoreTransport::default(),
         "test-basic".to_string(),
         8 * 1024 * 1024,
         &staging,
@@ -207,6 +213,7 @@ async fn test_gcs_multipart_large_file() {
 
     let backend = ObjectStoreBackend::new_gcs(
         &gcs.config,
+        &StoreTransport::default(),
         "test-multipart".to_string(),
         5 * 1024 * 1024,
         &staging,
@@ -282,6 +289,7 @@ async fn test_gcs_archive_roundtrip() {
     // A clean close proves nothing if nothing reads the object back.
     let verify = ObjectStoreBackend::new_gcs(
         &gcs.config,
+        &StoreTransport::default(),
         "test-archive".to_string(),
         8 * 1024 * 1024,
         &staging,
@@ -344,9 +352,14 @@ async fn test_gcs_rolling_by_size() {
     writer.close().await.expect("close");
     common::upload_closed(&mut writer).await;
 
-    let verify_backend =
-        ObjectStoreBackend::new_gcs(&gcs.config, test_prefix.clone(), 8 * 1024 * 1024, &staging)
-            .expect("create verify backend");
+    let verify_backend = ObjectStoreBackend::new_gcs(
+        &gcs.config,
+        &StoreTransport::default(),
+        test_prefix.clone(),
+        8 * 1024 * 1024,
+        &staging,
+    )
+    .expect("create verify backend");
 
     let objects = verify_backend
         .list_prefix("data/", None)

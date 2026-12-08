@@ -96,6 +96,16 @@ properties:
       gcs: null
       azure: null
       minio: null
+      tls:
+        profile: standard
+        trust: native
+        ca_paths: []
+        client_cert_path: null
+        client_key_path: null
+        pin_sha256: []
+        server_name: null
+        key_share: profile
+      allow_insecure_transport: false
   buffer:
     description: Buffer management configuration
     $ref: "#/$defs/BufferConfig"
@@ -683,6 +693,24 @@ $defs:
         - $ref: "#/$defs/MinioConfig"
         - type: "null"
         default: null
+      tls:
+        description: "The object store client's TLS: scalo's profile, trust and CA files."
+        $ref: "#/$defs/ClientTlsConfig"
+        default:
+          profile: standard
+          trust: native
+          ca_paths: []
+          client_cert_path: null
+          client_key_path: null
+          pin_sha256: []
+          server_name: null
+          key_share: profile
+      allow_insecure_transport:
+        description: |-
+          Let a plain `http://` store endpoint off loopback run in production.
+          Default `false`: production refuses it at startup.
+        type: boolean
+        default: false
   S3Config:
     description: S3 configuration. A section with no `bucket` takes the destination URL's.
     type: object

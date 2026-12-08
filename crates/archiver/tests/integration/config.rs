@@ -221,7 +221,7 @@ fn a_dotenv_in_a_parent_directory_is_not_loaded() {
 
 /// Every flat suffix `Config::apply_flat_env` reads, with a value that moves
 /// the setting off its default.
-const FLAT_ENV_CASES: [(&str, &str); 30] = [
+const FLAT_ENV_CASES: [(&str, &str); 31] = [
     ("TRANSPORT", "grpc"),
     ("GRPC_LISTEN", "0.0.0.0:7000"),
     ("KAFKA_BROKERS", "broker-a:9092,broker-b:9092"),
@@ -252,6 +252,7 @@ const FLAT_ENV_CASES: [(&str, &str); 30] = [
     ("S3_SECRET_ACCESS_KEY", "secret-x"),
     ("S3_ENDPOINT", "http://localhost:9000"),
     ("S3_ALLOW_HTTP", "true"),
+    ("ARCHIVE_ALLOW_INSECURE_TRANSPORT", "true"),
 ];
 
 /// Each flat name moves its setting under the contract's prefix.
