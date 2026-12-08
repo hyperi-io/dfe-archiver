@@ -180,6 +180,7 @@ fn transport_config(config: &GrpcConfig) -> Result<TransportGrpcConfig> {
     Ok(TransportGrpcConfig {
         listen: Some(listen.clone()),
         listen_tls: config.listen_tls.clone(),
+        allow_insecure_transport: config.allow_insecure_transport,
         // Receive only: the archiver is a terminal stage, it sends nothing on.
         endpoint: None,
         recv_buffer_size: config.recv_buffer_size,
@@ -241,5 +242,42 @@ mod tests {
 
         let plaintext = transport_config(&GrpcConfig::default()).expect("listen is set");
         assert_eq!(plaintext.listen_tls, None);
+    }
+
+    /// Production refuses a plaintext listener off loopback until
+    /// `grpc.allow_insecure_transport` opts in.
+    #[test]
+    fn a_production_plaintext_listener_binds_only_with_the_opt_in() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("a test runtime");
+        for (allow_insecure_transport, refused) in [(false, true), (true, false)] {
+            let config = GrpcConfig {
+                listen: Some("0.0.0.0:0".to_string()),
+                allow_insecure_transport,
+                ..GrpcConfig::default()
+            };
+            let built = temp_env::with_vars(
+                [
+                    ("APP_ENV", Some("production")),
+                    ("ENVIRONMENT", None),
+                    ("ENV", None),
+                ],
+                || runtime.block_on(PushTransportAdapter::new(&config, None)),
+            );
+            match built {
+                Ok(adapter) => {
+                    assert!(!refused, "a plaintext listener bound in production");
+                    runtime
+                        .block_on(adapter.close())
+                        .expect("close the listener");
+                }
+                Err(e) => {
+                    assert!(refused, "allow_insecure_transport: {e}");
+                    assert!(e.to_string().contains("allow_insecure_transport"), "{e}");
+                }
+            }
+        }
     }
 }

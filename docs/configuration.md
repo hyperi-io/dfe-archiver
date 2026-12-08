@@ -42,6 +42,7 @@ The archiver resolves its config file (`--config`, else `DFE_ARCHIVER_CONFIG`, e
 |---|---|---|
 | `DFE_ARCHIVER_TRANSPORT` | `transport`: `kafka` or `grpc` | `kafka` |
 | `DFE_ARCHIVER_GRPC_LISTEN` | `grpc.listen`, the Push listener's address | `0.0.0.0:6000` |
+| `DFE_ARCHIVER_GRPC_ALLOW_INSECURE_TRANSPORT` | `grpc.allow_insecure_transport` (`true`, `1` or `yes`), a plaintext `grpc.listen` off loopback in production | `false` |
 | `DFE_ARCHIVER_KAFKA_BROKERS` | `kafka.brokers`, comma-separated | `localhost:9092` |
 | `DFE_ARCHIVER_KAFKA_GROUP_ID` | `kafka.group_id` | `dfe-archiver` |
 | `DFE_ARCHIVER_KAFKA_TOPICS` | `kafka.topics`, comma-separated. Empty discovers | empty |
