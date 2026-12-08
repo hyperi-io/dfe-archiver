@@ -16,6 +16,8 @@ use rdkafka::producer::{FutureProducer, FutureRecord};
 use scalo::deployment::test_support::shared_service::Suite;
 use scalo::transport::DeliveryStatus;
 use scalo::transport::kafka::test_support::{TlsBroker, require_docker};
+use std::ffi::OsStr;
+use std::path::Path;
 use std::time::{Duration, Instant};
 
 const SUITE: Suite = Suite {
@@ -47,11 +49,13 @@ async fn produce(broker: &TlsBroker, count: u64) {
 }
 
 /// The records a consumer in `group` reads from [`TOPIC`] within `limit`,
-/// stopping at `want`, built with `SSL_CERT_FILE` naming `ca_file`.
+/// stopping at `want`, built with `SSL_CERT_FILE` naming `ca_file` and
+/// `OPENSSL_CONF` naming `floor`.
 async fn consume(
     broker: &TlsBroker,
     group: &str,
     ca_file: &str,
+    floor: &Path,
     want: usize,
     limit: Duration,
 ) -> usize {
@@ -62,9 +66,13 @@ async fn consume(
         security_protocol: "SSL".to_string(),
         ..KafkaConfig::default()
     };
-    // The client takes its CA from the variable when it is built, so it is set around construction only.
+    // The client reads both when it is built, and scalo refuses a Kafka TLS client without the OpenSSL floor file the image names.
+    let vars = [
+        ("SSL_CERT_FILE", Some(OsStr::new(ca_file))),
+        ("OPENSSL_CONF", Some(floor.as_os_str())),
+    ];
     let transport = tokio::task::block_in_place(|| {
-        temp_env::with_var("SSL_CERT_FILE", Some(ca_file), || {
+        temp_env::with_vars(vars, || {
             tokio::runtime::Handle::current().block_on(TransportAdapter::new(&config, None))
         })
     })
@@ -99,15 +107,33 @@ async fn a_consumer_trusts_the_broker_ca_named_by_ssl_cert_file() {
         .await
         .unwrap_or_else(|e| panic!("TLS broker: {e}"));
     produce(&broker, 20).await;
+    let floor_dir = tempfile::tempdir().expect("floor dir");
+    let floor = floor_dir.path().join("openssl.cnf");
 
     let rogue = broker.pki.file("rogue-ca.crt");
-    let read = consume(&broker, "tls-untrusted", &rogue, 1, Duration::from_secs(10)).await;
+    let read = consume(
+        &broker,
+        "tls-untrusted",
+        &rogue,
+        &floor,
+        1,
+        Duration::from_secs(10),
+    )
+    .await;
     assert_eq!(
         read, 0,
         "a CA that did not sign the broker's certificate verified it"
     );
 
     let ca = broker.pki.file("ca.crt");
-    let read = consume(&broker, "tls-trusted", &ca, 20, Duration::from_secs(60)).await;
+    let read = consume(
+        &broker,
+        "tls-trusted",
+        &ca,
+        &floor,
+        20,
+        Duration::from_secs(60),
+    )
+    .await;
     assert_eq!(read, 20, "the consumer did not read every record over TLS");
 }

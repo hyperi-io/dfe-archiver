@@ -418,7 +418,8 @@ fn main() {
 
     // Standard ServiceApp lifecycle (run, version, config-check)
     runtime.block_on(async {
-        if let Err(e) = run_app(app).await {
+        // Boxed so the app's state sits on the heap, not the main thread's stack.
+        if let Err(e) = Box::pin(run_app(app)).await {
             eprintln!("fatal: {e}");
             std::process::exit(1);
         }
@@ -520,6 +521,14 @@ mod tests {
         let resolved = resolved_version_check(&config_yaml(""), None, false);
         assert!(resolved.enabled, "phone-home is on unless opted out");
         assert_eq!(resolved.api_url, "https://releases.hyperi.io/api/v1/check");
+        let exception = resolved
+            .tls
+            .exception
+            .expect("the releases endpoint's public CA chain needs an exception on cnsa2");
+        assert_eq!(
+            exception.names(scalo::tls::ExceptionAxis::Signatures),
+            ["public_pki"]
+        );
     }
 
     /// `metrics-manifest` builds a manager, calls `register_metrics` and prints
