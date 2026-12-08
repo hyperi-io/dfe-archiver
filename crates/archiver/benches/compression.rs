@@ -77,7 +77,10 @@ fn bench_decompression(c: &mut Criterion) {
 
     group.finish();
 
-    // Print compression ratios
+    // nextest lists benches with `--list` and rejects any line that doesn't name one.
+    if std::env::args().any(|a| a == "--list") {
+        return;
+    }
     println!("\nCompression ratios (1MB JSON log data):");
     for (codec, compressed_data) in &compressed {
         let ratio = data.len() as f64 / compressed_data.len() as f64;
