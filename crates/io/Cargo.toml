@@ -24,9 +24,15 @@ workspace = true
 [dependencies]
 dfe-archiver-core = { workspace = true }
 # kafka and grpc are the only transports `validate_config` accepts.
-scalo = { workspace = true, features = ["transport-kafka", "transport-grpc", "metrics", "governor"] }
+scalo = { workspace = true, features = ["transport-kafka", "transport-grpc", "metrics", "governor", "tls"] }
 
 object_store = { workspace = true }
+# The store client object_store would build, on scalo's TLS config. Default
+# features off leaves out the system proxy and decoders, as object_store does.
+reqwest = { version = ">=0.13.5, <0.14", default-features = false, features = ["http2", "rustls"] }
+rustls = { workspace = true }
+humantime = { workspace = true }
+rand = { workspace = true }
 
 tokio = { workspace = true }
 async-trait = { workspace = true }
@@ -44,6 +50,7 @@ serde_json = { workspace = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }
+rcgen = { workspace = true }
 # Sets one cloud environment variable for the length of a test.
 temp-env = { workspace = true }
 tokio-test = { workspace = true }

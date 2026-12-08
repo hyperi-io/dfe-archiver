@@ -14,6 +14,7 @@ pub mod transport;
 pub use grpc::PushTransportAdapter;
 pub use kafka::TransportAdapter;
 pub use storage::{
-    BackendFactory, FileBackend, ObjectStoreBackend, Quarantined, Recovery, Staging, create_backend,
+    BackendFactory, FileBackend, ObjectStoreBackend, Quarantined, Recovery, Staging,
+    StoreTransport, create_backend,
 };
 pub use transport::{ReceivedBatch, SourceTransport};

@@ -23,7 +23,7 @@
 use crate::common;
 
 use dfe_archiver::config::{ArchiveConfig, MinioConfig};
-use dfe_archiver::io::{ObjectStoreBackend, create_backend};
+use dfe_archiver::io::{ObjectStoreBackend, StoreTransport, create_backend};
 use dfe_archiver::storage::StorageBackend;
 use std::env;
 
@@ -54,6 +54,7 @@ async fn test_minio_basic_operations() {
     let config = get_minio_config();
     let backend = ObjectStoreBackend::new_minio(
         &config,
+        &StoreTransport::default(),
         "test-prefix".to_string(),
         8 * 1024 * 1024,
         &staging,
@@ -134,9 +135,14 @@ async fn test_minio_large_file_upload() {
     }
 
     let config = get_minio_config();
-    let backend =
-        ObjectStoreBackend::new_minio(&config, "large-test".to_string(), 8 * 1024 * 1024, &staging)
-            .expect("create MinIO backend");
+    let backend = ObjectStoreBackend::new_minio(
+        &config,
+        &StoreTransport::default(),
+        "large-test".to_string(),
+        8 * 1024 * 1024,
+        &staging,
+    )
+    .expect("create MinIO backend");
 
     let test_path = format!("large-{}.bin", std::process::id());
 
@@ -206,6 +212,7 @@ async fn test_minio_rolling_by_size() {
 
     let verify_backend = ObjectStoreBackend::new_minio(
         &minio_config,
+        &StoreTransport::default(),
         test_prefix.clone(),
         8 * 1024 * 1024,
         &staging,

@@ -448,6 +448,13 @@ pub struct ArchiveConfig {
 
     /// MinIO-specific configuration
     pub minio: Option<MinioConfig>,
+
+    /// The object store client's TLS: scalo's profile, trust and CA files.
+    pub tls: scalo::tls_config::ClientTlsConfig,
+
+    /// Let a plain `http://` store endpoint off loopback run in production.
+    /// Default `false`: production refuses it at startup.
+    pub allow_insecure_transport: bool,
 }
 
 impl ArchiveConfig {
@@ -487,6 +494,8 @@ impl Default for ArchiveConfig {
             gcs: None,
             azure: None,
             minio: None,
+            tls: scalo::tls_config::ClientTlsConfig::default(),
+            allow_insecure_transport: false,
         }
     }
 }
@@ -827,6 +836,10 @@ impl Config {
         if let Some(v) = flat_env::flat_env_string(prefix, "S3_ALLOW_HTTP") {
             let s3 = self.archive.s3.get_or_insert_with(S3Config::default);
             s3.allow_http = matches!(v.to_ascii_lowercase().as_str(), "true" | "1" | "yes");
+        }
+        if let Some(v) = flat_env::flat_env_string(prefix, "ARCHIVE_ALLOW_INSECURE_TRANSPORT") {
+            self.archive.allow_insecure_transport =
+                matches!(v.to_ascii_lowercase().as_str(), "true" | "1" | "yes");
         }
     }
 }

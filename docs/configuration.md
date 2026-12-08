@@ -70,6 +70,7 @@ The archiver resolves its config file (`--config`, else `DFE_ARCHIVER_CONFIG`, e
 | `DFE_ARCHIVER_S3_SECRET_ACCESS_KEY` | `archive.s3.secret_access_key` | the AWS credential chain |
 | `DFE_ARCHIVER_S3_ENDPOINT` | `archive.s3.endpoint` | AWS |
 | `DFE_ARCHIVER_S3_ALLOW_HTTP` | `archive.s3.allow_http` (`true`, `1` or `yes`) | `false` |
+| `DFE_ARCHIVER_ARCHIVE_ALLOW_INSECURE_TRANSPORT` | `archive.allow_insecure_transport` (`true`, `1` or `yes`), a plain `http://` store endpoint off loopback in production | `false` |
 
 The store SDKs read the `AWS_*`, `GOOGLE_*` and `AZURE_*` variables ([storage.md](storage.md#storage-backends)).
 

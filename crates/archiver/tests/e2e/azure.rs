@@ -18,7 +18,7 @@
 #[allow(unused_imports)]
 use crate::common;
 use dfe_archiver::config::ArchiveConfig;
-use dfe_archiver::io::{ObjectStoreBackend, create_backend};
+use dfe_archiver::io::{ObjectStoreBackend, StoreTransport, create_backend};
 use dfe_archiver::storage::StorageBackend;
 
 /// Test Azure backend basic operations (create, append, close, exists, delete)
@@ -32,6 +32,7 @@ async fn test_azure_basic_operations() {
 
     let backend = ObjectStoreBackend::new_azure(
         &azure.config,
+        &StoreTransport::default(),
         "test-basic".to_string(),
         8 * 1024 * 1024,
         &staging,
@@ -73,6 +74,7 @@ async fn test_azure_multipart_large_file() {
 
     let backend = ObjectStoreBackend::new_azure(
         &azure.config,
+        &StoreTransport::default(),
         "test-multipart".to_string(),
         5 * 1024 * 1024,
         &staging,
@@ -152,6 +154,7 @@ async fn test_azure_archive_roundtrip() {
     // back, so confirm an archive actually landed in the container.
     let verify = ObjectStoreBackend::new_azure(
         &azure.config,
+        &StoreTransport::default(),
         "test-archive".to_string(),
         8 * 1024 * 1024,
         &staging,
@@ -213,6 +216,7 @@ async fn test_azure_rolling_by_size() {
 
     let verify_backend = ObjectStoreBackend::new_azure(
         &azure.config,
+        &StoreTransport::default(),
         test_prefix.clone(),
         8 * 1024 * 1024,
         &staging,

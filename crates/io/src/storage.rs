@@ -13,10 +13,14 @@ use dfe_archiver_core::{Error, Result};
 use futures::{StreamExt, TryStreamExt};
 use object_store::aws::{AmazonS3Builder, AmazonS3ConfigKey};
 use object_store::azure::{AzureConfigKey, MicrosoftAzureBuilder};
+use object_store::client::{HttpClient, HttpConnector};
 use object_store::gcp::{GoogleCloudStorageBuilder, GoogleConfigKey};
 use object_store::path::Path as ObjectPath;
-use object_store::{ClientConfigKey, MultipartUpload, ObjectStore, ObjectStoreExt, PutPayload};
+use object_store::{
+    ClientConfigKey, ClientOptions, MultipartUpload, ObjectStore, ObjectStoreExt, PutPayload,
+};
 use scalo::config::sensitive::SensitiveString;
+use scalo::tls::ClientTlsConfig;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -687,6 +691,7 @@ impl ObjectStoreBackend {
     /// Returns an error when the S3 client cannot be built from `config`.
     pub fn new_s3(
         config: &S3Config,
+        transport: &StoreTransport,
         prefix: String,
         chunk_size: usize,
         staging: &Staging,
@@ -699,7 +704,16 @@ impl ObjectStoreBackend {
             setting_on(client(ClientConfigKey::AllowHttp))
                 .then_some("s3.allow_http or AWS_ALLOW_HTTP"),
         )?;
+        if let Some(endpoint) = builder.get_config_value(&AmazonS3ConfigKey::Endpoint) {
+            transport.check_endpoint(
+                "s3",
+                "s3.endpoint or AWS_ENDPOINT",
+                Some(&endpoint),
+                scalo::env::is_production(),
+            )?;
+        }
         let store = builder
+            .with_http_connector(transport.connector("s3")?)
             .build()
             .map_err(|e| Error::storage_with("failed to create S3 client", e))?;
 
@@ -721,6 +735,7 @@ impl ObjectStoreBackend {
     /// Returns an error when the `MinIO` client cannot be built from `config`.
     pub fn new_minio(
         config: &MinioConfig,
+        transport: &StoreTransport,
         prefix: String,
         chunk_size: usize,
         staging: &Staging,
@@ -737,13 +752,20 @@ impl ObjectStoreBackend {
             false,
             (!config.use_ssl).then_some("minio.use_ssl: false"),
         )?;
+        transport.check_endpoint(
+            "minio",
+            "minio.endpoint",
+            Some(&endpoint),
+            scalo::env::is_production(),
+        )?;
         let builder = AmazonS3Builder::new()
             .with_bucket_name(&config.bucket)
             .with_endpoint(&endpoint)
             .with_access_key_id(&config.access_key)
             .with_secret_access_key(config.secret_key.expose())
             .with_region("us-east-1") // MinIO doesn't care but object_store requires it
-            .with_allow_http(!config.use_ssl);
+            .with_allow_http(!config.use_ssl)
+            .with_http_connector(transport.connector("minio")?);
 
         let store = builder
             .build()
@@ -778,6 +800,7 @@ impl ObjectStoreBackend {
     /// Returns an error when the GCS client cannot be built from `config`.
     pub fn new_gcs(
         config: &GcsConfig,
+        transport: &StoreTransport,
         prefix: String,
         chunk_size: usize,
         staging: &Staging,
@@ -790,6 +813,7 @@ impl ObjectStoreBackend {
             setting_on(client(ClientConfigKey::AllowHttp)).then_some("GOOGLE_ALLOW_HTTP"),
         )?;
         let store = builder
+            .with_http_connector(transport.connector("gcs")?)
             .build()
             .map_err(|e| Error::storage_with("failed to create GCS client", e))?;
 
@@ -811,6 +835,7 @@ impl ObjectStoreBackend {
     /// Returns an error when the Azure client cannot be built from `config`.
     pub fn new_azure(
         config: &AzureConfig,
+        transport: &StoreTransport,
         prefix: String,
         chunk_size: usize,
         staging: &Staging,
@@ -832,8 +857,16 @@ impl ObjectStoreBackend {
             setting_on(client(ClientConfigKey::AllowInvalidCertificates)),
             plaintext,
         )?;
+        let is_production = scalo::env::is_production();
+        if let Some(endpoint) = named_opt(config.endpoint.as_ref()) {
+            transport.check_endpoint("azure", "azure.endpoint", Some(endpoint), is_production)?;
+        } else if config.use_emulator {
+            // The emulator's URL comes from AZURITE_BLOB_STORAGE_URL, out of sight here.
+            transport.check_endpoint("azure", "azure.use_emulator", None, is_production)?;
+        }
 
         let store = builder
+            .with_http_connector(transport.connector("azure")?)
             .build()
             .map_err(|e| Error::storage_with("failed to create Azure client", e))?;
 
@@ -914,6 +947,231 @@ fn guard_transport_security(
         );
     }
     Ok(())
+}
+
+/// How the object store clients connect: scalo's client TLS config, and
+/// whether a plain `http://` endpoint off loopback may run in production.
+#[derive(Debug, Clone, Default)]
+pub struct StoreTransport {
+    /// scalo's client TLS section: profile, trust and CA files.
+    pub tls: ClientTlsConfig,
+    /// Permit a plain `http://` endpoint off loopback in production.
+    pub allow_insecure_transport: bool,
+}
+
+impl From<&ArchiveConfig> for StoreTransport {
+    fn from(config: &ArchiveConfig) -> Self {
+        Self {
+            tls: config.tls.clone(),
+            allow_insecure_transport: config.allow_insecure_transport,
+        }
+    }
+}
+
+impl StoreTransport {
+    /// The connector every client of `backend` is built through.
+    fn connector(&self, backend: &str) -> Result<ProfileConnector> {
+        if self.tls.server_name.is_some() {
+            return Err(Error::Config(
+                "archive.tls.server_name is not taken: the store endpoint's host is the name checked"
+                    .to_string(),
+            ));
+        }
+        let tls = self
+            .tls
+            .client_tls()
+            .and_then(|tls| scalo::tls::build_client_tls(&tls))
+            .map_err(|e| Error::Config(format!("archive.tls: {e}")))?;
+        info!(backend, profile = %self.tls.profile, "Object store client TLS profile");
+        Ok(ProfileConnector { tls })
+    }
+
+    /// Refuse a plain `http://` `endpoint` off loopback at `setting` when
+    /// `is_production`, unless `allow_insecure_transport` opts in. `None` is
+    /// an endpoint whose host is not known here, held to the same rule.
+    fn check_endpoint(
+        &self,
+        backend: &str,
+        setting: &str,
+        endpoint: Option<&str>,
+        is_production: bool,
+    ) -> Result<()> {
+        if !is_production || self.allow_insecure_transport {
+            return Ok(());
+        }
+        if endpoint.is_some_and(|endpoint| !plaintext_off_loopback(endpoint)) {
+            return Ok(());
+        }
+        Err(Error::Config(format!(
+            "{backend}: {setting} is plain HTTP off loopback, which sends the archive and the \
+             store credential unencrypted and is not permitted in production -- use https, or \
+             set archive.allow_insecure_transport to opt in"
+        )))
+    }
+}
+
+/// Whether `endpoint` is a plain `http://` URL whose host is not loopback.
+fn plaintext_off_loopback(endpoint: &str) -> bool {
+    let Ok(url) = reqwest::Url::parse(endpoint) else {
+        // object_store refuses an endpoint it cannot parse.
+        return false;
+    };
+    if url.scheme() != "http" {
+        return false;
+    }
+    let host = url.host_str().unwrap_or_default();
+    let host = host.trim_start_matches('[').trim_end_matches(']');
+    let loopback = host.eq_ignore_ascii_case("localhost")
+        || host
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback());
+    !loopback
+}
+
+/// An `object_store` connector that builds each store client on scalo's
+/// rustls config, carrying the store's own client options across.
+#[derive(Debug)]
+struct ProfileConnector {
+    tls: Arc<rustls::ClientConfig>,
+}
+
+impl HttpConnector for ProfileConnector {
+    fn connect(&self, options: &ClientOptions) -> object_store::Result<HttpClient> {
+        store_client(&self.tls, options)
+            .map(HttpClient::new)
+            .map_err(|source| object_store::Error::Generic {
+                store: "archive",
+                source: source.into(),
+            })
+    }
+}
+
+/// The reqwest client `object_store` builds from `options`, on `tls` in place
+/// of reqwest's own TLS.
+fn store_client(
+    tls: &rustls::ClientConfig,
+    options: &ClientOptions,
+) -> std::result::Result<reqwest::Client, String> {
+    use ClientConfigKey as Key;
+
+    let value = |key: Key| options.get_config_value(&key);
+    let on = |key: Key| setting_on(value(key));
+    let duration = |key: Key| {
+        value(key)
+            .map(|v| {
+                humantime::parse_duration(&v).map_err(|e| format!("{}: {v}: {e}", key.as_ref()))
+            })
+            .transpose()
+    };
+    let number = |key: Key| {
+        value(key)
+            .map(|v| {
+                v.parse::<u64>()
+                    .map_err(|e| format!("{}: {v}: {e}", key.as_ref()))
+            })
+            .transpose()
+    };
+
+    if on(Key::NoSystemCertificates) {
+        return Err(
+            "no_system_certificates is not taken: set archive.tls.trust to bundle".to_string(),
+        );
+    }
+    if value(Key::ProxyCaCertificate).is_some() {
+        return Err(
+            "proxy_ca_certificate is not taken: add the proxy's CA to archive.tls.ca_paths"
+                .to_string(),
+        );
+    }
+
+    let mut builder = reqwest::Client::builder()
+        .user_agent(
+            value(Key::UserAgent)
+                .unwrap_or_else(|| concat!("dfe-archiver/", env!("CARGO_PKG_VERSION")).to_owned()),
+        )
+        // A decoded body no longer matches its Content-Length, which sizes objects.
+        .no_gzip()
+        .no_brotli()
+        .no_zstd()
+        .no_deflate()
+        .https_only(!on(Key::AllowHttp));
+    if on(Key::AllowInvalidCertificates) {
+        // reqwest can't skip verification on a preconfigured config.
+        builder = builder.tls_danger_accept_invalid_certs(true);
+    } else {
+        let mut tls = tls.clone();
+        tls.alpn_protocols = if on(Key::Http1Only) {
+            vec![b"http/1.1".to_vec()]
+        } else if on(Key::Http2Only) {
+            vec![b"h2".to_vec()]
+        } else {
+            vec![b"h2".to_vec(), b"http/1.1".to_vec()]
+        };
+        builder = builder.use_preconfigured_tls(tls);
+    }
+    if let Some(url) = value(Key::ProxyUrl) {
+        let mut proxy = reqwest::Proxy::all(&url).map_err(|e| format!("proxy_url: {e}"))?;
+        if let Some(excludes) = value(Key::ProxyExcludes) {
+            proxy = proxy.no_proxy(reqwest::NoProxy::from_string(&excludes));
+        }
+        builder = builder.proxy(proxy);
+    }
+    if let Some(timeout) = duration(Key::Timeout)? {
+        builder = builder.timeout(timeout);
+    }
+    if let Some(timeout) = duration(Key::ConnectTimeout)? {
+        builder = builder.connect_timeout(timeout);
+    }
+    if let Some(timeout) = duration(Key::ReadTimeout)? {
+        builder = builder.read_timeout(timeout);
+    }
+    if let Some(timeout) = duration(Key::PoolIdleTimeout)? {
+        builder = builder.pool_idle_timeout(timeout);
+    }
+    if let Some(max) = number(Key::PoolMaxIdlePerHost)? {
+        builder = builder.pool_max_idle_per_host(usize::try_from(max).unwrap_or(usize::MAX));
+    }
+    if let Some(interval) = duration(Key::Http2KeepAliveInterval)? {
+        builder = builder.http2_keep_alive_interval(interval);
+    }
+    if let Some(timeout) = duration(Key::Http2KeepAliveTimeout)? {
+        builder = builder.http2_keep_alive_timeout(timeout);
+    }
+    if on(Key::Http2KeepAliveWhileIdle) {
+        builder = builder.http2_keep_alive_while_idle(true);
+    }
+    if let Some(size) = number(Key::Http2MaxFrameSize)? {
+        let size = u32::try_from(size).map_err(|e| format!("http2_max_frame_size: {e}"))?;
+        builder = builder.http2_max_frame_size(Some(size));
+    }
+    if on(Key::Http1Only) {
+        builder = builder.http1_only();
+    }
+    if on(Key::Http2Only) {
+        builder = builder.http2_prior_knowledge();
+    }
+    if on(Key::RandomizeAddresses) {
+        builder = builder.dns_resolver(ShuffleResolver);
+    }
+    builder.build().map_err(|e| format!("store client: {e}"))
+}
+
+/// Resolves a store host with its addresses shuffled, so connections spread
+/// across the store's servers.
+#[derive(Debug)]
+struct ShuffleResolver;
+
+impl reqwest::dns::Resolve for ShuffleResolver {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        let host = name.as_str().to_owned();
+        Box::pin(async move {
+            let mut addrs: Vec<std::net::SocketAddr> =
+                tokio::net::lookup_host((host.as_str(), 0)).await?.collect();
+            rand::seq::SliceRandom::shuffle(addrs.as_mut_slice(), &mut rand::rng());
+            let addrs: reqwest::dns::Addrs = Box::new(addrs.into_iter());
+            Ok(addrs)
+        })
+    }
 }
 
 /// `value` when it names something, `None` when it is empty or blank.
@@ -1546,6 +1804,7 @@ impl BackendFactory {
 
             Ok(Self::Store(ObjectStoreBackend::new_s3(
                 &s3_config,
+                &StoreTransport::from(config),
                 prefix.to_string(),
                 chunk_size,
                 staging,
@@ -1562,6 +1821,7 @@ impl BackendFactory {
 
             Ok(Self::Store(ObjectStoreBackend::new_minio(
                 &minio_config,
+                &StoreTransport::from(config),
                 prefix.to_string(),
                 chunk_size,
                 staging,
@@ -1580,6 +1840,7 @@ impl BackendFactory {
 
             Ok(Self::Store(ObjectStoreBackend::new_gcs(
                 &gcs_config,
+                &StoreTransport::from(config),
                 prefix.to_string(),
                 chunk_size,
                 staging,
@@ -1597,6 +1858,7 @@ impl BackendFactory {
 
             Ok(Self::Store(ObjectStoreBackend::new_azure(
                 &azure_config,
+                &StoreTransport::from(config),
                 prefix.to_string(),
                 chunk_size,
                 staging,
@@ -1650,6 +1912,7 @@ fn parse_bucket_prefix(path: &str) -> (&str, &str) {
 mod tests {
     use super::*;
     use scalo::config::sensitive::SensitiveString;
+    use scalo::tls::ClientTlsConfig;
     use tempfile::TempDir;
 
     #[tokio::test]
@@ -2923,6 +3186,7 @@ mod tests {
                 || {
                     ObjectStoreBackend::new_s3(
                         &s3,
+                        &StoreTransport::default(),
                         String::new(),
                         DEFAULT_MULTIPART_CHUNK_SIZE,
                         &staging,
@@ -2959,7 +3223,15 @@ mod tests {
         let (_dir, staging) = staging();
         let err = temp_env::with_vars_unset(
             ["AZURE_STORAGE_ACCOUNT_KEY", "AZURE_STORAGE_SAS_TOKEN"],
-            || ObjectStoreBackend::new_azure(&config, String::new(), 8 * 1024 * 1024, &staging),
+            || {
+                ObjectStoreBackend::new_azure(
+                    &config,
+                    &StoreTransport::default(),
+                    String::new(),
+                    8 * 1024 * 1024,
+                    &staging,
+                )
+            },
         )
         .err()
         .expect("use_emulator with an endpoint and no credential must be rejected");
@@ -2985,9 +3257,14 @@ mod tests {
             endpoint: Some("http://127.0.0.1:32769/devstoreaccount1".to_string()),
         };
         let (_dir, staging) = staging();
-        let backend =
-            ObjectStoreBackend::new_azure(&config, String::new(), 8 * 1024 * 1024, &staging)
-                .expect("emulator behind an explicit endpoint with a key must build");
+        let backend = ObjectStoreBackend::new_azure(
+            &config,
+            &StoreTransport::default(),
+            String::new(),
+            8 * 1024 * 1024,
+            &staging,
+        )
+        .expect("emulator behind an explicit endpoint with a key must build");
         assert_eq!(backend.name(), "azure");
     }
 
@@ -3130,7 +3407,13 @@ mod tests {
         let env_key = "dGVzdGtleQ==";
         let (_dir, staging) = staging();
         let backend = temp_env::with_var("AZURE_STORAGE_ACCOUNT_KEY", Some(env_key), || {
-            ObjectStoreBackend::new_azure(&config, String::new(), 8 * 1024 * 1024, &staging)
+            ObjectStoreBackend::new_azure(
+                &config,
+                &StoreTransport::default(),
+                String::new(),
+                8 * 1024 * 1024,
+                &staging,
+            )
         })
         .expect("a key in the environment is a credential");
         assert_eq!(backend.name(), "azure");
@@ -3153,6 +3436,204 @@ mod tests {
                 create_backend(&config, &staging).is_err(),
                 "unsupported scheme '{dest}' must be rejected, not written to local disk"
             );
+        }
+    }
+
+    /// A P-384 CA in a PEM file, and a P-384 leaf for 127.0.0.1 it signed.
+    struct P384Chain {
+        ca_file: tempfile::NamedTempFile,
+        leaf: rustls::pki_types::CertificateDer<'static>,
+        key: rustls::pki_types::PrivateKeyDer<'static>,
+    }
+
+    fn p384_chain() -> P384Chain {
+        let ca_key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P384_SHA384).unwrap();
+        let mut ca_params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
+        ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        let ca = ca_params.self_signed(&ca_key).unwrap();
+        let issuer = rcgen::Issuer::new(ca_params, ca_key);
+        let leaf_key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P384_SHA384).unwrap();
+        let leaf = rcgen::CertificateParams::new(vec!["127.0.0.1".to_string()])
+            .unwrap()
+            .signed_by(&leaf_key, &issuer)
+            .unwrap();
+        let mut ca_file = tempfile::NamedTempFile::new().unwrap();
+        std::io::Write::write_all(&mut ca_file, ca.pem().as_bytes()).unwrap();
+        P384Chain {
+            ca_file,
+            leaf: leaf.der().clone(),
+            key: rustls::pki_types::PrivatePkcs8KeyDer::from(leaf_key.serialize_der()).into(),
+        }
+    }
+
+    /// An HTTPS server on scalo's `profile` that answers one request with 200,
+    /// returning the group it agreed, or `None` when the handshake failed.
+    fn profile_tls_server(
+        profile: scalo::tls::CryptoProfile,
+        chain: &P384Chain,
+    ) -> (
+        std::net::SocketAddr,
+        std::thread::JoinHandle<Option<rustls::NamedGroup>>,
+    ) {
+        let settings = scalo::tls::ProfileSettings::new(
+            profile,
+            &scalo::tls::TlsProfiles::default(),
+            scalo::tls::KeyShare::default(),
+        );
+        let tls = Arc::new(
+            rustls::ServerConfig::builder_with_provider(settings.provider())
+                .with_protocol_versions(settings.versions())
+                .unwrap()
+                .with_no_client_auth()
+                .with_single_cert(vec![chain.leaf.clone()], chain.key.clone_key())
+                .unwrap(),
+        );
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut tcp, _) = listener.accept().unwrap();
+            tcp.set_read_timeout(Some(std::time::Duration::from_secs(10)))
+                .unwrap();
+            let mut conn = rustls::ServerConnection::new(tls).unwrap();
+            while conn.is_handshaking() {
+                conn.complete_io(&mut tcp).ok()?;
+            }
+            let group = conn
+                .negotiated_key_exchange_group()
+                .map(rustls::crypto::SupportedKxGroup::name);
+            let mut stream = rustls::Stream::new(&mut conn, &mut tcp);
+            let mut request = Vec::new();
+            let mut chunk = [0u8; 1024];
+            while !request.windows(4).any(|w| w == b"\r\n\r\n") {
+                let n = std::io::Read::read(&mut stream, &mut chunk).ok()?;
+                if n == 0 {
+                    return None;
+                }
+                request.extend_from_slice(&chunk[..n]);
+            }
+            std::io::Write::write_all(
+                &mut stream,
+                b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            )
+            .ok()?;
+            group
+        });
+        (addr, server)
+    }
+
+    /// The store client takes its profile from `archive.tls`: an S3-compatible
+    /// store reached through the backend agrees the group the profile leads with.
+    #[tokio::test]
+    async fn the_store_client_handshakes_on_its_configured_profile() {
+        let (_dir, staging) = staging();
+        let cases = [
+            ("standard", "standard", rustls::NamedGroup::X25519MLKEM768),
+            ("cnsa2", "standard", rustls::NamedGroup::MLKEM1024),
+            ("cnsa2", "cnsa2", rustls::NamedGroup::MLKEM1024),
+        ];
+        for (client_profile, server_profile, agreed) in cases {
+            let chain = p384_chain();
+            let (addr, server) = profile_tls_server(server_profile.parse().unwrap(), &chain);
+            let transport = StoreTransport {
+                tls: ClientTlsConfig {
+                    profile: client_profile.parse().unwrap(),
+                    trust: scalo::tls::TrustChoice::Bundle,
+                    ca_paths: vec![chain.ca_file.path().to_path_buf()],
+                    ..ClientTlsConfig::default()
+                },
+                allow_insecure_transport: false,
+            };
+            let s3 = S3Config {
+                bucket: "archive".to_string(),
+                region: Some("us-east-1".to_string()),
+                endpoint: Some(format!("https://{addr}")),
+                access_key_id: Some("test".to_string()),
+                secret_access_key: Some(SensitiveString::from("test")),
+                ..S3Config::default()
+            };
+            let backend = ObjectStoreBackend::new_s3(
+                &s3,
+                &transport,
+                String::new(),
+                DEFAULT_MULTIPART_CHUNK_SIZE,
+                &staging,
+            )
+            .unwrap();
+
+            // The answer has no object headers, so only the handshake is judged.
+            let probe = ObjectPath::from("probe");
+            let head = backend.store.head(&probe);
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(20), head).await;
+            let server_saw = tokio::task::spawn_blocking(move || server.join().unwrap())
+                .await
+                .unwrap();
+
+            assert_eq!(
+                server_saw,
+                Some(agreed),
+                "{client_profile} -> {server_profile}"
+            );
+        }
+    }
+
+    /// A plain `http://` endpoint off loopback is refused in production and
+    /// allowed in development, on loopback, or with `allow_insecure_transport`.
+    #[test]
+    fn a_plaintext_endpoint_is_refused_off_loopback_in_production() {
+        let refused = |opt_in, endpoint: Option<&str>, production| {
+            let transport = StoreTransport {
+                allow_insecure_transport: opt_in,
+                ..StoreTransport::default()
+            };
+            let result = transport.check_endpoint("minio", "minio.endpoint", endpoint, production);
+            if let Err(e) = &result {
+                assert!(e.to_string().contains("allow_insecure_transport"), "{e}");
+            }
+            result.is_err()
+        };
+        let remote = Some("http://minio.internal:9000");
+
+        assert!(refused(false, remote, true));
+        assert!(!refused(false, remote, false));
+        assert!(!refused(true, remote, true));
+        assert!(!refused(false, Some("https://minio.internal:9000"), true));
+        for loopback in [
+            "http://127.0.0.1:9000",
+            "http://localhost:9000",
+            "http://[::1]:9000",
+        ] {
+            assert!(!refused(false, Some(loopback), true), "{loopback}");
+        }
+        assert!(refused(false, None, true));
+        assert!(!refused(false, None, false));
+    }
+
+    /// The refusal reaches the backend: a `minio://` store on plain HTTP off loopback
+    /// fails to build in production.
+    #[test]
+    fn a_plaintext_minio_fails_to_build_in_production() {
+        let (_dir, staging) = staging();
+        let minio = MinioConfig {
+            endpoint: "minio.internal:9000".to_string(),
+            access_key: "test".to_string(),
+            secret_key: SensitiveString::from("test"),
+            bucket: "archive".to_string(),
+            use_ssl: false,
+        };
+        for (app_env, refused) in [(Some("production"), true), (None, false)] {
+            let built = temp_env::with_vars(
+                [("APP_ENV", app_env), ("ENVIRONMENT", None), ("ENV", None)],
+                || {
+                    ObjectStoreBackend::new_minio(
+                        &minio,
+                        &StoreTransport::default(),
+                        String::new(),
+                        DEFAULT_MULTIPART_CHUNK_SIZE,
+                        &staging,
+                    )
+                },
+            );
+            assert_eq!(built.is_err(), refused, "APP_ENV={app_env:?}");
         }
     }
 }

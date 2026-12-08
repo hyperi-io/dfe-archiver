@@ -81,7 +81,18 @@
         "s3": null,
         "gcs": null,
         "azure": null,
-        "minio": null
+        "minio": null,
+        "tls": {
+          "profile": "standard",
+          "trust": "native",
+          "ca_paths": [],
+          "client_cert_path": null,
+          "client_key_path": null,
+          "pin_sha256": [],
+          "server_name": null,
+          "key_share": "profile"
+        },
+        "allow_insecure_transport": false
       }
     },
     "buffer": {
@@ -695,6 +706,25 @@
             }
           ],
           "default": null
+        },
+        "tls": {
+          "description": "The object store client's TLS: scalo's profile, trust and CA files.",
+          "$ref": "#/$defs/ClientTlsConfig",
+          "default": {
+            "profile": "standard",
+            "trust": "native",
+            "ca_paths": [],
+            "client_cert_path": null,
+            "client_key_path": null,
+            "pin_sha256": [],
+            "server_name": null,
+            "key_share": "profile"
+          }
+        },
+        "allow_insecure_transport": {
+          "description": "Let a plain `http://` store endpoint off loopback run in production.\nDefault `false`: production refuses it at startup.",
+          "type": "boolean",
+          "default": false
         }
       }
     },

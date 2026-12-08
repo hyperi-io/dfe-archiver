@@ -21,7 +21,7 @@
 #[allow(unused_imports)]
 use crate::common;
 use dfe_archiver::config::ArchiveConfig;
-use dfe_archiver::io::{ObjectStoreBackend, create_backend};
+use dfe_archiver::io::{ObjectStoreBackend, StoreTransport, create_backend};
 use dfe_archiver::storage::StorageBackend;
 
 /// Test S3 backend basic operations (create, append, close, exists, delete)
@@ -34,6 +34,7 @@ async fn test_s3_basic_operations() {
 
     let backend = ObjectStoreBackend::new_s3(
         &s3.config,
+        &StoreTransport::default(),
         "test-basic".to_string(),
         8 * 1024 * 1024,
         &staging,
@@ -70,6 +71,7 @@ async fn test_s3_multipart_large_file() {
 
     let backend = ObjectStoreBackend::new_s3(
         &s3.config,
+        &StoreTransport::default(),
         "test-multipart".to_string(),
         5 * 1024 * 1024,
         &staging,
@@ -145,6 +147,7 @@ async fn test_s3_archive_roundtrip() {
     // A clean close proves nothing if nothing reads the object back.
     let verify = ObjectStoreBackend::new_s3(
         &s3.config,
+        &StoreTransport::default(),
         "test-archive".to_string(),
         8 * 1024 * 1024,
         &staging,
@@ -205,9 +208,14 @@ async fn test_s3_rolling_by_size() {
     writer.close().await.expect("close");
     common::upload_closed(&mut writer).await;
 
-    let verify_backend =
-        ObjectStoreBackend::new_s3(&s3.config, test_prefix.clone(), 8 * 1024 * 1024, &staging)
-            .expect("create verify backend");
+    let verify_backend = ObjectStoreBackend::new_s3(
+        &s3.config,
+        &StoreTransport::default(),
+        test_prefix.clone(),
+        8 * 1024 * 1024,
+        &staging,
+    )
+    .expect("create verify backend");
 
     let objects = verify_backend
         .list_prefix("data/", None)
