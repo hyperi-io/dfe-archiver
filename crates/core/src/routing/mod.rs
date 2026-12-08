@@ -17,7 +17,7 @@ use std::cell::RefCell;
 use tracing::trace;
 
 thread_local! {
-    /// Scratch for [`Paths::read`], reused by every record a thread routes.
+    /// Scratch for [`Paths::read_with`], reused by every record a thread routes.
     static SLOTS: RefCell<Slots> = const { RefCell::new(Slots::new()) };
 }
 
@@ -168,7 +168,7 @@ impl Router {
         let mut fallback_fields = Vec::new();
 
         SLOTS.with_borrow_mut(|slots| {
-            let values = self.paths.read(&message.payload, slots);
+            let values = self.paths.read_with(&message.payload, slots);
             for ((index, field), slot) in fields.iter().enumerate().zip(values.iter()) {
                 let value = segment_text(slot)?.filter(|value| !value.trim().is_empty());
                 let resolved = if let Some(value) = &value {
@@ -213,9 +213,10 @@ fn field_path(field: &str) -> Path {
 fn segment_text(slot: Slot<'_>) -> Result<Option<Cow<'_, str>>> {
     match slot {
         Slot::Found(raw) => Ok(match raw.kind() {
-            Kind::String => raw.to_str(),
+            Kind::Str => raw.to_str(),
             Kind::Number | Kind::Bool => Some(Cow::Borrowed(raw.text())),
-            Kind::Null | Kind::Object | Kind::Array => None,
+            // A null, a list, an object, or a kind grippo adds later.
+            _ => None,
         }),
         Slot::WrongParentType(0) => Err(Error::Routing(String::from(
             "the record is not a JSON object",
@@ -223,7 +224,8 @@ fn segment_text(slot: Slot<'_>) -> Result<Option<Cow<'_, str>>> {
         Slot::Malformed => Err(Error::Routing(String::from(
             "invalid JSON where a routing field is read",
         ))),
-        Slot::MissingKey | Slot::MissingParent(_) | Slot::WrongParentType(_) => Ok(None),
+        // A missing key or parent, a non-object below the root, or a slot grippo adds later.
+        _ => Ok(None),
     }
 }
 
