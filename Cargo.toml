@@ -46,7 +46,7 @@ dfe-archiver-core = { path = "crates/core" }
 dfe-archiver-io = { path = "crates/io" }
 
 # The floor moves with `release.helm.library` in .hyperi-ci.yaml.
-scalo = { version = ">=2.14.73, <3" }
+scalo = { version = ">=2.14.74, <3" }
 
 # Config-schema derivation. Same range as scalo so cargo unifies to one schemars.
 schemars = { version = ">=1.2.3, <2", default-features = false, features = ["std", "derive", "preserve_order"] }
@@ -59,36 +59,36 @@ serde_json = ">=1.0.157, <2"
 
 thiserror = ">=2.0.21, <3"
 
-zstd = ">=0.14.4, <0.15"
+zstd = ">=0.14.5, <0.15"
 lz4_flex = ">=0.14.2, <0.15"
 snap = ">=1.1.2, <2"
 flate2 = ">=1.1.11, <2"
 
 object_store = { version = ">=0.14.2, <0.15", features = ["aws", "gcp", "azure"] }
-rustls = { version = ">=0.23.46, <0.24", default-features = false, features = ["std", "tls12", "aws_lc_rs"] }
+rustls = { version = ">=0.23.48, <0.24", default-features = false, features = ["std", "tls12", "aws_lc_rs"] }
 humantime = ">=2.4.0, <3"
 rand = ">=0.10.4, <0.11"
 # The e2e MinIO fixture's client only. Default features off drops the legacy
 # `rustls` feature and its unmaintained rustls-webpki, so the rest are re-listed.
-aws-sdk-s3 = { version = ">=1.159.0, <2", default-features = false, features = [
+aws-sdk-s3 = { version = ">=1.164.0, <2", default-features = false, features = [
     "default-https-client",
     "http-1x",
     "rt-tokio",
     "sigv4a",
 ] }
 
-jiff = ">=1.0.0, <2"
+jiff = ">=1.1.0, <2"
 parking_lot = ">=0.13.0, <0.14"
 rayon = ">=1.12, <2"
 dashmap = ">=6.2.1, <7"
 compact_str = ">=0.10, <0.11"
 fs2 = ">=0.4.3, <0.5"
 indexmap = ">=2.14.2, <3"
-lru = ">=0.19.0, <0.20"
-metrics = ">=0.24.4, <0.25"
+lru = ">=0.19.2, <0.20"
+metrics = ">=0.24.6, <0.25"
 percent-encoding = ">=2.3.2, <3"
 
-clap = { version = ">=4.6.7, <5", features = ["derive", "env"] }
+clap = { version = ">=4.6.10, <5", features = ["derive", "env"] }
 
 tracing = ">=0.1.44, <0.2"
 tracing-subscriber = { version = ">=0.3.23, <0.4", features = ["env-filter"] }
@@ -99,8 +99,8 @@ futures = ">=0.3.34, <0.4"
 dotenvy = ">=0.15.7, <0.16"
 
 # The -ctl half gives scalo's memory guard its live heap bytes.
-tikv-jemallocator = ">=0.7.0, <0.8"
-tikv-jemalloc-ctl = { version = ">=0.7.0, <0.8", features = ["stats"] }
+tikv-jemallocator = ">=0.8.0, <0.9"
+tikv-jemalloc-ctl = { version = ">=0.8.0, <0.9", features = ["stats"] }
 
 tempfile = ">=3.27, <4"
 # Scoped env-var set/restore without the workspace-forbidden `unsafe`.
@@ -109,9 +109,9 @@ criterion = { version = ">=0.8.2, <0.9", features = ["html_reports", "async_toki
 proptest = ">=1.12.0, <2"
 tokio-test = ">=0.4.6, <0.5"
 test-log = { version = ">=0.2.21, <0.3", features = ["trace"] }
-walkdir = ">=2.5, <3"
+walkdir = ">=3.0.0, <4"
 reqwest = ">=0.13.5, <0.14"
-rcgen = { version = ">=0.14.10, <0.15", default-features = false, features = ["aws_lc_rs", "pem"] }
+rcgen = { version = ">=0.14.12, <0.15", default-features = false, features = ["aws_lc_rs", "pem"] }
 # No linking feature: scalo's transport-kafka picks it per target, and rdkafka-sys
 # fails with two. See scalo-rs docs/deployment/native-deps.md.
 rdkafka = { version = ">=0.40.0, <0.41", default-features = false, features = ["tokio"] }
@@ -119,7 +119,7 @@ rdkafka = { version = ">=0.40.0, <0.41", default-features = false, features = ["
 testcontainers = ">=0.28.0, <0.29"
 # Azure Shared Key signing, to create the blob container object_store cannot.
 hmac = ">=0.13, <0.14"
-sha2 = ">=0.11.1, <0.12"
+sha2 = ">=0.11.3, <0.12"
 base64 = ">=0.23.1, <0.24"
 
 [profile.release]
