@@ -135,7 +135,7 @@ The commit check runs on landing: a push to main, a pull request or a merge queu
 | Build | x86_64 and aarch64, each on a runner of that arch, with PGO then BOLT on a full release |
 | Release tail | The tag, the GitHub release, the ghcr image, the binaries to R2 and the Helm chart |
 
-A schedule run tests and publishes nothing. A release needs a `Release: true` trailer on the commit pushed to `main`, or a dispatch, as [CONTRIBUTING.md](../CONTRIBUTING.md#cicd-workflow) says. No crate is published, because all three set `publish = false`.
+A schedule run tests and publishes nothing. A release needs a `Release: true` trailer on the commit pushed to `main`, or a dispatch. No crate is published, because all three set `publish = false`.
 
 | Artefact | Where it goes |
 |---|---|
