@@ -10,16 +10,10 @@ use crate::config::RoutingConfig;
 use crate::types::KafkaMessage;
 use crate::{Error, Result};
 use compact_str::CompactString;
-use scalo::grippo::json::{Kind, Path, Paths, Slot, Slots, depth_within};
+use scalo::grippo::json::{Kind, Path, Paths, Slot, depth_within};
 use scalo::parse_guard::MAX_PARSE_DEPTH;
 use std::borrow::Cow;
-use std::cell::RefCell;
 use tracing::trace;
-
-thread_local! {
-    /// Scratch for [`Paths::read_with`], reused by every record a thread routes.
-    static SLOTS: RefCell<Slots> = const { RefCell::new(Slots::new()) };
-}
 
 /// The escape byte [`path_segment`] writes before two hex digits.
 const SEGMENT_ESCAPE: u8 = b'=';
@@ -167,8 +161,7 @@ impl Router {
         }
         let mut fallback_fields = Vec::new();
 
-        SLOTS.with_borrow_mut(|slots| {
-            let values = self.paths.read_with(&message.payload, slots);
+        self.paths.read(&message.payload, |values| {
             for ((index, field), slot) in fields.iter().enumerate().zip(values.iter()) {
                 let value = segment_text(slot)?.filter(|value| !value.trim().is_empty());
                 let resolved = if let Some(value) = &value {
