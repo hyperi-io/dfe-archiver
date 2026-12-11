@@ -68,7 +68,6 @@ struct HotBuffer {
     offsets: Vec<KafkaOffset>,
     record_ends: Vec<usize>,
     record_count: usize,
-    last_access: Instant,
     created_at: Instant,
 }
 
@@ -80,7 +79,6 @@ impl HotBuffer {
             offsets: Vec::new(),
             record_ends: Vec::new(),
             record_count: 0,
-            last_access: Instant::now(),
             created_at: Instant::now(),
         }
     }
@@ -91,7 +89,6 @@ impl HotBuffer {
         self.offsets.push(offset);
         self.record_ends.push(self.data.len());
         self.record_count += 1;
-        self.last_access = Instant::now();
     }
 
     fn drain(&mut self, destination: CompactString) -> StagedBatch {
