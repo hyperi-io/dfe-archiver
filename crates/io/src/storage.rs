@@ -469,11 +469,7 @@ impl FileBackend {
 /// Flush a directory's entries to disk. An empty path is the working
 /// directory, which a bare relative destination writes under.
 async fn sync_dir(dir: &Path) -> std::io::Result<()> {
-    let dir = if dir.as_os_str().is_empty() {
-        Path::new(".")
-    } else {
-        dir
-    };
+    let dir = if dir.is_empty() { Path::new(".") } else { dir };
     tokio::fs::File::open(dir).await?.sync_all().await
 }
 
@@ -482,8 +478,7 @@ async fn sync_dir(dir: &Path) -> std::io::Result<()> {
 async fn new_entry_parents(dir: &Path) -> Vec<PathBuf> {
     let mut missing = 0;
     for ancestor in dir.ancestors() {
-        let exists = ancestor.as_os_str().is_empty()
-            || tokio::fs::try_exists(ancestor).await.unwrap_or(false);
+        let exists = ancestor.is_empty() || tokio::fs::try_exists(ancestor).await.unwrap_or(false);
         if exists {
             break;
         }
