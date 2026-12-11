@@ -134,6 +134,10 @@ impl LruTracker {
     }
 
     fn access(&mut self, key: &CompactString) -> Option<CompactString> {
+        // A run of records for one destination finds it already most recent.
+        if self.order.last().is_some_and(|(last, ())| last == key) {
+            return None;
+        }
         self.order.shift_remove(key);
         self.order.insert(key.clone(), ());
         if self.order.len() > self.capacity {
