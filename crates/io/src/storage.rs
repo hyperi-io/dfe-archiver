@@ -88,6 +88,15 @@ fn read_manifest(local: &Path) -> Option<std::io::Result<StagedManifest>> {
     }
 }
 
+/// Whether `blocks` add up to exactly `size` bytes without overflow, which
+/// also bounds each block by the file it is read from.
+fn blocks_fill(blocks: &[u64], size: u64) -> bool {
+    blocks
+        .iter()
+        .try_fold(0u64, |sum, len| sum.checked_add(*len))
+        == Some(size)
+}
+
 /// What opening staging found that a previous process left.
 #[derive(Debug, Default)]
 pub struct Recovery {
@@ -192,7 +201,7 @@ impl Staging {
             }
             let size = std::fs::metadata(&local).map_or(0, |meta| meta.len());
             match manifest {
-                Some(Ok(manifest)) if manifest.blocks.iter().sum::<u64>() == size => {
+                Some(Ok(manifest)) if blocks_fill(&manifest.blocks, size) => {
                     self.bytes.fetch_add(size, Ordering::Relaxed);
                     recovery.complete.push(RecoveredFile {
                         local,
@@ -2825,27 +2834,37 @@ mod tests {
     /// nothing reliable about where the file belongs, so it is quarantined.
     #[tokio::test]
     async fn a_file_with_an_unreadable_manifest_is_quarantined() {
-        let dir = TempDir::new().expect("create temp dir");
-        let first = Staging::open(dir.path().join("uploads"), u64::MAX).expect("staging");
-        leave_staged(&first, &[b"one\n"], b"").await;
-        let manifest = std::fs::read_dir(first.dir())
-            .expect("dir")
-            .map(|entry| entry.expect("entry").path())
-            .find(|path| path.to_string_lossy().ends_with(MANIFEST_SUFFIX))
-            .expect("a manifest");
-        std::fs::write(&manifest, b"{not json").expect("corrupt the manifest");
+        let cases: [(&str, &[u8]); 3] = [
+            ("not json", b"{not json"),
+            ("blocks short of the file", br#"{"path":"p","blocks":[3]}"#),
+            (
+                "blocks that wrap to the file's 4 bytes",
+                br#"{"path":"p","blocks":[18446744073709551615,5]}"#,
+            ),
+        ];
+        for (case, body) in cases {
+            let dir = TempDir::new().expect("create temp dir");
+            let first = Staging::open(dir.path().join("uploads"), u64::MAX).expect("staging");
+            leave_staged(&first, &[b"one\n"], b"").await;
+            let manifest = std::fs::read_dir(first.dir())
+                .expect("dir")
+                .map(|entry| entry.expect("entry").path())
+                .find(|path| path.to_string_lossy().ends_with(MANIFEST_SUFFIX))
+                .expect("a manifest");
+            std::fs::write(&manifest, body).expect("corrupt the manifest");
 
-        let staging = Staging::open(dir.path().join("uploads"), u64::MAX).expect("staging");
-        let recovery = staging.recover(false).expect("recover");
-        assert_eq!(recovery.corrupt, 1, "{recovery:?}");
-        assert_eq!(recovery.complete, Vec::<RecoveredFile>::new());
-        assert_eq!(
-            std::fs::read_dir(staging.dir().join(QUARANTINE_DIR))
-                .expect("quarantine dir")
-                .count(),
-            3,
-            "the corrupt file, its manifest and the incomplete file"
-        );
+            let staging = Staging::open(dir.path().join("uploads"), u64::MAX).expect("staging");
+            let recovery = staging.recover(false).expect("recover");
+            assert_eq!(recovery.corrupt, 1, "{case}: {recovery:?}");
+            assert_eq!(recovery.complete, Vec::<RecoveredFile>::new(), "{case}");
+            assert_eq!(
+                std::fs::read_dir(staging.dir().join(QUARANTINE_DIR))
+                    .expect("quarantine dir")
+                    .count(),
+                3,
+                "{case}: the corrupt file, its manifest and the incomplete file"
+            );
+        }
     }
 
     /// Wraps an in-memory store so every multipart completion fails, as a
