@@ -1437,6 +1437,7 @@ name = "dfe-archiver-core"
 version = "0.0.0"
 dependencies = [
  "async-trait",
+ "bytes",
  "compact_str",
  "dashmap",
  "flate2",

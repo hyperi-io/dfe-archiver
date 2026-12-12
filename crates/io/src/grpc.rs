@@ -120,7 +120,7 @@ impl PushTransportAdapter {
                 let offset = token.seq.cast_signed();
                 KafkaMessage::new(
                     record.key,
-                    record.payload.to_vec(),
+                    record.payload,
                     CompactString::from(topic.as_ref()),
                     // A push stream has no partitions and no broker offsets.
                     0,

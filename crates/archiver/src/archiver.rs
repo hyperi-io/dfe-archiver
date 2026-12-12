@@ -2340,7 +2340,7 @@ impl Archiver {
                     DlqSource::kafka(message.topic.as_str(), message.partition, message.offset);
                 let destination = message.topic.to_string();
                 let (payload, offset) = message.into_parts();
-                let entry = DlqEntry::new("dfe-archiver", reason.as_str(), payload)
+                let entry = DlqEntry::new("dfe-archiver", reason.as_str(), Vec::from(payload))
                     .with_destination(destination)
                     .with_source(source);
                 (entry, offset)

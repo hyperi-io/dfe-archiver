@@ -6,6 +6,7 @@
 // License:      BUSL-1.1
 // Copyright:    (c) 2026 HYPERI PTY LIMITED
 
+use bytes::Bytes;
 use compact_str::CompactString;
 use scalo::transport::KafkaToken;
 use scalo::transport::kafka::KafkaAssignment;
@@ -17,8 +18,8 @@ pub struct KafkaMessage {
     /// Message key (topic for routing)
     pub key: Option<Arc<str>>,
 
-    /// Message payload (raw bytes)
-    pub payload: Vec<u8>,
+    /// Message payload, sharing the transport's buffer
+    pub payload: Bytes,
 
     /// Topic name
     pub topic: CompactString,
@@ -40,7 +41,7 @@ impl KafkaMessage {
     /// Create a new message (used by transport adapters)
     pub fn new(
         key: Option<Arc<str>>,
-        payload: Vec<u8>,
+        payload: Bytes,
         topic: CompactString,
         partition: i32,
         offset: i64,
@@ -65,10 +66,10 @@ impl KafkaMessage {
 
     /// Create a test message (for benchmarks and tests)
     #[must_use]
-    pub fn for_test(payload: Vec<u8>, topic: &str, partition: i32, offset: i64) -> Self {
+    pub fn for_test(payload: impl Into<Bytes>, topic: &str, partition: i32, offset: i64) -> Self {
         Self {
             key: None,
-            payload,
+            payload: payload.into(),
             topic: CompactString::from(topic),
             partition,
             offset,
@@ -79,7 +80,7 @@ impl KafkaMessage {
 
     /// Destructure into payload and offset, moving the payload without copying
     #[must_use]
-    pub fn into_parts(self) -> (Vec<u8>, KafkaOffset) {
+    pub fn into_parts(self) -> (Bytes, KafkaOffset) {
         (self.payload, KafkaOffset::new(self.token))
     }
 }
@@ -262,7 +263,7 @@ mod tests {
         assert_eq!(msg.topic.as_str(), "test-topic");
         assert_eq!(msg.partition, 0);
         assert_eq!(msg.offset, 42);
-        assert_eq!(msg.payload, b"hello");
+        assert_eq!(&msg.payload[..], b"hello");
         assert!(msg.key.is_none());
         assert!(msg.timestamp_ms.is_none());
     }
@@ -288,7 +289,7 @@ mod tests {
 
     #[test]
     fn test_into_parts_moves_payload() {
-        let payload = vec![1, 2, 3, 4, 5];
+        let payload: Vec<u8> = vec![1, 2, 3, 4, 5];
         let msg = KafkaMessage::for_test(payload.clone(), "t", 0, 42);
         let (extracted_payload, offset) = msg.into_parts();
         assert_eq!(extracted_payload, payload);
