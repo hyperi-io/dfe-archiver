@@ -55,11 +55,20 @@ const MANIFEST_TEMP_SUFFIX: &str = ".tmp";
 
 /// What a complete staged file needs to be uploaded by another process.
 #[derive(Debug, serde::Serialize, serde::Deserialize)]
-struct StagedManifest {
+pub struct StagedManifest {
     /// The file's path under the destination.
-    path: String,
+    pub path: String,
     /// The length of each block appended, in order.
-    blocks: Vec<u64>,
+    pub blocks: Vec<u64>,
+}
+
+/// Decode a staged manifest's bytes.
+///
+/// # Errors
+///
+/// Returns an error when `body` is not a manifest.
+pub fn decode_manifest(body: &[u8]) -> std::io::Result<StagedManifest> {
+    serde_json::from_slice(body).map_err(std::io::Error::other)
 }
 
 /// `local` with `suffix` added to its file name.
@@ -82,7 +91,7 @@ async fn write_manifest(local: &Path, manifest: &StagedManifest) -> std::io::Res
 /// a file its process never completed.
 fn read_manifest(local: &Path) -> Option<std::io::Result<StagedManifest>> {
     match std::fs::read(with_suffix(local, MANIFEST_SUFFIX)) {
-        Ok(body) => Some(serde_json::from_slice(&body).map_err(std::io::Error::other)),
+        Ok(body) => Some(decode_manifest(&body)),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
         Err(e) => Some(Err(e)),
     }
@@ -90,7 +99,7 @@ fn read_manifest(local: &Path) -> Option<std::io::Result<StagedManifest>> {
 
 /// Whether `blocks` add up to exactly `size` bytes without overflow, which
 /// also bounds each block by the file it is read from.
-fn blocks_fill(blocks: &[u64], size: u64) -> bool {
+pub fn blocks_fill(blocks: &[u64], size: u64) -> bool {
     blocks
         .iter()
         .try_fold(0u64, |sum, len| sum.checked_add(*len))

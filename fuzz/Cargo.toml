@@ -1,0 +1,53 @@
+# Project:   dfe-archiver
+# File:      fuzz/Cargo.toml
+# Purpose:   cargo-fuzz targets for the archiver's parsers, built with a nightly toolchain
+# Language:  TOML
+#
+# License:   BUSL-1.1
+# Copyright: (c) 2026 HYPERI PTY LIMITED
+
+[package]
+name = "dfe-archiver-fuzz"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+dfe-archiver-core = { path = "../crates/core" }
+dfe-archiver-io = { path = "../crates/io" }
+libfuzzer-sys = ">=0.4.13, <0.5"
+serde_json = ">=1.0.157, <2"
+
+[[bin]]
+name = "path_segment"
+path = "fuzz_targets/path_segment.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "routing"
+path = "fuzz_targets/routing.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "manifest"
+path = "fuzz_targets/manifest.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "block_decode"
+path = "fuzz_targets/block_decode.rs"
+test = false
+doc = false
+bench = false
+
+# Its own workspace, so a build of the archiver never pulls the fuzzer in.
+[workspace]
