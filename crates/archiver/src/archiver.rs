@@ -193,6 +193,8 @@ struct Uploader {
     dlq: Arc<Dlq>,
     /// Reads a refused file's blocks back into records.
     compressor: Arc<dyn Compressor + Send + Sync>,
+    /// The most a refused file's block may decompress to: `Config::max_block_bytes`.
+    block_limit: usize,
 }
 
 /// Upload one staged file until the store takes it or refuses it for good,
@@ -297,22 +299,21 @@ struct RefusedFile<'a> {
 
 impl RefusedFile<'_> {
     /// The decompressed `index`th block, `None` past the last.
-    async fn block(
-        &self,
-        index: usize,
-        compressor: &(dyn Compressor + Send + Sync),
-    ) -> Result<Option<Vec<u8>>> {
+    async fn block(&self, index: usize, uploader: &Uploader) -> Result<Option<Vec<u8>>> {
         match self.upload.block(index).await? {
-            Some(block) => compressor.decompress(&block).map(Some),
+            Some(block) => uploader
+                .compressor
+                .decompress(&block, uploader.block_limit)
+                .map(Some),
             None => Ok(None),
         }
     }
 
     /// The lines across every block of the file.
-    async fn lines(&self, compressor: &(dyn Compressor + Send + Sync)) -> Result<u64> {
+    async fn lines(&self, uploader: &Uploader) -> Result<u64> {
         let mut lines: u64 = 0;
         for index in 0.. {
-            let Some(plain) = self.block(index, compressor).await? else {
+            let Some(plain) = self.block(index, uploader).await? else {
                 break;
             };
             lines += line_count(&plain);
@@ -340,14 +341,13 @@ async fn dead_letter_refused_file(
     uploader: &Uploader,
 ) -> Settled {
     let path = file.upload.path();
-    let compressor = uploader.compressor.as_ref();
-    let lines = match file.lines(compressor).await {
+    let lines = match file.lines(uploader).await {
         Ok(lines) if lines > 0 || file.records == 0 => lines,
         Ok(_) => {
             let empty = Error::storage("no record could be read back");
-            return settle_unreadable(offsets, file.records, path, &empty);
+            return settle_unreadable(offsets, file, uploader, &empty).await;
         }
-        Err(e) => return settle_unreadable(offsets, file.records, path, &e),
+        Err(e) => return settle_unreadable(offsets, file, uploader, &e).await,
     };
     let whole_blocks = lines != file.records;
     let reason = if whole_blocks {
@@ -369,10 +369,10 @@ async fn dead_letter_refused_file(
     let mut too_large: u64 = 0;
     let mut too_large_reason = None;
     for index in 0.. {
-        let plain = match file.block(index, compressor).await {
+        let plain = match file.block(index, uploader).await {
             Ok(Some(plain)) => plain,
             Ok(None) => break,
-            Err(e) => return settle_unreadable(offsets, file.records, path, &e),
+            Err(e) => return settle_unreadable(offsets, file, uploader, &e).await,
         };
         let entry = |payload: Vec<u8>, lines: u64| {
             let entry = DlqEntry::new("dfe-archiver", reason.as_str(), payload)
@@ -437,13 +437,32 @@ async fn dead_letter_refused_file(
 
 /// Settle a refused file that cannot be read back for the DLQ `Errored`, so a
 /// restart writes its records again.
-fn settle_unreadable(offsets: OffsetSet, records: u64, path: &str, error: &Error) -> Settled {
+///
+/// A block that does not decompress, or expands past the block limit, reads the
+/// same on every restart, so the file is quarantined as an unreadable copy is,
+/// not left in the spool to be refused and failed again each start.
+async fn settle_unreadable(
+    offsets: OffsetSet,
+    file: &RefusedFile<'_>,
+    uploader: &Uploader,
+    error: &Error,
+) -> Settled {
+    let path = file.upload.path();
+    let moved = if matches!(error, Error::Compression(_)) || error.is_unreadable() {
+        uploader
+            .metrics
+            .record_staged_quarantined(1, QuarantineReason::Unreadable);
+        Some(file.upload.quarantine().await)
+    } else {
+        None
+    };
     error!(
         path,
+        moved,
         error = %error,
         "A file the store refused could not be read back for the DLQ; a restart writes its records again"
     );
-    Settled::errored(offsets, records)
+    Settled::errored(offsets, file.records)
 }
 
 /// Per-instance log-spam guards. Live on `Archiver` (not as module statics)
@@ -1074,6 +1093,7 @@ impl Archiver {
             backend: config.archive.backend_name(),
             dlq: Arc::clone(&dlq),
             compressor: Arc::from(compressor_for(&config.compression)?),
+            block_limit: config.max_block_bytes(),
         });
 
         let archiver = Self {
@@ -2831,6 +2851,7 @@ mod tests {
                 backend: "memory",
                 dlq: Arc::new(Dlq::disabled()),
                 compressor: Arc::from(compressor_for(&config.compression).expect("compressor")),
+                block_limit: config.max_block_bytes(),
             });
             let running = Arc::new(AtomicUsize::new(0));
             let most = Arc::new(AtomicUsize::new(0));
@@ -2960,6 +2981,7 @@ mod tests {
             backend: "memory",
             dlq: Arc::new(Dlq::disabled()),
             compressor: Arc::from(compressor_for(&CompressionConfig::default()).expect("codec")),
+            block_limit: Config::default().max_block_bytes(),
         });
         let attempts = Arc::new(AtomicUsize::new(0));
         let quarantined = Arc::new(AtomicBool::new(false));
@@ -3098,6 +3120,15 @@ mod tests {
     /// through a file DLQ, and return what it settled and the entries the DLQ
     /// holds.
     async fn dead_letter_blocks(blocks: &[&[u8]], records: u64) -> (Settled, Vec<DlqEntry>, bool) {
+        dead_letter_blocks_within(blocks, records, Config::default().max_block_bytes()).await
+    }
+
+    /// As [`dead_letter_blocks`], with each block allowed `block_limit` plain bytes.
+    async fn dead_letter_blocks_within(
+        blocks: &[&[u8]],
+        records: u64,
+        block_limit: usize,
+    ) -> (Settled, Vec<DlqEntry>, bool) {
         let manager = scalo::metrics::MetricsManager::with_config(
             scalo::metrics::MetricsConfig::offline("archiver"),
         );
@@ -3142,6 +3173,7 @@ mod tests {
             backend: "memory",
             dlq: Arc::clone(&dlq),
             compressor,
+            block_limit,
         };
         let refusal = Error::refused("the store refused the object");
         let file = RefusedFile {
@@ -3230,6 +3262,35 @@ mod tests {
         assert_eq!(settled.rejected_records, 3);
         assert_eq!(settled.dropped_records, 0);
         assert!(discarded);
+    }
+
+    /// A refused file holds blocks of at most the block limit, so one that
+    /// expands past it is no flush this archiver wrote. A block at the limit is
+    /// read, one byte over ends the read-back, and nothing reaches the DLQ.
+    /// The file is moved aside rather than left in the spool to fail again at
+    /// every start, and its records are released `Errored`.
+    #[tokio::test]
+    async fn a_refused_block_past_the_limit_quarantines_the_file() {
+        let block: &[u8] = b"{\"id\":0}\n{\"id\":1}\n";
+        let cases: [(usize, bool); 3] = [
+            (block.len(), true),
+            (block.len() - 1, false),
+            (block.len() + 1, true),
+        ];
+        for (limit, read_back) in cases {
+            let (settled, entries, discarded) = dead_letter_blocks_within(&[block], 2, limit).await;
+            assert_eq!(
+                entries.len(),
+                if read_back { 2 } else { 0 },
+                "limit {limit}"
+            );
+            assert_eq!(settled.rejected_records, if read_back { 2 } else { 0 });
+            assert_eq!(settled.errored_records, if read_back { 0 } else { 2 });
+            assert!(
+                discarded,
+                "limit {limit}: the file leaves the spool either way"
+            );
+        }
     }
 
     /// A second write to the same open file must not count another creation.

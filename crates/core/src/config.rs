@@ -169,6 +169,22 @@ impl Config {
         self.transport == TRANSPORT_GRPC
     }
 
+    /// The most bytes one archive-file block can decompress to.
+    ///
+    /// A block is one hot-buffer batch, flushed once it holds `buffer.flush_bytes`
+    /// and at most one record more, so it never passes `flush_bytes` plus the
+    /// largest record. A direct record is bounded by `grpc.max_message_size`, a
+    /// bus record by the pipeline's record ceiling.
+    #[must_use]
+    pub fn max_block_bytes(&self) -> usize {
+        let record = if self.is_direct() {
+            self.grpc.max_message_size
+        } else {
+            usize::try_from(scalo::transport::kafka::MESSAGE_MAX_BYTES).unwrap_or(usize::MAX)
+        };
+        self.buffer.flush_bytes.saturating_add(record)
+    }
+
     /// Whether the Kafka consumer holds each offset until the archive file
     /// holding its record completes.
     #[must_use]
@@ -889,6 +905,22 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The block limit follows the flush size plus the transport's record ceiling.
+    #[test]
+    fn the_block_limit_is_the_flush_size_plus_one_record() {
+        let mut config = Config::default();
+        config.buffer.flush_bytes = 4096;
+        config.grpc.max_message_size = 1000;
+        config.transport = TRANSPORT_GRPC.to_string();
+        assert_eq!(config.max_block_bytes(), 5096);
+
+        config.transport = TRANSPORT_KAFKA.to_string();
+        assert_eq!(config.max_block_bytes(), 4096 + 16 * 1024 * 1024);
+
+        config.buffer.flush_bytes = usize::MAX;
+        assert_eq!(config.max_block_bytes(), usize::MAX);
+    }
 
     /// The backend label follows the destination's scheme, the way the
     /// backend itself is chosen, whatever store sections the file also holds.

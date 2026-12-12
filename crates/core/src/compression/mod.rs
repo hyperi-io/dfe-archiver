@@ -7,6 +7,25 @@
 // Copyright:    (c) 2026 HYPERI PTY LIMITED
 
 use crate::{Error, Result};
+use std::io::Read;
+
+/// Append what `reader` yields to `out`, failing once `out` passes `limit` bytes.
+///
+/// Reads at most one byte past the limit, so an output the codec would expand
+/// without bound never grows past `limit + 1`.
+fn read_within(reader: impl Read, out: &mut Vec<u8>, limit: usize, codec: &str) -> Result<()> {
+    let remaining = u64::try_from(limit - out.len().min(limit)).unwrap_or(u64::MAX);
+    reader
+        .take(remaining.saturating_add(1))
+        .read_to_end(out)
+        .map_err(|e| Error::Compression(format!("{codec} decompress failed: {e}")))?;
+    if out.len() > limit {
+        return Err(Error::Compression(format!(
+            "{codec} block expands past the {limit} byte limit"
+        )));
+    }
+    Ok(())
+}
 
 /// Compression codec trait
 pub trait Compressor {
@@ -17,12 +36,13 @@ pub trait Compressor {
     /// Returns an error when the codec fails to encode `data`.
     fn compress(&self, data: &[u8]) -> Result<Vec<u8>>;
 
-    /// Decompress data
+    /// Decompress data, reading no more than `limit` bytes of output.
     ///
     /// # Errors
     ///
-    /// Returns an error when `data` is not valid for the codec.
-    fn decompress(&self, data: &[u8]) -> Result<Vec<u8>>;
+    /// Returns an error when `data` is not valid for the codec, or when it
+    /// decompresses to more than `limit` bytes.
+    fn decompress(&self, data: &[u8], limit: usize) -> Result<Vec<u8>>;
 
     /// Get file extension for this codec
     fn extension(&self) -> &'static str;
@@ -39,7 +59,12 @@ impl Compressor for NoCompressor {
         Ok(data.to_vec())
     }
 
-    fn decompress(&self, data: &[u8]) -> Result<Vec<u8>> {
+    fn decompress(&self, data: &[u8], limit: usize) -> Result<Vec<u8>> {
+        if data.len() > limit {
+            return Err(Error::Compression(format!(
+                "none block is past the {limit} byte limit"
+            )));
+        }
         Ok(data.to_vec())
     }
 
@@ -79,9 +104,12 @@ impl Compressor for ZstdCompressor {
             .map_err(|e| Error::Compression(format!("zstd compress failed: {e}")))
     }
 
-    fn decompress(&self, data: &[u8]) -> Result<Vec<u8>> {
-        zstd::decode_all(data)
-            .map_err(|e| Error::Compression(format!("zstd decompress failed: {e}")))
+    fn decompress(&self, data: &[u8], limit: usize) -> Result<Vec<u8>> {
+        let decoder = zstd::stream::read::Decoder::new(data)
+            .map_err(|e| Error::Compression(format!("zstd decompress failed: {e}")))?;
+        let mut decompressed = Vec::new();
+        read_within(decoder, &mut decompressed, limit, "zstd")?;
+        Ok(decompressed)
     }
 
     fn extension(&self) -> &'static str {
@@ -110,16 +138,17 @@ impl Compressor for Lz4Compressor {
             .map_err(|e| Error::Compression(format!("lz4 compress finish failed: {e}")))
     }
 
-    fn decompress(&self, data: &[u8]) -> Result<Vec<u8>> {
-        use std::io::Read;
-
+    fn decompress(&self, data: &[u8], limit: usize) -> Result<Vec<u8>> {
         // The decoder ends its stream at each frame's end, and a file holds one frame a flush.
         let mut rest = data;
         let mut decompressed = Vec::new();
         while !rest.is_empty() {
-            lz4_flex::frame::FrameDecoder::new(&mut rest)
-                .read_to_end(&mut decompressed)
-                .map_err(|e| Error::Compression(format!("lz4 decompress failed: {e}")))?;
+            read_within(
+                lz4_flex::frame::FrameDecoder::new(&mut rest),
+                &mut decompressed,
+                limit,
+                "lz4",
+            )?;
         }
         Ok(decompressed)
     }
@@ -150,13 +179,14 @@ impl Compressor for SnappyCompressor {
             .map_err(|e| Error::Compression(format!("snappy compress finish failed: {e}")))
     }
 
-    fn decompress(&self, data: &[u8]) -> Result<Vec<u8>> {
-        use std::io::Read;
-
+    fn decompress(&self, data: &[u8], limit: usize) -> Result<Vec<u8>> {
         let mut decompressed = Vec::new();
-        snap::read::FrameDecoder::new(data)
-            .read_to_end(&mut decompressed)
-            .map_err(|e| Error::Compression(format!("snappy decompress failed: {e}")))?;
+        read_within(
+            snap::read::FrameDecoder::new(data),
+            &mut decompressed,
+            limit,
+            "snappy",
+        )?;
         Ok(decompressed)
     }
 
@@ -206,16 +236,12 @@ impl Compressor for GzipCompressor {
             .map_err(|e| Error::Compression(format!("gzip compress finish failed: {e}")))
     }
 
-    fn decompress(&self, data: &[u8]) -> Result<Vec<u8>> {
+    fn decompress(&self, data: &[u8], limit: usize) -> Result<Vec<u8>> {
         use flate2::read::MultiGzDecoder;
-        use std::io::Read;
 
         // Every flush appends a gzip member, and a file holds many.
-        let mut decoder = MultiGzDecoder::new(data);
         let mut decompressed = Vec::new();
-        decoder
-            .read_to_end(&mut decompressed)
-            .map_err(|e| Error::Compression(format!("gzip decompress failed: {e}")))?;
+        read_within(MultiGzDecoder::new(data), &mut decompressed, limit, "gzip")?;
         Ok(decompressed)
     }
 
@@ -272,6 +298,8 @@ pub fn compressor_for(
 mod tests {
     use super::*;
 
+    const TEST_LIMIT: usize = 16 * 1024 * 1024;
+
     const TEST_DATA: &[u8] = b"hello world this is test data that should compress well when repeated hello world this is test data that should compress well when repeated";
 
     /// `enabled: false` must win over the codec. The default codec is `zstd`, so
@@ -326,7 +354,9 @@ mod tests {
     fn test_zstd_roundtrip() {
         let compressor = ZstdCompressor::default();
         let compressed = compressor.compress(TEST_DATA).expect("compress");
-        let decompressed = compressor.decompress(&compressed).expect("decompress");
+        let decompressed = compressor
+            .decompress(&compressed, TEST_LIMIT)
+            .expect("decompress");
         assert_eq!(decompressed, TEST_DATA);
         assert!(compressed.len() < TEST_DATA.len());
     }
@@ -335,7 +365,9 @@ mod tests {
     fn test_lz4_roundtrip() {
         let compressor = Lz4Compressor;
         let compressed = compressor.compress(TEST_DATA).expect("compress");
-        let decompressed = compressor.decompress(&compressed).expect("decompress");
+        let decompressed = compressor
+            .decompress(&compressed, TEST_LIMIT)
+            .expect("decompress");
         assert_eq!(decompressed, TEST_DATA);
     }
 
@@ -343,7 +375,9 @@ mod tests {
     fn test_snappy_roundtrip() {
         let compressor = SnappyCompressor;
         let compressed = compressor.compress(TEST_DATA).expect("compress");
-        let decompressed = compressor.decompress(&compressed).expect("decompress");
+        let decompressed = compressor
+            .decompress(&compressed, TEST_LIMIT)
+            .expect("decompress");
         assert_eq!(decompressed, TEST_DATA);
     }
 
@@ -351,7 +385,9 @@ mod tests {
     fn test_gzip_roundtrip() {
         let compressor = GzipCompressor::default();
         let compressed = compressor.compress(TEST_DATA).expect("compress");
-        let decompressed = compressor.decompress(&compressed).expect("decompress");
+        let decompressed = compressor
+            .decompress(&compressed, TEST_LIMIT)
+            .expect("decompress");
         assert_eq!(decompressed, TEST_DATA);
     }
 
@@ -380,7 +416,7 @@ mod tests {
                 .compress(b"")
                 .unwrap_or_else(|e| panic!("{codec} compress empty: {e}"));
             let decompressed = c
-                .decompress(&compressed)
+                .decompress(&compressed, TEST_LIMIT)
                 .unwrap_or_else(|e| panic!("{codec} decompress empty: {e}"));
             assert!(decompressed.is_empty(), "{codec} should roundtrip empty");
         }
@@ -395,7 +431,7 @@ mod tests {
                 .compress(&large)
                 .unwrap_or_else(|e| panic!("{codec} compress large: {e}"));
             let decompressed = c
-                .decompress(&compressed)
+                .decompress(&compressed, TEST_LIMIT)
                 .unwrap_or_else(|e| panic!("{codec} decompress large: {e}"));
             assert_eq!(decompressed.len(), large.len(), "{codec} roundtrip large");
         }
@@ -406,7 +442,7 @@ mod tests {
         let garbage = b"this is not compressed data at all";
         for codec in &["zstd", "lz4", "snappy", "gzip"] {
             let c = create_compressor(codec, 0).expect(codec);
-            let result = c.decompress(garbage);
+            let result = c.decompress(garbage, TEST_LIMIT);
             assert!(result.is_err(), "{codec} should error on corrupted data");
         }
     }
@@ -428,11 +464,51 @@ mod tests {
                 .flat_map(|flush| c.compress(flush).expect("compress"))
                 .collect();
             assert_eq!(
-                c.decompress(&file)
+                c.decompress(&file, TEST_LIMIT)
                     .unwrap_or_else(|e| panic!("{codec}: {e}")),
                 flushes.concat(),
                 "{codec} reads every flush"
             );
+        }
+    }
+
+    /// A block is read up to the limit and no further: exactly the limit
+    /// passes, one byte more fails, and a block expanding far past it fails
+    /// without being read whole.
+    #[test]
+    fn decompress_stops_at_the_limit_for_every_codec() {
+        // A single flush, and a file of appended flushes whose sum passes the limit.
+        let flushes: [&[u8]; 2] = [&[b'x'; 1000], &[b'y'; 1000]];
+        for codec in ["none", "zstd", "lz4", "snappy", "gzip"] {
+            let c = create_compressor(codec, 3).expect(codec);
+            let one = c.compress(flushes[0]).expect("compress");
+            let two: Vec<u8> = flushes
+                .iter()
+                .flat_map(|flush| c.compress(flush).expect("compress"))
+                .collect();
+            let bomb = c.compress(&vec![b'z'; 64 * 1024 * 1024]).expect("compress");
+            let cases: [(&[u8], usize, Option<usize>); 8] = [
+                (&one, 1000, Some(1000)),
+                (&one, 1001, Some(1000)),
+                (&one, 999, None),
+                (&one, 0, None),
+                (&two, 2000, Some(2000)),
+                (&two, 1999, None),
+                (&two, 1000, None),
+                (&bomb, 1024 * 1024, None),
+            ];
+            for (data, limit, expected) in cases {
+                let got = c.decompress(data, limit);
+                match expected {
+                    Some(len) => {
+                        assert_eq!(got.expect("within limit").len(), len, "{codec} {limit}");
+                    }
+                    None => assert!(
+                        matches!(&got, Err(Error::Compression(m)) if m.contains("limit")),
+                        "{codec} limit {limit}: {got:?}"
+                    ),
+                }
+            }
         }
     }
 

@@ -71,7 +71,7 @@ fn bench_decompression(c: &mut Criterion) {
         group.bench_with_input(
             BenchmarkId::new(*codec, "1mb"),
             compressed_data,
-            |b, compressed| b.iter(|| compressor.decompress(black_box(compressed))),
+            |b, compressed| b.iter(|| compressor.decompress(black_box(compressed), data.len())),
         );
     }
 
