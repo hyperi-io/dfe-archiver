@@ -141,7 +141,7 @@ impl TransportAdapter {
                 );
                 KafkaMessage::new(
                     record.key,
-                    record.payload.to_vec(),
+                    record.payload,
                     topic,
                     partition,
                     offset,

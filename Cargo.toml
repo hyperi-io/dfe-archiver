@@ -57,6 +57,8 @@ tokio-util = { version = ">=0.7.20, <0.8", features = ["time"] }
 serde = { version = ">=1.0.229, <2", features = ["derive"] }
 serde_json = ">=1.0.157, <2"
 
+bytes = ">=1.12.2, <2"
+
 thiserror = ">=2.0.21, <3"
 
 zstd = ">=0.14.5, <0.15"
