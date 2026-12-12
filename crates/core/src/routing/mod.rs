@@ -18,6 +18,11 @@ use tracing::trace;
 /// The escape byte [`path_segment`] writes before two hex digits.
 const SEGMENT_ESCAPE: u8 = b'=';
 
+/// The longest record-carried value that names a folder. A longer one routes as
+/// a missing value does, so the encoded path stays under an object store's key
+/// limit and a hostile value never becomes a destination.
+pub const MAX_ROUTED_VALUE_BYTES: usize = 255;
+
 /// Upper-case hex digits, indexed by nibble.
 const HEX_DIGITS: &[u8; 16] = b"0123456789ABCDEF";
 
@@ -132,10 +137,10 @@ impl Router {
     ///
     /// On the direct transport the topic is the sender's routing key, so it is
     /// encoded as any other record-carried value is, and a record pushed with
-    /// none goes under `default_segment`.
+    /// none, or one past [`MAX_ROUTED_VALUE_BYTES`], goes under `default_segment`.
     #[must_use]
     pub fn topic_destination(&self, message: &KafkaMessage) -> CompactString {
-        if message.topic.is_empty() {
+        if !routable_topic(&message.topic) {
             return CompactString::from(self.config.default_segment.as_str());
         }
         match path_segment(&message.topic) {
@@ -155,15 +160,18 @@ impl Router {
 
         let fields = self.expression_fields();
         let mut destination = String::new();
-        // A record pushed with no routing key has no topic, so no topic folder.
-        if !message.topic.is_empty() {
+        // A record pushed with no routing key, or an over-long one, has no topic folder.
+        let has_topic = routable_topic(&message.topic);
+        if has_topic {
             destination.push_str(&path_segment(&message.topic));
         }
         let mut fallback_fields = Vec::new();
 
         self.paths.read(&message.payload, |values| {
             for ((index, field), slot) in fields.iter().enumerate().zip(values.iter()) {
-                let value = segment_text(slot)?.filter(|value| !value.trim().is_empty());
+                let value = segment_text(slot)?.filter(|value| {
+                    !value.trim().is_empty() && value.len() <= MAX_ROUTED_VALUE_BYTES
+                });
                 let resolved = if let Some(value) = &value {
                     // Record-carried, so attacker-controlled: one encoded segment.
                     path_segment(value)
@@ -172,7 +180,7 @@ impl Router {
                     Cow::Borrowed(self.config.default_segment.as_str())
                 };
                 trace!(field = %field, value = %resolved, "Expression routing field");
-                if index > 0 || !message.topic.is_empty() {
+                if index > 0 || has_topic {
                     destination.push('/');
                 }
                 destination.push_str(&resolved);
@@ -185,6 +193,12 @@ impl Router {
             fallback_fields,
         })
     }
+}
+
+/// Whether a record's topic names a folder: present and within
+/// [`MAX_ROUTED_VALUE_BYTES`].
+fn routable_topic(topic: &str) -> bool {
+    !topic.is_empty() && topic.len() <= MAX_ROUTED_VALUE_BYTES
 }
 
 /// A configured field as a path: each `.` steps into an object, and nothing
@@ -607,6 +621,106 @@ mod tests {
             .route(&make_message("events", r#"{"_org_id":"..","kind":"a/b"}"#))
             .expect("route");
         assert_eq!(outcome.destination.as_str(), "events/=2E=2E/a=2Fb");
+    }
+
+    // ---- value length ----
+
+    fn field_router() -> Router {
+        Router::new(RoutingConfig {
+            mode: "expression".to_string(),
+            expression_fields: Some(vec!["_org_id".to_string()]),
+            default_segment: "default".to_string(),
+        })
+    }
+
+    /// A routed value at the cap routes under its encoded text, one byte past it
+    /// routes as a missing value does, and the cap counts decoded bytes.
+    #[test]
+    fn a_routed_value_past_the_cap_takes_the_default_segment_and_reports_a_fallback() {
+        let at_cap = MAX_ROUTED_VALUE_BYTES;
+        // 85 euro signs are 255 bytes, 86 are 258.
+        let cases: [(String, Option<String>); 8] = [
+            ("a".repeat(at_cap), Some("a".repeat(at_cap))),
+            ("a".repeat(at_cap + 1), None),
+            ("/".repeat(at_cap), Some("=2F".repeat(at_cap))),
+            ("/".repeat(at_cap + 1), None),
+            ("\u{20ac}".repeat(85), Some("=E2=82=AC".repeat(85))),
+            ("\u{20ac}".repeat(86), None),
+            (
+                "a".repeat(at_cap - 1) + "/",
+                Some("a".repeat(at_cap - 1) + "=2F"),
+            ),
+            ("a".repeat(1_000_000), None),
+        ];
+        let router = field_router();
+        for (value, segment) in cases {
+            let payload = format!(r#"{{"_org_id":"{value}"}}"#);
+            let outcome = router
+                .route(&make_message("events", &payload))
+                .expect("route");
+            let label = format!("{} bytes", value.len());
+            if let Some(segment) = segment {
+                assert_eq!(outcome.destination, format!("events/{segment}"), "{label}");
+                assert!(outcome.fallback_fields.is_empty(), "{label}");
+            } else {
+                assert_eq!(outcome.destination.as_str(), "events/default", "{label}");
+                assert_eq!(outcome.fallback_fields, vec![0], "{label}");
+            }
+        }
+    }
+
+    /// A number is routed under the text the record writes, which is capped too.
+    #[test]
+    fn a_number_past_the_cap_takes_the_default_segment() {
+        let digits = "7".repeat(MAX_ROUTED_VALUE_BYTES + 1);
+        let outcome = field_router()
+            .route(&make_message(
+                "events",
+                &format!(r#"{{"_org_id":{digits}}}"#),
+            ))
+            .expect("route");
+        assert_eq!(outcome.destination.as_str(), "events/default");
+        assert_eq!(outcome.fallback_fields, vec![0]);
+    }
+
+    /// A direct sender's topic is capped like a field value: under topic routing
+    /// it falls to `default_segment`, under expression routing it has no folder.
+    #[test]
+    fn a_topic_past_the_cap_is_treated_as_no_topic() {
+        let topic_router = Router::new(RoutingConfig {
+            mode: "topic".to_string(),
+            ..Default::default()
+        });
+        let at_cap = "t".repeat(MAX_ROUTED_VALUE_BYTES);
+        let past_cap = "t".repeat(MAX_ROUTED_VALUE_BYTES + 1);
+        for (topic, expected) in [(&at_cap, at_cap.as_str()), (&past_cap, "default")] {
+            let message = make_message(topic, "{}");
+            assert_eq!(
+                topic_router.route(&message).expect("route").destination,
+                expected,
+                "{} bytes, topic mode",
+                topic.len()
+            );
+            assert_eq!(topic_router.topic_destination(&message), expected);
+        }
+
+        let router = field_router();
+        let org = r#"{"_org_id":"acme"}"#;
+        assert_eq!(
+            router
+                .route(&make_message(&at_cap, org))
+                .expect("route")
+                .destination,
+            format!("{at_cap}/acme")
+        );
+        assert_eq!(
+            router
+                .route(&make_message(&past_cap, org))
+                .expect("route")
+                .destination
+                .as_str(),
+            "acme"
+        );
     }
 
     // ---- nesting depth ----

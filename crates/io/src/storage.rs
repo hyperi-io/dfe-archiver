@@ -2397,7 +2397,7 @@ mod tests {
             assert_eq!(blocks.len(), 3, "{codec}: one block a flush");
             let per_block: Vec<u8> = blocks
                 .iter()
-                .flat_map(|block| own.decompress(block).expect("block decompress"))
+                .flat_map(|block| own.decompress(block, usize::MAX).expect("block decompress"))
                 .collect();
             assert_eq!(
                 per_block, records,
