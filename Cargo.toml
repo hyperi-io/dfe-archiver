@@ -46,7 +46,7 @@ dfe-archiver-core = { path = "crates/core" }
 dfe-archiver-io = { path = "crates/io" }
 
 # The floor moves with `release.helm.library` in .hyperi-ci.yaml.
-scalo = { version = ">=2.14.74, <3" }
+scalo = { version = ">=2.14.81, <3" }
 
 # Config-schema derivation. Same range as scalo so cargo unifies to one schemars.
 schemars = { version = ">=1.2.3, <2", default-features = false, features = ["std", "derive", "preserve_order"] }
@@ -69,7 +69,7 @@ flate2 = ">=1.1.11, <2"
 object_store = { version = ">=0.14.2, <0.15", features = ["aws", "gcp", "azure"] }
 rustls = { version = ">=0.23.48, <0.24", default-features = false, features = ["std", "tls12", "aws_lc_rs"] }
 humantime = ">=2.4.0, <3"
-rand = ">=0.10.4, <0.11"
+rand = ">=0.10.5, <0.11"
 # The e2e MinIO fixture's client only. Default features off drops the legacy
 # `rustls` feature and its unmaintained rustls-webpki, so the rest are re-listed.
 aws-sdk-s3 = { version = ">=1.164.0, <2", default-features = false, features = [
@@ -79,7 +79,7 @@ aws-sdk-s3 = { version = ">=1.164.0, <2", default-features = false, features = [
     "sigv4a",
 ] }
 
-jiff = ">=1.1.0, <2"
+jiff = ">=1.1.1, <2"
 parking_lot = ">=0.13.0, <0.14"
 rayon = ">=1.12, <2"
 dashmap = ">=6.2.1, <7"
@@ -111,7 +111,7 @@ criterion = { version = ">=0.8.2, <0.9", features = ["html_reports", "async_toki
 proptest = ">=1.12.0, <2"
 tokio-test = ">=0.4.6, <0.5"
 test-log = { version = ">=0.2.21, <0.3", features = ["trace"] }
-walkdir = ">=3.0.0, <4"
+walkdir = ">=3.1.0, <4"
 reqwest = ">=0.13.5, <0.14"
 rcgen = { version = ">=0.14.12, <0.15", default-features = false, features = ["aws_lc_rs", "pem"] }
 # No linking feature: scalo's transport-kafka picks it per target, and rdkafka-sys
