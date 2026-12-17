@@ -62,9 +62,9 @@ DURATION="${PGO_WORKLOAD_DURATION_SECS:-300}"
 # pattern that picks the right colon out of "${VAR:-name:tag}", and RE2 has no
 # lookahead to do that cleanly.
 # renovate: datasource=docker depName=redpandadata/redpanda
-KAFKA_TAG="v26.2.7"
+KAFKA_TAG="v26.2.8"
 # Index digest of KAFKA_TAG: docker pulls by digest, so a tag bump moves this with it.
-KAFKA_DIGEST="sha256:43545ee03966431f5451e0b3c1e651b39fbe3eb383360220311021f50133b649"
+KAFKA_DIGEST="sha256:4c1941bf2ed85373bca4fc1a290b0462738e0ef2369c018ef006e56461f77f5d"
 KAFKA_IMAGE="${PGO_WORKLOAD_KAFKA_IMAGE:-docker.redpanda.com/redpandadata/redpanda:${KAFKA_TAG}@${KAFKA_DIGEST}}"
 KEEP="${PGO_WORKLOAD_KEEP:-0}"
 
