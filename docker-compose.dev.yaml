@@ -45,7 +45,7 @@ services:
 
   redpanda-console:
     # renovate: datasource=docker depName=redpandadata/console
-    image: redpandadata/console:v3.14.0@sha256:5deb20e3ec84781d137231a23ebc3520e012e8e83d59bee25355f7fba1010a12
+    image: redpandadata/console:v3.15.0@sha256:aa055a971965606f89c00cc2367e38c95f93f0cb3a4ff96701cbb117af8e23f8
     container_name: archiver-console
     depends_on:
       redpanda:

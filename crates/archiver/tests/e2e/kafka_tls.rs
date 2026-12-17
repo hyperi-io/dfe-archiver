@@ -106,9 +106,13 @@ async fn a_consumer_trusts_the_broker_ca_named_by_ssl_cert_file() {
     let broker = TlsBroker::start(&SUITE, "kafka_tls_ssl_cert_file")
         .await
         .unwrap_or_else(|e| panic!("TLS broker: {e}"));
-    produce(&broker, 20).await;
     let floor_dir = tempfile::tempdir().expect("floor dir");
     let floor = floor_dir.path().join("openssl.cnf");
+    let ca = broker.pki.file("ca.crt");
+    // OpenSSL reads the floor file once, when the process first starts it, so
+    // a scalo client writes the file before the producer below starts OpenSSL.
+    consume(&broker, "tls-floor", &ca, &floor, 0, Duration::ZERO).await;
+    produce(&broker, 20).await;
 
     let rogue = broker.pki.file("rogue-ca.crt");
     let read = consume(
@@ -125,7 +129,6 @@ async fn a_consumer_trusts_the_broker_ca_named_by_ssl_cert_file() {
         "a CA that did not sign the broker's certificate verified it"
     );
 
-    let ca = broker.pki.file("ca.crt");
     let read = consume(
         &broker,
         "tls-trusted",

@@ -422,6 +422,18 @@ $defs:
         description: Why this peer can't do the profile, logged once at startup.
         type: string
         default: ""
+      extends:
+        description: |-
+          Published configurations to add: `mozilla-modern`,
+          `mozilla-intermediate` or `iana-recommended`.
+        anyOf:
+        - type: string
+        - type: array
+          items:
+            type:
+            - string
+            - integer
+        default: []
       versions:
         description: Versions to add, such as `tls12`.
         anyOf:
