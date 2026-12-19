@@ -114,8 +114,7 @@ impl ServiceApp for App {
             kafka_topics = %config.kafka.topics.join(","),
             destination = %config.archive.destination,
             storage_backend = %config.archive.backend_name(),
-            compression_codec = %config.compression.codec,
-            compression_level = config.compression.level,
+            compression = %config.compression,
             "Configuration loaded"
         );
         if let Some(roll_interval_secs) = config.long_held_roll_interval() {

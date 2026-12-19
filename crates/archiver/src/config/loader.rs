@@ -7,11 +7,13 @@
 // Copyright:    (c) 2026 HYPERI PTY LIMITED
 
 use dfe_archiver_core::archive::{PATH_TEMPLATE_PLACEHOLDERS, unknown_placeholders};
-use dfe_archiver_core::config::{
-    COMPRESSION_CODECS, Config, ENV_PREFIX, TRANSPORT_GRPC, TRANSPORT_KAFKA,
-};
+use dfe_archiver_core::config::{Config, ENV_PREFIX, TRANSPORT_GRPC, TRANSPORT_KAFKA};
 use dfe_archiver_core::{Error, Result};
+use scalo::compression::{Accepts, Codec};
 use tracing::info;
+
+/// The codecs `compression` takes, each at a level in its own range.
+const COMPRESSION: Accepts = Accepts::new("compression", &Codec::ALL);
 
 /// Load configuration with cascade: ENV -> .env -> file -> defaults
 ///
@@ -33,6 +35,7 @@ use tracing::info;
 /// Returns an error when the config file cannot be read or parsed, or the result fails [`validate_config`].
 pub fn load_config(config_path: Option<&str>) -> Result<Config> {
     refuse_removed_env(ENV_PREFIX)?;
+    refuse_unknown_codec_env(ENV_PREFIX)?;
 
     let config: Config = scalo::config::load_typed(config_path, ENV_PREFIX)
         .map_err(|e| Error::Config(format!("failed to load config: {e}")))?;
@@ -62,6 +65,19 @@ fn refuse_removed_env(prefix: &str) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Refuse a `COMPRESSION_CODEC` no codec answers to, which `apply_flat_env`
+/// would otherwise skip with a warning, so a typo can't archive in zstd.
+fn refuse_unknown_codec_env(prefix: &str) -> Result<()> {
+    let name = format!("{prefix}_COMPRESSION_CODEC");
+    match std::env::var(&name) {
+        Ok(value) if !value.is_empty() => value
+            .parse::<Codec>()
+            .map(drop)
+            .map_err(|e| Error::Config(format!("{name}: {e}"))),
+        _ => Ok(()),
+    }
 }
 
 /// Validate configuration
@@ -158,12 +174,9 @@ pub fn validate_config(config: &Config) -> Result<()> {
 
     require_gcs_key_json(config)?;
 
-    if !COMPRESSION_CODECS.contains(&config.compression.codec.as_str()) {
-        return Err(Error::Config(format!(
-            "compression.codec must be one of: {}",
-            COMPRESSION_CODECS.join(", ")
-        )));
-    }
+    COMPRESSION
+        .check(config.compression)
+        .map_err(|e| Error::Config(e.to_string()))?;
 
     // `Router::route` honours "expression" and treats every other value as
     // "topic", so without this check a misspelt mode is indistinguishable from
@@ -275,6 +288,7 @@ fn require_dlq_topic_names(config: &Config) -> Result<()> {
 #[allow(clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
+    use scalo::compression::Compression;
     use scalo::config::flat_env::Normalize;
 
     #[test]
@@ -463,13 +477,97 @@ mod tests {
         assert!(result.is_err());
     }
 
+    /// A codec name no codec answers to, in the environment, stops the load
+    /// naming the variable. A name in another case reads as that codec.
     #[test]
-    fn test_invalid_compression_codec_fails() {
-        let mut config = Config::default();
-        config.compression.codec = "invalid".to_string();
+    fn an_unknown_codec_in_the_environment_is_refused() {
+        let name = format!("{ENV_PREFIX}_COMPRESSION_CODEC");
+        for (value, valid) in [("gzip", true), ("GZIP", true), ("", true), ("gzp", false)] {
+            let result =
+                temp_env::with_var(&name, Some(value), || refuse_unknown_codec_env(ENV_PREFIX));
+            match result {
+                Ok(()) => assert!(valid, "{value:?} accepted"),
+                Err(e) => {
+                    assert!(!valid, "{value:?}: {e}");
+                    assert!(e.to_string().contains(&name), "{e}");
+                }
+            }
+        }
+    }
 
-        let result = validate_config(&config);
-        assert!(result.is_err());
+    /// A level the codec doesn't take, or outside its range, fails validation.
+    #[test]
+    fn a_compression_level_the_codec_does_not_take_fails() {
+        let mut config = Config::default();
+        config.kafka.brokers = vec!["localhost:9092".to_string()];
+        let cases = [
+            (Compression::new(Codec::Zstd), true),
+            (Compression::new(Codec::Zstd).with_level(22), true),
+            (Compression::new(Codec::Zstd).with_level(23), false),
+            (Compression::new(Codec::Gzip).with_level(9), true),
+            (Compression::new(Codec::Gzip).with_level(0), false),
+            (Compression::new(Codec::Lz4), true),
+            (Compression::new(Codec::Lz4).with_level(1), false),
+            (Compression::new(Codec::Snappy).with_level(1), false),
+            (Compression::NONE, true),
+            (Compression::NONE.with_level(1), false),
+        ];
+        for (compression, valid) in cases {
+            config.compression = compression;
+            assert_eq!(
+                validate_config(&config).is_ok(),
+                valid,
+                "{compression} should {}",
+                if valid { "validate" } else { "fail" }
+            );
+        }
+    }
+
+    /// The compression block takes `codec` and `level` and nothing else, and
+    /// reads the codec in lower case, so a key the setting no longer has or a
+    /// spelling it doesn't know stops the load at that name.
+    #[test]
+    fn a_compression_block_with_an_unknown_key_or_codec_fails_the_load() {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let path = dir.path().join("config.yaml");
+        for (compression, named) in [
+            ("enabled: false\n", "enabled"),
+            ("codec: zstd\n  enabled: true\n", "enabled"),
+            ("codec: Zstd\n", "Zstd"),
+            ("codec: bogus\n", "bogus"),
+            ("level: 5\n", "codec"),
+        ] {
+            std::fs::write(
+                &path,
+                format!("kafka:\n  brokers: [\"localhost:9092\"]\ncompression:\n  {compression}"),
+            )
+            .expect("write config");
+            let error = load_config(Some(&path.display().to_string()))
+                .expect_err(compression)
+                .to_string();
+            assert!(error.contains(named), "{compression}: {error}");
+        }
+    }
+
+    /// An unset level takes the codec's default, so a file that names only a
+    /// codec gets gzip 6 where it once got 3.
+    #[test]
+    fn a_compression_block_naming_only_a_codec_takes_the_codecs_default_level() {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let path = dir.path().join("config.yaml");
+        std::fs::write(
+            &path,
+            "kafka:\n  brokers: [\"localhost:9092\"]\ncompression:\n  codec: gzip\n",
+        )
+        .expect("write config");
+        let config = load_config(Some(&path.display().to_string())).expect("config loads");
+        assert_eq!(config.compression, Compression::new(Codec::Gzip));
+        assert_eq!(config.compression.effective_level(), Some(6));
+        assert_eq!(
+            Config::default().compression,
+            Compression::new(Codec::Zstd),
+            "no compression block is zstd at its default level"
+        );
     }
 
     #[test]
@@ -708,24 +806,6 @@ mod tests {
         config.archive.multipart_chunk_size = 1024; // 1KB < 5MB minimum
 
         assert!(validate_config(&config).is_err());
-    }
-
-    #[test]
-    fn test_codec_case_sensitive() {
-        let mut config = Config::default();
-        config.kafka.brokers = vec!["localhost:9092".to_string()];
-
-        config.compression.codec = "Zstd".to_string();
-        assert!(
-            validate_config(&config).is_err(),
-            "uppercase Zstd should fail"
-        );
-
-        config.compression.codec = "GZIP".to_string();
-        assert!(
-            validate_config(&config).is_err(),
-            "uppercase GZIP should fail"
-        );
     }
 
     /// `Router::route` matches `routing.mode` on the exact string "expression"

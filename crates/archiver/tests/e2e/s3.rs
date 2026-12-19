@@ -111,7 +111,7 @@ async fn test_s3_multipart_large_file() {
 #[tokio::test]
 async fn test_s3_archive_roundtrip() {
     use dfe_archiver::archive::{ArchiveWriter, RollingPolicy};
-    use dfe_archiver::compression::create_compressor;
+    use dfe_archiver::compression::{Codec, Compression};
     let (_staging_dir, staging) = common::staging();
 
     let Some(s3) = common::acquire_s3("test_s3_archive_roundtrip", "archive-test").await else {
@@ -131,7 +131,7 @@ async fn test_s3_archive_roundtrip() {
         max_age_secs: 3600,
     };
 
-    let compressor = create_compressor("zstd", 3).expect("create compressor");
+    let compressor = Compression::new(Codec::Zstd);
     let storage = create_backend(&archive_config, &staging).expect("create storage");
 
     let mut writer = ArchiveWriter::new(archive_config, policy, compressor, storage);
@@ -167,7 +167,7 @@ async fn test_s3_archive_roundtrip() {
 #[tokio::test]
 async fn test_s3_rolling_by_size() {
     use dfe_archiver::archive::{ArchiveWriter, RollingPolicy};
-    use dfe_archiver::compression::create_compressor;
+    use dfe_archiver::compression::Compression;
     let (_staging_dir, staging) = common::staging();
 
     let Some(s3) = common::acquire_s3("test_s3_rolling_by_size", "archive-test").await else {
@@ -190,7 +190,7 @@ async fn test_s3_rolling_by_size() {
         max_age_secs: 3600,
     };
 
-    let compressor = create_compressor("none", 0).expect("create compressor");
+    let compressor = Compression::NONE;
     let storage = create_backend(&archive_config, &staging).expect("create storage");
 
     let mut writer = ArchiveWriter::new(archive_config, policy, compressor, storage);

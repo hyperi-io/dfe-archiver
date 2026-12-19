@@ -492,20 +492,16 @@ dependencies = [
  "bytes",
  "compact_str",
  "dashmap",
- "flate2",
  "indexmap",
  "jiff",
- "lz4_flex",
  "parking_lot 0.13.0",
  "scalo",
  "schemars",
  "serde",
  "serde_json",
- "snap",
  "thiserror",
  "tokio",
  "tracing",
- "zstd",
 ]
 
 [[package]]
@@ -3028,6 +3024,7 @@ dependencies = [
  "serde_ignored",
  "serde_json",
  "sha2",
+ "snap",
  "sonic-rs",
  "sysinfo",
  "system-configuration",

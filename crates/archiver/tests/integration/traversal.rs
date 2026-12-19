@@ -14,7 +14,7 @@
 use crate::common;
 use dfe_archiver::RoutingConfig;
 use dfe_archiver::archive::{ArchiveWriter, RollingPolicy};
-use dfe_archiver::compression::create_compressor;
+use dfe_archiver::compression::Compression;
 use dfe_archiver::config::ArchiveConfig;
 use dfe_archiver::io::{Staging, create_backend};
 use dfe_archiver::routing::Router;
@@ -144,7 +144,7 @@ async fn a_hostile_value_writes_under_the_archive_base() {
         let mut writer = ArchiveWriter::new(
             archive.clone(),
             RollingPolicy::default(),
-            create_compressor("none", 0).expect("compressor"),
+            Compression::NONE,
             create_backend(&archive, &staging).expect("backend"),
         );
         let written = match common::append_records(&mut writer, [br#"{"n":1}"#.as_slice()]).await {

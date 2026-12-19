@@ -129,12 +129,15 @@ properties:
       expression_fields: null
       default_segment: default
   compression:
-    description: Compression configuration
-    $ref: "#/$defs/CompressionConfig"
+    description: |-
+      Rolled-file compression. `codec` is `none`, `zstd` (`.zst`), `lz4` (LZ4
+      frame format, `.lz4`), `snappy` (snappy framing format, `.sz`) or `gzip`
+      (`.gz`). `level` is unset for the codec's default, zstd 3 and gzip 6, or a
+      level in the codec's range, and `none`, `lz4` and `snappy` take none.
+      Each flush appends one frame or gzip member.
+    $ref: "#/$defs/Compression"
     default:
       codec: zstd
-      level: 3
-      enabled: true
   dlq:
     description: |-
       Dead letter queue configuration. A field a `dlq:` block leaves out
@@ -1029,32 +1032,40 @@ $defs:
           is the deployment default org that `_org_id` takes when no sender set one.
         type: string
         default: default
-  CompressionConfig:
-    description: Compression configuration
+  Compression:
+    description: A codec and the level it runs at, as one surface's `compression` key.
     type: object
     properties:
       codec:
-        description: |-
-          Compression codec: none, zstd (`.zst`), lz4 (LZ4 frame format, `.lz4`),
-          snappy (snappy framing format, `.sz`), gzip (`.gz`). Each flush appends
-          one frame or gzip member.
-        type: string
-        default: zstd
-        enum:
-        - none
-        - zstd
-        - lz4
-        - snappy
-        - gzip
+        description: The codec.
+        $ref: "#/$defs/Codec"
       level:
-        description: Compression level (codec-specific)
-        type: integer
+        description: The level. Unset, the codec's [`default_level`](Codec::default_level).
+        type:
+        - integer
+        - "null"
         format: int32
-        default: 3
-      enabled:
-        description: Enable compression
-        type: boolean
-        default: true
+    additionalProperties: false
+    required:
+    - codec
+  Codec:
+    description: A compression codec.
+    oneOf:
+    - description: Bytes pass through unchanged.
+      type: string
+      const: none
+    - description: Zstandard, levels 1-22, default 3.
+      type: string
+      const: zstd
+    - description: LZ4, no level.
+      type: string
+      const: lz4
+    - description: gzip (deflate), levels 1-9, default 6.
+      type: string
+      const: gzip
+    - description: Snappy, no level. Its engine needs the `compression-snappy` feature.
+      type: string
+      const: snappy
   DlqConfig:
     description: Top-level DLQ configuration.
     type: object

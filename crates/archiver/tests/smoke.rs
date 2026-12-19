@@ -16,7 +16,6 @@
 #![allow(clippy::expect_used, clippy::no_effect_underscore_binding)]
 
 use dfe_archiver::archive::RollingPolicy;
-use dfe_archiver::compression::create_compressor;
 use dfe_archiver::config::{Config, validate_config};
 use dfe_archiver::io::{Staging, create_backend};
 use dfe_archiver::metrics::ArchiverMetrics;
@@ -43,10 +42,6 @@ fn smoke_startup_boots_with_default_config() {
         hot_buffer_age_secs: config.buffer.flush_age_secs,
         ..TieredBufferConfig::default()
     });
-
-    // Compressor
-    let _compressor = create_compressor(&config.compression.codec, config.compression.level)
-        .expect("default compressor");
 
     // Metrics (no exporter)
     let _metrics = ArchiverMetrics::default();

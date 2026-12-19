@@ -22,7 +22,7 @@ It writes one record per line, exactly as it arrived, then a newline. A payload 
 | gzip | `.jsonl.gz` |
 | none | `.jsonl` |
 
-`compression.enabled: false` writes uncompressed files whatever `codec` says.
+`compression.codec: none` writes uncompressed files.
 
 Each flush appends one complete frame, so a file is a standard concatenated stream. `zstd -dc`, `lz4 -dc` or `gzip -dc` reads it whole.
 

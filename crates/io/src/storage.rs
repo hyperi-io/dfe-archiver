@@ -2372,7 +2372,7 @@ mod tests {
     #[tokio::test]
     async fn every_codec_uploads_an_object_standard_decoders_read() {
         use dfe_archiver_core::archive::{ArchiveWriter, RollingPolicy};
-        use dfe_archiver_core::compression::create_compressor;
+        use dfe_archiver_core::compression::{Codec, Compression, decompress_block};
         use dfe_archiver_core::config::ArchiveConfig;
 
         let flushes: [&[u8]; 3] = [
@@ -2381,14 +2381,14 @@ mod tests {
             b"{\"id\":3}\n{\"id\":4}\n",
         ];
         let records = flushes.concat();
-        for codec in ["zstd", "gzip", "lz4", "snappy"] {
+        for codec in [Codec::Zstd, Codec::Gzip, Codec::Lz4, Codec::Snappy] {
             let (_dir, staging) = staging();
             let (store, backend) = in_memory(&staging);
-            let compressor = create_compressor(codec, 3).expect("codec");
+            let compression = Compression::new(codec);
             let mut writer = ArchiveWriter::new(
                 ArchiveConfig::default(),
                 RollingPolicy::default(),
-                compressor,
+                compression,
                 Box::new(backend),
             );
             for flush in flushes {
@@ -2400,7 +2400,6 @@ mod tests {
             writer.close().await.expect("close");
             let file = writer.take_settled().uploads.pop().expect("a staged file");
 
-            let own = create_compressor(codec, 3).expect("codec");
             let mut blocks = Vec::new();
             while let Some(block) = file.upload.block(blocks.len()).await.expect("block") {
                 blocks.push(block);
@@ -2408,7 +2407,9 @@ mod tests {
             assert_eq!(blocks.len(), 3, "{codec}: one block a flush");
             let per_block: Vec<u8> = blocks
                 .iter()
-                .flat_map(|block| own.decompress(block, usize::MAX).expect("block decompress"))
+                .flat_map(|block| {
+                    decompress_block(compression, block, usize::MAX).expect("block decompress")
+                })
                 .collect();
             assert_eq!(
                 per_block, records,
@@ -2424,11 +2425,11 @@ mod tests {
                 .await
                 .expect("bytes");
             assert_eq!(
-                decode_with_the_codecs_reader(codec, &object),
+                decode_with_the_codecs_reader(codec.name(), &object),
                 records,
                 "{codec}: the codec's own reader reads every flush"
             );
-            if let Some(decoded) = decode_with_the_command_line_tool(codec, &object) {
+            if let Some(decoded) = decode_with_the_command_line_tool(codec.name(), &object) {
                 assert_eq!(
                     decoded, records,
                     "{codec}: the command-line tool reads every flush"

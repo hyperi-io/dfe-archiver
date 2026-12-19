@@ -6,7 +6,7 @@
 // License:      BUSL-1.1
 // Copyright:    (c) 2026 HYPERI PTY LIMITED
 
-use crate::compression::Compressor;
+use crate::compression::{Compression, compress_block};
 use crate::config::ArchiveConfig;
 use crate::storage::{Closed, PendingUpload, StorageBackend};
 use crate::types::{KafkaOffset, OffsetSet};
@@ -14,7 +14,6 @@ use crate::{Error, Result};
 use bytes::Bytes;
 use jiff::Timestamp;
 use std::hash::BuildHasher;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use tracing::{debug, info};
 
@@ -253,7 +252,7 @@ struct ArchiveState {
 pub struct ArchiveWriter {
     config: ArchiveConfig,
     policy: RollingPolicy,
-    compressor: Arc<dyn Compressor + Send + Sync>,
+    compression: Compression,
     storage: Box<dyn StorageBackend + Send + Sync>,
     state: Option<ArchiveState>,
     file_seq: u64,
@@ -282,13 +281,13 @@ impl ArchiveWriter {
     pub fn new(
         config: ArchiveConfig,
         policy: RollingPolicy,
-        compressor: Box<dyn Compressor + Send + Sync>,
+        compression: Compression,
         storage: Box<dyn StorageBackend + Send + Sync>,
     ) -> Self {
         Self {
             config,
             policy,
-            compressor: Arc::from(compressor),
+            compression,
             storage,
             state: None,
             file_seq: 0,
@@ -441,10 +440,10 @@ impl ArchiveWriter {
         }
 
         let uncompressed_bytes = block.len() as u64;
-        let compressor = Arc::clone(&self.compressor);
+        let compression = self.compression;
 
         let compress_start = std::time::Instant::now();
-        let compressed = tokio::task::spawn_blocking(move || compressor.compress(&block))
+        let compressed = tokio::task::spawn_blocking(move || compress_block(compression, &block))
             .await
             .map_err(|e| {
                 crate::Error::Compression(format!("compression task join failed: {e}"))
@@ -587,16 +586,14 @@ impl ArchiveWriter {
             .replace("{seq}", &format!("{:04}", self.file_seq));
 
         let ext = &self.config.file_extension;
-        let compression_ext = self.compressor.extension();
         let token = &self.token;
 
-        if compression_ext.is_empty() {
-            format!("{path}-{:04}-{token}.{ext}", self.file_seq)
-        } else {
-            format!(
+        match self.compression.codec.extension() {
+            None => format!("{path}-{:04}-{token}.{ext}", self.file_seq),
+            Some(compression_ext) => format!(
                 "{path}-{:04}-{token}.{ext}.{compression_ext}",
                 self.file_seq
-            )
+            ),
         }
     }
 
@@ -677,12 +674,12 @@ impl ArchiveWriter {
 #[allow(clippy::expect_used, clippy::unwrap_used)]
 mod tests {
     use super::*;
-    use crate::compression::create_compressor;
+    use crate::compression::Codec;
     use crate::storage::StorageBackend;
     use async_trait::async_trait;
     use std::collections::HashMap;
-    use std::sync::Mutex;
     use std::sync::atomic::AtomicU32;
+    use std::sync::{Arc, Mutex};
 
     /// What a mock's `close` answers.
     #[derive(Clone, Copy)]
@@ -922,8 +919,8 @@ mod tests {
             file_extension: "jsonl".to_string(),
             ..Default::default()
         };
-        let compressor = create_compressor(codec, 0).expect("compressor");
-        ArchiveWriter::new(config, policy, compressor, Box::new(backend.clone()))
+        let compression = Compression::new(codec.parse::<Codec>().expect("codec"));
+        ArchiveWriter::new(config, policy, compression, Box::new(backend.clone()))
     }
 
     /// An uncompressed writer on `backend`, which a test gives a fault.
@@ -938,9 +935,9 @@ mod tests {
             file_extension: "jsonl".to_string(),
             ..Default::default()
         };
-        let compressor = create_compressor("none", 0).expect("compressor");
+        let compression = Compression::NONE;
         let backend = Box::new(MockBackend::new());
-        let writer = ArchiveWriter::new(config, RollingPolicy::default(), compressor, backend);
+        let writer = ArchiveWriter::new(config, RollingPolicy::default(), compression, backend);
 
         let ts: Timestamp = "2026-03-15T14:30:00Z".parse().unwrap();
         let path = writer.test_generate_path(&ts);
@@ -958,7 +955,7 @@ mod tests {
                 ..Default::default()
             },
             RollingPolicy::default(),
-            create_compressor("none", 0).expect("compressor"),
+            Compression::NONE,
             Box::new(MockBackend::new()),
         );
         let early: Timestamp = "2026-01-02T03:04:05Z".parse().unwrap();
@@ -977,9 +974,9 @@ mod tests {
             file_extension: "jsonl".to_string(),
             ..Default::default()
         };
-        let compressor = create_compressor("zstd", 3).expect("compressor");
+        let compression = Compression::new(Codec::Zstd);
         let backend = Box::new(MockBackend::new());
-        let writer = ArchiveWriter::new(config, RollingPolicy::default(), compressor, backend);
+        let writer = ArchiveWriter::new(config, RollingPolicy::default(), compression, backend);
 
         let ts = Timestamp::now();
         let path = writer.test_generate_path(&ts);
@@ -995,11 +992,11 @@ mod tests {
             file_extension: "jsonl".to_string(),
             ..Default::default()
         };
-        let compressor = create_compressor("snappy", 0).expect("compressor");
+        let compression = Compression::new(Codec::Snappy);
         let writer = ArchiveWriter::new(
             config,
             RollingPolicy::default(),
-            compressor,
+            compression,
             Box::new(MockBackend::new()),
         );
 
@@ -1536,9 +1533,9 @@ mod tests {
             file_extension: "jsonl".to_string(),
             ..Default::default()
         };
-        let compressor = create_compressor("none", 0).expect("compressor");
+        let compression = Compression::NONE;
         let backend = Box::new(MockBackend::new());
-        let writer = ArchiveWriter::new(config, RollingPolicy::default(), compressor, backend);
+        let writer = ArchiveWriter::new(config, RollingPolicy::default(), compression, backend);
 
         let path = writer.test_generate_path(&Timestamp::now());
         assert!(
