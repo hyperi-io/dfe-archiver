@@ -214,6 +214,8 @@ pub struct FlushStats {
 pub struct CloseStats {
     /// Total compressed bytes in the closed file
     pub compressed_bytes: u64,
+    /// Records held in the closed file
+    pub records: u64,
     /// Roll trigger reason (None for explicit close, Some for automatic roll)
     pub trigger: Option<&'static str>,
 }
@@ -243,7 +245,6 @@ pub struct ArchiveState {
     pub path: String,
     pub compressed_bytes: AtomicU64,
     pub uncompressed_bytes: AtomicU64,
-    pub records_written: AtomicU64,
     pub created_at: Timestamp,
 }
 
@@ -459,11 +460,6 @@ impl ArchiveWriter {
     pub async fn write_record(&mut self, record: &[u8]) -> Result<()> {
         self.write(record).await?;
         self.write(b"\n").await?;
-
-        if let Some(ref state) = self.state {
-            state.records_written.fetch_add(1, Ordering::Relaxed);
-        }
-
         Ok(())
     }
 
@@ -553,17 +549,19 @@ impl ArchiveWriter {
 
         if let Some(state) = self.state.take() {
             let compressed_bytes = state.compressed_bytes.load(Ordering::Relaxed);
+            let records = self.held_records;
             self.finish(&state.path).await?;
             info!(
                 path = %state.path,
                 file_size = compressed_bytes,
                 uncompressed = state.uncompressed_bytes.load(Ordering::Relaxed),
-                records = state.records_written.load(Ordering::Relaxed),
+                records,
                 trigger,
                 "Closed archive file"
             );
             self.rolls.push(CloseStats {
                 compressed_bytes,
+                records,
                 trigger: Some(trigger),
             });
         }
@@ -601,7 +599,6 @@ impl ArchiveWriter {
             path: path.clone(),
             compressed_bytes: AtomicU64::new(0),
             uncompressed_bytes: AtomicU64::new(0),
-            records_written: AtomicU64::new(0),
             created_at: now,
         });
         self.files_opened += 1;
@@ -653,16 +650,18 @@ impl ArchiveWriter {
 
         let close_stats = if let Some(state) = self.state.take() {
             let compressed_bytes = state.compressed_bytes.load(Ordering::Relaxed);
+            let records = self.held_records;
             self.finish(&state.path).await?;
             info!(
                 path = %state.path,
                 file_size = compressed_bytes,
                 uncompressed = state.uncompressed_bytes.load(Ordering::Relaxed),
-                records = state.records_written.load(Ordering::Relaxed),
+                records,
                 "Closed archive writer"
             );
             Some(CloseStats {
                 compressed_bytes,
+                records,
                 trigger: None,
             })
         } else {
@@ -1213,6 +1212,39 @@ mod tests {
             "draining twice must not double-count"
         );
         assert_eq!(backend.file_count(), rolls.len() + 1);
+    }
+
+    /// The archiver writes a batch with `write`, `flush` and `hold`, never
+    /// `write_record`, so the count of a closed file is what `hold` was given.
+    #[tokio::test]
+    async fn a_closed_file_reports_the_records_held_against_it() {
+        // A zero-second interval rolls the file at the start of the second write.
+        let (mut writer, _) = test_writer(
+            RollingPolicy {
+                max_size_bytes: 1024 * 1024,
+                max_age_secs: 0,
+            },
+            "none",
+        );
+
+        writer.write(b"a\nb\n").await.expect("write");
+        writer.flush().await.expect("flush");
+        writer.hold(offsets(0, 0..2), 2);
+
+        writer.write(b"c\n").await.expect("write");
+        writer.flush().await.expect("flush");
+        writer.hold(offsets(0, 2..3), 1);
+
+        let rolls = writer.take_rolls();
+        assert_eq!(rolls.len(), 1, "the second write rolled the first file");
+        assert_eq!(rolls[0].records, 2, "records of the file a roll closed");
+
+        let closed = writer
+            .close()
+            .await
+            .expect("close")
+            .expect("a file was open");
+        assert_eq!(closed.records, 1, "records of the file close finished");
     }
 
     /// The rolling policy has to be enforceable from the caller's timer: an
