@@ -31,7 +31,7 @@ use crate::spool_limits::SpoolLimits;
 use crate::writers::{Closing, Lookup, SharedWriter, WriterCache};
 use dfe_archiver_core::archive::{ArchiveWriter, FlushStats, PendingFile, RollingPolicy, Settled};
 use dfe_archiver_core::buffer::{StagedBatch, TieredBufferManager};
-use dfe_archiver_core::compression::{Compressor, compressor_for};
+use dfe_archiver_core::compression::{Compression, decompress_block};
 use dfe_archiver_core::config::{ArchiveConfig, BufferConfig, HELD_OFFSET_BYTES};
 use dfe_archiver_core::routing::Router;
 use dfe_archiver_core::storage::{PendingUpload, RecoveredFile, probe_sink};
@@ -192,7 +192,7 @@ struct Uploader {
     /// Where the records of a file the store refuses for good go.
     dlq: Arc<Dlq>,
     /// Reads a refused file's blocks back into records.
-    compressor: Arc<dyn Compressor + Send + Sync>,
+    compression: Compression,
     /// The most a refused file's block may decompress to: `Config::max_block_bytes`.
     block_limit: usize,
 }
@@ -301,10 +301,9 @@ impl RefusedFile<'_> {
     /// The decompressed `index`th block, `None` past the last.
     async fn block(&self, index: usize, uploader: &Uploader) -> Result<Option<Vec<u8>>> {
         match self.upload.block(index).await? {
-            Some(block) => uploader
-                .compressor
-                .decompress(&block, uploader.block_limit)
-                .map(Some),
+            Some(block) => {
+                decompress_block(uploader.compression, &block, uploader.block_limit).map(Some)
+            }
             None => Ok(None),
         }
     }
@@ -862,7 +861,7 @@ fn spawn_dlq(config: &Config) -> Result<Dlq> {
 }
 
 /// The tiered buffer on `config`, capped by `memory_limit_bytes`.
-fn hot_buffers(config: &Config, memory_limit_bytes: u64) -> Result<TieredBufferManager> {
+fn hot_buffers(config: &Config, memory_limit_bytes: u64) -> TieredBufferManager {
     let buffer_config = buffer_config(config, memory_limit_bytes);
     info!(
         flush_bytes = buffer_config.hot_buffer_size,
@@ -989,7 +988,6 @@ fn buffer_config(
         hot_buffer_records: config.buffer.flush_records,
         max_hot_bytes: usize::try_from(hot_bytes_cap).unwrap_or(usize::MAX),
         hot_buffer_age_secs: config.buffer.flush_age_secs,
-        spool_dir: config.buffer.spool_dir.clone().into(),
     }
 }
 
@@ -1038,7 +1036,7 @@ impl Archiver {
 
         let router = Router::new(config.effective_routing());
 
-        let buffer = hot_buffers(&config, memory_guard.limit_bytes())?;
+        let buffer = hot_buffers(&config, memory_guard.limit_bytes());
         let slots = upload_slots(&config);
 
         // Thresholds come from the `scaling` cascade section (`DFE_ARCHIVER_SCALING__*`).
@@ -1092,7 +1090,7 @@ impl Archiver {
             metrics: Arc::clone(&metrics),
             backend: config.archive.backend_name(),
             dlq: Arc::clone(&dlq),
-            compressor: Arc::from(compressor_for(&config.compression)?),
+            compression: config.compression,
             block_limit: config.max_block_bytes(),
         });
 
@@ -1729,7 +1727,7 @@ impl Archiver {
     /// With `archive.max_writers` open or closing, the least recently used
     /// writer is evicted and closed in the background, and a new one waits
     /// for that close to finish.
-    async fn writer_for(&self, destination: &str) -> Result<SharedWriter> {
+    async fn writer_for(&self, destination: &str) -> SharedWriter {
         let lookup = self
             .writers
             .lookup(destination, |evicted, writer, slot| {
@@ -1737,10 +1735,10 @@ impl Archiver {
             })
             .await;
         match lookup {
-            Lookup::Open(writer) => Ok(writer),
+            Lookup::Open(writer) => writer,
             Lookup::Vacant(slot) => {
                 debug!(destination, "Creating new archive writer");
-                Ok(slot.fill(destination, self.create_writer(destination)?))
+                slot.fill(destination, self.create_writer(destination))
             }
         }
     }
@@ -1830,25 +1828,13 @@ impl Archiver {
 
         let mut retry = WriteRetry::default();
         let mut settled = Settled::default();
-        let outcome = loop {
-            let writer_arc = match self.writer_for(batch.destination.as_str()).await {
-                Ok(writer) => writer,
-                Err(e) => match self
-                    .after_write_failure(&mut retry, batch.destination.as_str(), e, &mut settled)
-                    .await
-                {
-                    Some(stop) => break Err(stop),
-                    None => continue,
-                },
-            };
+        let outcome = {
+            let writer_arc = self.writer_for(batch.destination.as_str()).await;
             // Held across retries, so a later batch for this destination waits behind this one.
             let mut writer = writer_arc.lock().await;
-            let attempt = loop {
-                // Write data (may trigger a roll), then flush it into the file.
-                let written = match writer.write(&batch.data).await {
-                    Ok(()) => writer.flush().await,
-                    Err(e) => Err(e),
-                };
+            loop {
+                // Compress the batch into the file, rolling first if it is due.
+                let written = writer.append_block(batch.data.clone()).await;
                 record_files_opened(&self.metrics, &mut writer);
                 record_rolls(&self.metrics, &mut writer, batch.destination.as_str());
                 match written {
@@ -1878,8 +1864,7 @@ impl Archiver {
                         }
                     }
                 }
-            };
-            break attempt;
+            }
         };
         // The batch leaves memory whether a file took it, the DLQ does, or it is withheld.
         self.memory_guard.release(leased_bytes(&batch));
@@ -2080,13 +2065,11 @@ impl Archiver {
     /// Create a new archive writer for a destination.
     ///
     /// Uses `startup_config` for archive/compression settings (restart-required).
-    fn create_writer(&self, destination: &str) -> Result<ArchiveWriter> {
+    fn create_writer(&self, destination: &str) -> ArchiveWriter {
         let policy = RollingPolicy {
             max_size_bytes: self.startup_config.archive.roll_size_bytes,
             max_age_secs: self.startup_config.roll_interval_secs(),
         };
-
-        let compressor = compressor_for(&self.startup_config.compression)?;
 
         let mut archive_config = self.startup_config.archive.clone();
         archive_config.path_template = format!(
@@ -2094,10 +2077,13 @@ impl Archiver {
             destination, self.startup_config.archive.path_template
         );
 
-        Ok(
-            ArchiveWriter::new(archive_config, policy, compressor, self.backends.backend())
-                .with_destination(destination),
+        ArchiveWriter::new(
+            archive_config,
+            policy,
+            self.startup_config.compression,
+            self.backends.backend(),
         )
+        .with_destination(destination)
     }
 
     /// Request graceful shutdown
@@ -2512,13 +2498,14 @@ mod tests {
     };
     use crate::config::validate_config;
     use crate::metrics::ArchiverMetrics;
+    use bytes::Bytes;
     use dfe_archiver_core::Error;
     use dfe_archiver_core::OffsetSet;
     use dfe_archiver_core::archive::Settled;
     use dfe_archiver_core::archive::{ArchiveWriter, PendingFile, RollingPolicy};
     use dfe_archiver_core::buffer::DEFAULT_SPOOL_DIR;
-    use dfe_archiver_core::compression::{Compressor, compressor_for};
-    use dfe_archiver_core::config::{ArchiveConfig, CompressionConfig, Config, RoutingConfig};
+    use dfe_archiver_core::compression::{Codec, Compression, compress_block};
+    use dfe_archiver_core::config::{ArchiveConfig, Config, RoutingConfig};
     use dfe_archiver_core::routing::Router;
     use dfe_archiver_core::storage::PendingUpload;
     use dfe_archiver_core::types::KafkaMessage;
@@ -2628,19 +2615,6 @@ mod tests {
         );
     }
 
-    /// The configured spool has to be the directory the buffer creates, not a
-    /// path compiled into the binary.
-    #[test]
-    fn test_configured_spool_dir_reaches_the_buffer() {
-        let mut config = Config::default();
-        config.buffer.spool_dir = "/srv/dfe/spool".to_string();
-
-        assert_eq!(
-            buffer_config(&config, GIB).spool_dir,
-            Path::new("/srv/dfe/spool"),
-        );
-    }
-
     const GIB: u64 = 1024 * 1024 * 1024;
 
     /// Every destination's buffer together takes a quarter of the memory
@@ -2705,13 +2679,10 @@ mod tests {
     /// payload and one holding a newline of its own included.
     #[test]
     fn a_batch_releases_exactly_what_its_records_leased() {
-        let spool = tempfile::TempDir::new().expect("spool");
         let mut config = Config::default();
-        config.buffer.spool_dir = spool.path().display().to_string();
         config.buffer.flush_bytes = 64;
         let buffer =
-            dfe_archiver_core::buffer::TieredBufferManager::new(buffer_config(&config, GIB))
-                .expect("buffer");
+            dfe_archiver_core::buffer::TieredBufferManager::new(buffer_config(&config, GIB));
         let guard = scalo::memory::MemoryGuard::new(scalo::memory::MemoryGuardConfig::default());
 
         let payloads: Vec<Vec<u8>> = (0..200)
@@ -2752,13 +2723,10 @@ mod tests {
     /// The first batch a buffer on `configure`d settings flushes, pushing
     /// records of [`RECORD`] bytes to one destination.
     fn first_flush(configure: impl FnOnce(&mut Config)) -> dfe_archiver_core::buffer::StagedBatch {
-        let spool = tempfile::TempDir::new().expect("spool");
         let mut config = Config::default();
-        config.buffer.spool_dir = spool.path().display().to_string();
         configure(&mut config);
         let buffer =
-            dfe_archiver_core::buffer::TieredBufferManager::new(buffer_config(&config, GIB))
-                .expect("buffer");
+            dfe_archiver_core::buffer::TieredBufferManager::new(buffer_config(&config, GIB));
         for offset in 0.. {
             let message = KafkaMessage::for_test(vec![b'x'; RECORD - 1], "events", 0, offset);
             if let Some(batch) = buffer.push("dest", message).pop() {
@@ -2850,7 +2818,7 @@ mod tests {
                 metrics: Arc::clone(&metrics),
                 backend: "memory",
                 dlq: Arc::new(Dlq::disabled()),
-                compressor: Arc::from(compressor_for(&config.compression).expect("compressor")),
+                compression: config.compression,
                 block_limit: config.max_block_bytes(),
             });
             let running = Arc::new(AtomicUsize::new(0));
@@ -2980,7 +2948,7 @@ mod tests {
             metrics,
             backend: "memory",
             dlq: Arc::new(Dlq::disabled()),
-            compressor: Arc::from(compressor_for(&CompressionConfig::default()).expect("codec")),
+            compression: Config::default().compression,
             block_limit: Config::default().max_block_bytes(),
         });
         let attempts = Arc::new(AtomicUsize::new(0));
@@ -3026,7 +2994,7 @@ mod tests {
 
         assert_eq!(config.buffer.spool_dir, DEFAULT_SPOOL_DIR);
         assert_eq!(
-            buffer_config(&config, GIB).spool_dir,
+            Path::new(&config.buffer.spool_dir),
             Path::new("/var/spool/dfe/archiver"),
         );
     }
@@ -3046,12 +3014,16 @@ mod tests {
             path_template: "{year}/{month}/{day}/{hour}/archive".to_string(),
             ..ArchiveConfig::default()
         };
-        let compressor = compressor_for(&CompressionConfig::default()).expect("compressor");
+        let compression = Config::default().compression;
         let staging = Staging::open(dir.path().join("uploads"), u64::MAX).expect("staging");
         let storage = create_backend(&archive, &staging).expect("backend");
-        let mut writer = ArchiveWriter::new(archive, RollingPolicy::default(), compressor, storage);
+        let mut writer =
+            ArchiveWriter::new(archive, RollingPolicy::default(), compression, storage);
 
-        writer.write(b"one\n").await.expect("write");
+        writer
+            .append_block(Bytes::from_static(b"one\n"))
+            .await
+            .expect("append");
         record_files_opened(&metrics, &mut writer);
 
         let rendered = manager.render();
@@ -3150,12 +3122,11 @@ mod tests {
         let dlq = Arc::new(
             Dlq::spawn(&config, "dfe-archiver", None, CancellationToken::new()).expect("dlq"),
         );
-        let compressor: Arc<dyn Compressor + Send + Sync> =
-            Arc::from(compressor_for(&CompressionConfig::default()).expect("compressor"));
+        let compression = Config::default().compression;
         let upload = BlockUpload {
             blocks: blocks
                 .iter()
-                .map(|block| compressor.compress(block).expect("compress"))
+                .map(|block| compress_block(compression, block).expect("compress"))
                 .collect(),
             discarded: AtomicBool::new(false),
         };
@@ -3172,7 +3143,7 @@ mod tests {
             metrics,
             backend: "memory",
             dlq: Arc::clone(&dlq),
-            compressor,
+            compression,
             block_limit,
         };
         let refusal = Error::refused("the store refused the object");
@@ -3302,15 +3273,22 @@ mod tests {
             path_template: "{year}/{month}/{day}/{hour}/archive".to_string(),
             ..ArchiveConfig::default()
         };
-        let compressor = compressor_for(&CompressionConfig::default()).expect("compressor");
+        let compression = Config::default().compression;
         let staging = Staging::open(dir.path().join("uploads"), u64::MAX).expect("staging");
         let storage = create_backend(&archive, &staging).expect("backend");
-        let mut writer = ArchiveWriter::new(archive, RollingPolicy::default(), compressor, storage);
+        let mut writer =
+            ArchiveWriter::new(archive, RollingPolicy::default(), compression, storage);
 
-        writer.write(b"one\n").await.expect("write");
+        writer
+            .append_block(Bytes::from_static(b"one\n"))
+            .await
+            .expect("append");
         assert_eq!(writer.take_files_opened(), 1);
 
-        writer.write(b"two\n").await.expect("write");
+        writer
+            .append_block(Bytes::from_static(b"two\n"))
+            .await
+            .expect("append");
         assert_eq!(writer.take_files_opened(), 0);
     }
 
@@ -3359,12 +3337,9 @@ mod tests {
             scalo::metrics::MetricsConfig::offline("archiver"),
         );
         let metrics = ArchiverMetrics::register(&manager, "test");
-        let spool = tempfile::TempDir::new().expect("spool");
-        let mut config = Config::default();
-        config.buffer.spool_dir = spool.path().display().to_string();
+        let config = Config::default();
         let buffer =
-            dfe_archiver_core::buffer::TieredBufferManager::new(buffer_config(&config, GIB))
-                .expect("buffer");
+            dfe_archiver_core::buffer::TieredBufferManager::new(buffer_config(&config, GIB));
 
         let mut evicted = Vec::new();
         for offset in 0..65 {
@@ -3390,8 +3365,8 @@ mod tests {
         );
     }
 
-    /// Both halves of a `write_record` can roll, so the close counter is
-    /// drained rather than returned -- returning one dropped the other.
+    /// Blocks appended between drains can each roll, so the close counter is
+    /// drained rather than returned -- returning one dropped the others.
     #[tokio::test]
     async fn test_every_roll_reaches_files_closed_total() {
         let manager = scalo::metrics::MetricsManager::with_config(
@@ -3405,31 +3380,35 @@ mod tests {
             path_template: "{year}/{month}/{day}/{hour}/archive".to_string(),
             ..ArchiveConfig::default()
         };
-        let compressor = compressor_for(&CompressionConfig::default()).expect("compressor");
+        let compression = Config::default().compression;
         let staging = Staging::open(dir.path().join("uploads"), u64::MAX).expect("staging");
         let storage = create_backend(&archive, &staging).expect("backend");
-        // A zero-second interval rolls on each half of a write_record.
+        // A zero-second interval rolls on every block after the first.
         let policy = RollingPolicy {
             max_size_bytes: 1024 * 1024,
             max_age_secs: 0,
         };
-        let mut writer = ArchiveWriter::new(archive, policy, compressor, storage);
+        let mut writer = ArchiveWriter::new(archive, policy, compression, storage);
 
-        writer.write_record(b"first").await.expect("write");
-        writer.write_record(b"second").await.expect("write");
+        for data in [&b"first\n"[..], b"second\n", b"third\n"] {
+            writer
+                .append_block(Bytes::copy_from_slice(data))
+                .await
+                .expect("append");
+        }
         record_rolls(&metrics, &mut writer, "default_land");
 
         let rendered = manager.render();
         assert!(
             rendered
                 .lines()
-                .any(|line| line == "archiver_files_closed_total 3"),
+                .any(|line| line == "archiver_files_closed_total 2"),
             "files_closed_total dropped a roll:\n{rendered}"
         );
         assert!(
             rendered
                 .lines()
-                .any(|line| line == r#"archiver_archive_roll_total{trigger="age"} 3"#),
+                .any(|line| line == r#"archiver_archive_roll_total{trigger="age"} 2"#),
             "archive_roll_total dropped a roll:\n{rendered}"
         );
     }
@@ -3481,7 +3460,7 @@ mod tests {
         new.archive.destination = "file:///srv/dfe/archive".to_string();
         new.buffer.flush_bytes += 1;
         new.routing.mode = "topic".to_string();
-        new.compression.codec = "gzip".to_string();
+        new.compression = Compression::new(Codec::Gzip);
         new.dlq.enabled = !old.dlq.enabled;
 
         assert_eq!(

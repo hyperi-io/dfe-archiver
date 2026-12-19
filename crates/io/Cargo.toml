@@ -49,11 +49,11 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 
 [dev-dependencies]
+bytes = { workspace = true }
 tempfile = { workspace = true }
 rcgen = { workspace = true }
 # Sets one cloud environment variable for the length of a test.
 temp-env = { workspace = true }
-tokio-test = { workspace = true }
 # Builds the librdkafka statistics the position-lag unit test feeds to scalo.
 rdkafka = { workspace = true }
 # Read uploaded archive objects back with each codec's own decoder rather than

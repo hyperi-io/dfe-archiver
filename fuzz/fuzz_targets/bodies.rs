@@ -14,7 +14,7 @@
 //! compile the same bodies.
 
 use dfe_archiver_core::KafkaMessage;
-use dfe_archiver_core::compression::create_compressor;
+use dfe_archiver_core::compression::{Codec, Compression, decompress_block};
 use dfe_archiver_core::config::RoutingConfig;
 use dfe_archiver_core::routing::{MAX_ROUTED_VALUE_BYTES, Router};
 use dfe_archiver_io::storage::{blocks_fill, decode_manifest};
@@ -22,8 +22,14 @@ use dfe_archiver_io::storage::{blocks_fill, decode_manifest};
 /// Largest decompressed block a body asks a codec to produce.
 const BLOCK_LIMIT: usize = 64 * 1024;
 
-/// Codec names in the order `block_decode` picks them, from its first input byte.
-const CODECS: [&str; 5] = ["none", "zstd", "lz4", "snappy", "gzip"];
+/// Codecs in the order `block_decode` picks them, from its first input byte.
+const CODECS: [Codec; 5] = [
+    Codec::None,
+    Codec::Zstd,
+    Codec::Lz4,
+    Codec::Snappy,
+    Codec::Gzip,
+];
 
 /// Expression fields the routing body routes by, in config order.
 const ROUTING_FIELDS: [&str; 2] = ["_org_id", "event.kind"];
@@ -188,8 +194,7 @@ pub fn block_decode(data: &[u8]) {
         return;
     };
     let codec = CODECS[usize::from(selector) % CODECS.len()];
-    let compressor = create_compressor(codec, 3).expect("every listed codec exists");
-    if let Ok(out) = compressor.decompress(block, BLOCK_LIMIT) {
+    if let Ok(out) = decompress_block(Compression::new(codec), block, BLOCK_LIMIT) {
         assert!(
             out.len() <= BLOCK_LIMIT,
             "{codec} produced {} bytes past the {BLOCK_LIMIT} byte limit",

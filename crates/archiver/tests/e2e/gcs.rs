@@ -250,7 +250,7 @@ async fn test_gcs_multipart_large_file() {
 #[ignore = "write path needs GCS credentials: object_store uses the XML multipart API and fake-gcs-server does not implement it"]
 async fn test_gcs_archive_roundtrip() {
     use dfe_archiver::archive::{ArchiveWriter, RollingPolicy};
-    use dfe_archiver::compression::create_compressor;
+    use dfe_archiver::compression::{Codec, Compression};
     let (_staging_dir, staging) = common::staging();
 
     let Some(gcs) = common::acquire_gcs("test_gcs_archive_roundtrip", "archive-test").await else {
@@ -273,15 +273,14 @@ async fn test_gcs_archive_roundtrip() {
         max_age_secs: 3600,
     };
 
-    let compressor = create_compressor("zstd", 3).expect("create compressor");
+    let compressor = Compression::new(Codec::Zstd);
     let storage = create_backend(&archive_config, &staging).expect("create storage");
 
     let mut writer = ArchiveWriter::new(archive_config, policy, compressor, storage);
 
-    for i in 0..100 {
-        let record = common::test_json_message(i, "test-org", "test-event");
-        writer.write_record(&record).await.expect("write record");
-    }
+    common::append_records(&mut writer, common::test_json_messages(0..100))
+        .await
+        .expect("append records");
 
     writer.close().await.expect("close");
     common::upload_closed(&mut writer).await;
@@ -310,7 +309,7 @@ async fn test_gcs_archive_roundtrip() {
 #[ignore = "write path needs GCS credentials: object_store uses the XML multipart API and fake-gcs-server does not implement it"]
 async fn test_gcs_rolling_by_size() {
     use dfe_archiver::archive::{ArchiveWriter, RollingPolicy};
-    use dfe_archiver::compression::create_compressor;
+    use dfe_archiver::compression::Compression;
     let (_staging_dir, staging) = common::staging();
 
     let Some(gcs) = common::acquire_gcs("test_gcs_rolling_by_size", "archive-test").await else {
@@ -335,18 +334,18 @@ async fn test_gcs_rolling_by_size() {
         max_age_secs: 3600,
     };
 
-    let compressor = create_compressor("none", 0).expect("create compressor");
+    let compressor = Compression::NONE;
     let storage = create_backend(&archive_config, &staging).expect("create storage");
 
     let mut writer = ArchiveWriter::new(archive_config, policy, compressor, storage);
 
     for batch in 0..10 {
-        for i in 0..5 {
-            let id = batch * 5 + i;
-            let record = common::test_json_message(id, "test-org", "test-event");
-            writer.write_record(&record).await.expect("write record");
-        }
-        writer.flush().await.expect("flush");
+        common::append_records(
+            &mut writer,
+            common::test_json_messages(batch * 5..batch * 5 + 5),
+        )
+        .await
+        .expect("append records");
     }
 
     writer.close().await.expect("close");

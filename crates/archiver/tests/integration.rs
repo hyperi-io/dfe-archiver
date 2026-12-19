@@ -22,6 +22,8 @@ mod common;
 
 #[path = "integration/archive.rs"]
 mod archive;
+#[path = "integration/archive_objects.rs"]
+mod archive_objects;
 #[path = "integration/config.rs"]
 mod config;
 #[path = "integration/fuzz_seeds.rs"]

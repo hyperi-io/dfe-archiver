@@ -9,7 +9,7 @@
 use crate::common::{self, kafka_test_config, test_json_message, test_topic_name};
 use crate::skip_if_no_kafka;
 use dfe_archiver::archive::{ArchiveWriter, RollingPolicy};
-use dfe_archiver::compression::create_compressor;
+use dfe_archiver::compression::{Codec, Compression};
 use dfe_archiver::config::{ArchiveConfig, KafkaConfig};
 use dfe_archiver::io::{TransportAdapter, create_backend};
 use std::time::Duration;
@@ -152,7 +152,7 @@ async fn test_e2e_kafka_to_file_archive() {
         max_age_secs: 3600,
     };
 
-    let compressor = create_compressor("none", 0).expect("create compressor");
+    let compressor = Compression::NONE;
     let storage = create_backend(&archive_config, &staging).expect("create storage");
     let mut writer = ArchiveWriter::new(archive_config, policy, compressor, storage);
 
@@ -174,12 +174,9 @@ async fn test_e2e_kafka_to_file_archive() {
             continue;
         }
 
-        for msg in &messages {
-            writer
-                .write_record(&msg.payload)
-                .await
-                .expect("write record");
-        }
+        common::append_records(&mut writer, messages.iter().map(|msg| &msg.payload))
+            .await
+            .expect("append records");
         total_received += messages.len() as u64;
 
         // Release the offsets, which commits them
@@ -255,7 +252,7 @@ async fn test_e2e_kafka_to_compressed_archive() {
         max_age_secs: 3600,
     };
 
-    let compressor = create_compressor("zstd", 3).expect("create compressor");
+    let compressor = Compression::new(Codec::Zstd);
     let storage = create_backend(&archive_config, &staging).expect("create storage");
     let mut writer = ArchiveWriter::new(archive_config, policy, compressor, storage);
 
@@ -276,12 +273,9 @@ async fn test_e2e_kafka_to_compressed_archive() {
             continue;
         }
 
-        for msg in &messages {
-            writer
-                .write_record(&msg.payload)
-                .await
-                .expect("write record");
-        }
+        common::append_records(&mut writer, messages.iter().map(|msg| &msg.payload))
+            .await
+            .expect("append records");
         total_received += messages.len() as u64;
 
         let tokens: Vec<_> = messages.iter().map(|m| m.token().clone()).collect();

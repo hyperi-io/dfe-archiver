@@ -9,6 +9,7 @@
 use std::collections::HashMap;
 
 use crate::buffer::DEFAULT_SPOOL_DIR;
+use scalo::compression::{Codec, Compression};
 use scalo::config::flat_env::{self, ApplyFlatEnv, Normalize};
 use scalo::config::sensitive::SensitiveString;
 use scalo::transport::AcknowledgementsConfig;
@@ -62,8 +63,12 @@ pub struct Config {
     /// Routing configuration
     pub routing: RoutingConfig,
 
-    /// Compression configuration
-    pub compression: CompressionConfig,
+    /// Rolled-file compression. `codec` is `none`, `zstd` (`.zst`), `lz4` (LZ4
+    /// frame format, `.lz4`), `snappy` (snappy framing format, `.sz`) or `gzip`
+    /// (`.gz`). `level` is unset for the codec's default, zstd 3 and gzip 6, or a
+    /// level in the codec's range, and `none`, `lz4` and `snappy` take none.
+    /// Each flush appends one frame or gzip member.
+    pub compression: Compression,
 
     /// Dead letter queue configuration. A field a `dlq:` block leaves out
     /// keeps the archiver's default.
@@ -80,7 +85,7 @@ impl Default for Config {
             archive: ArchiveConfig::default(),
             buffer: BufferConfig::default(),
             routing: RoutingConfig::default(),
-            compression: CompressionConfig::default(),
+            compression: Compression::new(Codec::Zstd),
             dlq: archiver_dlq_defaults(),
         }
     }
@@ -539,7 +544,6 @@ pub struct S3Config {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default, schemars::JsonSchema)]
 #[serde(default)]
 pub struct GcsConfig {
-    pub project_id: Option<String>,
     pub service_account_key: Option<SensitiveString>,
     pub credentials_path: Option<String>,
     pub bucket: String,
@@ -665,36 +669,6 @@ pub const KAFKA_EXPRESSION_FIELDS: [&str; 1] = ["_org_id"];
 /// no topic, so its `_source` is the first folder.
 pub const GRPC_EXPRESSION_FIELDS: [&str; 2] = ["_source", "_org_id"];
 
-/// The `compression.codec` values the config accepts, in the schema, the catalogue and validation.
-pub const COMPRESSION_CODECS: [&str; 5] = ["none", "zstd", "lz4", "snappy", "gzip"];
-
-/// Compression configuration
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
-#[serde(default)]
-pub struct CompressionConfig {
-    /// Compression codec: none, zstd (`.zst`), lz4 (LZ4 frame format, `.lz4`),
-    /// snappy (snappy framing format, `.sz`), gzip (`.gz`). Each flush appends
-    /// one frame or gzip member.
-    #[schemars(extend("enum" = COMPRESSION_CODECS))]
-    pub codec: String,
-
-    /// Compression level (codec-specific)
-    pub level: i32,
-
-    /// Enable compression
-    pub enabled: bool,
-}
-
-impl Default for CompressionConfig {
-    fn default() -> Self {
-        Self {
-            codec: "zstd".to_string(),
-            level: 3, // zstd default
-            enabled: true,
-        }
-    }
-}
-
 /// The env prefix of every variable the archiver reads, and of the scalo
 /// cascade. Must equal the deployment contract's `env_prefix`, which the
 /// charts build their `<PREFIX>_SECTION__KEY` variables from.
@@ -736,9 +710,8 @@ impl Config {
         if let Some(v) = flat_env::flat_env_string(prefix, "GRPC_LISTEN") {
             self.grpc.listen = Some(v);
         }
-        if let Some(v) = flat_env::flat_env_string(prefix, "GRPC_ALLOW_INSECURE_TRANSPORT") {
-            self.grpc.allow_insecure_transport =
-                matches!(v.to_ascii_lowercase().as_str(), "true" | "1" | "yes");
+        if let Some(v) = flat_env::flat_env_bool(prefix, "GRPC_ALLOW_INSECURE_TRANSPORT") {
+            self.grpc.allow_insecure_transport = v;
         }
     }
 
@@ -779,9 +752,8 @@ impl Config {
             self.kafka.tls.trust = scalo::tls_config::TrustChoice::Bundle;
             self.kafka.tls.ca_paths = v.into_iter().map(std::path::PathBuf::from).collect();
         }
-        if let Some(v) = flat_env::flat_env_string(prefix, "KAFKA_ALLOW_INSECURE_TRANSPORT") {
-            self.kafka.allow_insecure_transport =
-                matches!(v.to_ascii_lowercase().as_str(), "true" | "1" | "yes");
+        if let Some(v) = flat_env::flat_env_bool(prefix, "KAFKA_ALLOW_INSECURE_TRANSPORT") {
+            self.kafka.allow_insecure_transport = v;
         }
     }
 
@@ -797,19 +769,16 @@ impl Config {
         }
         if let Some(v) = flat_env::flat_env_string(prefix, "DLQ_MODE") {
             use scalo::dlq::DlqMode;
-            self.dlq.mode = match v.as_str() {
-                "fan_out" => DlqMode::FanOut,
-                "file_only" => DlqMode::FileOnly,
-                "kafka_only" => DlqMode::KafkaOnly,
-                "cascade" => DlqMode::Cascade,
-                other => {
-                    // A typo'd mode must not silently pick a backend -- cascade
-                    // includes the file backend, an EROFS no-op deployed, and
-                    // the archiver aborts boot when that backend fails to init.
-                    tracing::warn!(mode = %other, "unknown DFE_ARCHIVER_DLQ_MODE, using cascade");
-                    DlqMode::Cascade
-                }
-            };
+            use serde::de::{IntoDeserializer, value::Error as ValueError};
+            let parsed: Result<DlqMode, ValueError> =
+                DlqMode::deserialize(v.as_str().into_deserializer());
+            self.dlq.mode = parsed.unwrap_or_else(|e| {
+                // A typo'd mode must not silently pick a backend -- cascade
+                // includes the file backend, an EROFS no-op deployed, and
+                // the archiver aborts boot when that backend fails to init.
+                tracing::warn!(mode = %v, error = %e, "unknown DFE_ARCHIVER_DLQ_MODE, using cascade");
+                DlqMode::Cascade
+            });
         }
     }
 
@@ -822,7 +791,7 @@ impl Config {
         if let Some(v) = flat_env::flat_env_string(prefix, "PATH_TEMPLATE") {
             self.archive.path_template = v;
         }
-        if let Some(v) = flat_env::flat_env_string(prefix, "COMPRESSION_CODEC") {
+        if let Some(v) = flat_env::flat_env_parsed::<Codec>(prefix, "COMPRESSION_CODEC") {
             self.compression.codec = v;
         }
         if let Some(v) = flat_env::flat_env_parsed::<usize>(prefix, "FLUSH_BYTES") {
@@ -859,13 +828,12 @@ impl Config {
             let s3 = self.archive.s3.get_or_insert_with(S3Config::default);
             s3.endpoint = Some(v);
         }
-        if let Some(v) = flat_env::flat_env_string(prefix, "S3_ALLOW_HTTP") {
+        if let Some(v) = flat_env::flat_env_bool(prefix, "S3_ALLOW_HTTP") {
             let s3 = self.archive.s3.get_or_insert_with(S3Config::default);
-            s3.allow_http = matches!(v.to_ascii_lowercase().as_str(), "true" | "1" | "yes");
+            s3.allow_http = v;
         }
-        if let Some(v) = flat_env::flat_env_string(prefix, "ARCHIVE_ALLOW_INSECURE_TRANSPORT") {
-            self.archive.allow_insecure_transport =
-                matches!(v.to_ascii_lowercase().as_str(), "true" | "1" | "yes");
+        if let Some(v) = flat_env::flat_env_bool(prefix, "ARCHIVE_ALLOW_INSECURE_TRANSPORT") {
+            self.archive.allow_insecure_transport = v;
         }
     }
 }

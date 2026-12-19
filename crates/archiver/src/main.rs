@@ -16,7 +16,7 @@ scalo::require_cpu_floor!();
 
 use clap::{Parser, Subcommand};
 use dfe_archiver::config::{
-    ConfigReloader, ReloaderConfig, SharedConfig, config_file, load_config, validate_config,
+    ConfigReloader, ReloaderConfig, SharedConfig, load_config, validate_config,
 };
 use dfe_archiver::contract::deployment_contract;
 use dfe_archiver::metrics::{ArchiverMetrics, init_metrics};
@@ -114,8 +114,7 @@ impl ServiceApp for App {
             kafka_topics = %config.kafka.topics.join(","),
             destination = %config.archive.destination,
             storage_backend = %config.archive.backend_name(),
-            compression_codec = %config.compression.codec,
-            compression_level = config.compression.level,
+            compression = %config.compression,
             "Configuration loaded"
         );
         if let Some(roll_interval_secs) = config.long_held_roll_interval() {
@@ -150,7 +149,7 @@ impl ServiceApp for App {
         let shared_config = SharedConfig::new(config);
 
         // Start config reloader (SIGHUP + file polling) on the file the config came from.
-        let config_path = config_file(self.common.config.as_deref());
+        let config_path = self.common.config_path(ENV_PREFIX);
         let reloader = ConfigReloader::new(
             ReloaderConfig {
                 config_path: config_path.as_ref().map(std::path::PathBuf::from),
@@ -306,23 +305,6 @@ impl ServiceApp for App {
     }
 }
 
-/// The app parsed from `args`, with `--config` holding the config file
-/// [`config_file`] resolves.
-///
-/// `run_app` sets scalo's config cascade up from `--config` alone, before
-/// `load_config` runs. A file named by `DFE_ARCHIVER_CONFIG` or found at a
-/// default location would otherwise reach the archiver's own sections and miss
-/// scalo's (`version_check`, `logger`, `metrics`, `self_regulation`, `scaling`).
-fn parse_app<I, T>(args: I) -> App
-where
-    I: IntoIterator<Item = T>,
-    T: Into<std::ffi::OsString> + Clone,
-{
-    let mut app = App::parse_from(args);
-    app.common.config = config_file(app.common.config.as_deref());
-    app
-}
-
 /// Live heap bytes from jemalloc, for scalo's memory guard.
 ///
 /// jemalloc caches its statistics, so the epoch advance is what refreshes them.
@@ -361,12 +343,7 @@ fn main() {
         let _ = scalo::memory::set_heap_source(heap_allocated_bytes);
     }
 
-    // Ahead of the runtime build so a TOKIO_WORKER_THREADS in the env file is
-    // the one the builder reads. The working directory's .env only:
-    // dotenvy::dotenv() would load the first .env in any parent directory.
-    dotenvy::from_path(".env").ok();
-
-    let app = parse_app(std::env::args_os());
+    let app = App::parse_from(std::env::args_os());
 
     // Handle deployment contract commands before run_app
     // (these don't need logger/config init)
@@ -475,9 +452,9 @@ mod tests {
                     .enable_all()
                     .build()
                     .expect("runtime")
-                    .block_on(run_app(parse_app(args)))
+                    .block_on(run_app(App::parse_from(args)))
                     .expect("config-check passes");
-                let app = parse_app(["dfe-archiver"]);
+                let app = App::parse_from(["dfe-archiver"]);
                 VersionCheckConfig::from_cascade_or(
                     app.name(),
                     "0.0.0",

@@ -228,7 +228,7 @@ impl Drop for Waiting<'_> {
 mod tests {
     use super::*;
     use dfe_archiver_core::archive::RollingPolicy;
-    use dfe_archiver_core::compression::create_compressor;
+    use dfe_archiver_core::compression::Compression;
     use dfe_archiver_core::config::ArchiveConfig;
     use dfe_archiver_io::FileBackend;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -238,7 +238,7 @@ mod tests {
         ArchiveWriter::new(
             ArchiveConfig::default(),
             RollingPolicy::default(),
-            create_compressor("none", 0).expect("compressor"),
+            Compression::NONE,
             Box::new(FileBackend::new(std::env::temp_dir())),
         )
     }

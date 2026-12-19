@@ -28,9 +28,7 @@ pub use dfe_archiver_core::{archive, buffer, compression, routing, storage, type
 pub use dfe_archiver_io as io;
 
 // Re-export key config types
-pub use dfe_archiver_core::config::{
-    ArchiveConfig, BufferConfig, CompressionConfig, KafkaConfig, RoutingConfig,
-};
+pub use dfe_archiver_core::config::{ArchiveConfig, BufferConfig, KafkaConfig, RoutingConfig};
 
 /// The archiver's version-check defaults: the releases endpoint the check
 /// targets and the `releases` TLS exception its public CA chain needs on

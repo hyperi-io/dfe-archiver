@@ -6,16 +6,16 @@
 // License:      BUSL-1.1
 // Copyright:    (c) 2026 HYPERI PTY LIMITED
 
-use crate::compression::Compressor;
+use crate::compression::{Compression, compress_block};
 use crate::config::ArchiveConfig;
 use crate::storage::{Closed, PendingUpload, StorageBackend};
 use crate::types::{KafkaOffset, OffsetSet};
 use crate::{Error, Result};
+use bytes::Bytes;
 use jiff::Timestamp;
 use std::hash::BuildHasher;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use tracing::{debug, info, trace};
+use tracing::{debug, info};
 
 const MAX_OPEN_RETRIES: u32 = 10_000;
 
@@ -198,7 +198,7 @@ pub fn unknown_placeholders(template: &str) -> Vec<String> {
     unknown
 }
 
-/// Stats returned from a flush operation (for metrics wiring)
+/// Stats returned from an appended block (for metrics wiring)
 #[derive(Debug, Clone)]
 pub struct FlushStats {
     /// Bytes after compression
@@ -239,39 +239,36 @@ impl Default for RollingPolicy {
     }
 }
 
-/// Archive writer state
+/// The file a writer is appending to, and what it holds so far.
 #[derive(Debug)]
-pub struct ArchiveState {
-    pub path: String,
-    pub compressed_bytes: AtomicU64,
-    pub uncompressed_bytes: AtomicU64,
-    pub created_at: Timestamp,
+struct ArchiveState {
+    path: String,
+    compressed_bytes: u64,
+    uncompressed_bytes: u64,
+    created_at: Timestamp,
 }
 
 /// Archive writer with compression and rolling
 pub struct ArchiveWriter {
     config: ArchiveConfig,
     policy: RollingPolicy,
-    compressor: Arc<dyn Compressor + Send + Sync>,
+    compression: Compression,
     storage: Box<dyn StorageBackend + Send + Sync>,
     state: Option<ArchiveState>,
-    /// Data written since the last flush. Allocated on write and handed to the
-    /// compressor on flush, so an idle writer holds no buffer.
-    buffer: Vec<u8>,
     file_seq: u64,
     last_stem: Option<String>,
     /// Files opened since the caller last drained the count. This crate owns no
     /// metrics, so the writer counts and the archiver crate records.
     files_opened: u64,
     /// Rolls completed since the caller last drained them, same reason as
-    /// `files_opened`. A single `write_record` can roll on either half, so one
-    /// returned `CloseStats` would drop the other and undercount the closes.
+    /// `files_opened`. Blocks can be appended between drains, so a single
+    /// returned `CloseStats` would drop a roll and undercount the closes.
     rolls: Vec<CloseStats>,
     /// The file-name component no other writer shares.
     token: String,
-    /// Offsets of the records flushed into the open file.
+    /// Offsets of the records appended to the open file.
     held: OffsetSet,
-    /// Records flushed into the open file.
+    /// Records appended to the open file.
     held_records: u64,
     /// Files completed, pending or failed since the caller last drained them.
     settled: Settled,
@@ -284,16 +281,15 @@ impl ArchiveWriter {
     pub fn new(
         config: ArchiveConfig,
         policy: RollingPolicy,
-        compressor: Box<dyn Compressor + Send + Sync>,
+        compression: Compression,
         storage: Box<dyn StorageBackend + Send + Sync>,
     ) -> Self {
         Self {
             config,
             policy,
-            compressor: Arc::from(compressor),
+            compression,
             storage,
             state: None,
-            buffer: Vec::new(),
             file_seq: 0,
             last_stem: None,
             files_opened: 0,
@@ -316,7 +312,7 @@ impl ArchiveWriter {
 
     /// Hold `offsets` and `records` against the open file until it is durable.
     ///
-    /// Call once their records are flushed into the file. With no file open
+    /// Call once their records are appended to the file. With no file open
     /// the offsets are settled errored, so they are read again rather than
     /// released on a file their records never reached.
     pub fn hold(&mut self, offsets: impl IntoIterator<Item = KafkaOffset>, records: u64) {
@@ -377,13 +373,10 @@ impl ArchiveWriter {
     /// Undo an append that failed: cut the open file back to its last whole
     /// block and keep it, and the records it holds, so the caller can write the
     /// same data again. A file that cannot be cut back is given up.
-    async fn roll_back(&mut self, error: &Error, uncompressed: u64) {
+    async fn roll_back(&mut self, error: &Error) {
         if let Some(ref state) = self.state {
-            let whole = state.compressed_bytes.load(Ordering::Relaxed);
+            let whole = state.compressed_bytes;
             if self.storage.truncate(&state.path, whole).await.is_ok() {
-                state
-                    .uncompressed_bytes
-                    .fetch_sub(uncompressed, Ordering::Relaxed);
                 debug!(path = %state.path, bytes = whole, error = %error, "Cut a file back after a failed append");
                 return;
             }
@@ -419,12 +412,25 @@ impl ArchiveWriter {
         std::mem::take(&mut self.rolls)
     }
 
-    /// Write data to archive, rolling first if the policy says so.
+    /// Compress `block` and append it to the open file as one frame or member,
+    /// rolling first if the policy says so. Returns the compression stats, or
+    /// `None` for an empty block, which writes nothing.
+    ///
+    /// The block is owned so the compression can run on a blocking thread
+    /// without copying it, and a caller that retries a failed append passes a
+    /// clone of the same `Bytes`.
     ///
     /// # Errors
     ///
-    /// Returns an error when a roll or the open of a new file fails.
-    pub async fn write(&mut self, data: &[u8]) -> Result<()> {
+    /// Returns an error when a roll or the open of a new file fails, when
+    /// compression fails, or when the compressed bytes cannot be appended to
+    /// storage. A failed append leaves the file as it was before the call, or
+    /// gives the file up when it cannot be cut back.
+    pub async fn append_block(&mut self, block: Bytes) -> Result<Option<FlushStats>> {
+        if block.is_empty() {
+            return Ok(None);
+        }
+
         if let Some(trigger) = self.should_roll() {
             self.roll(trigger).await?;
         }
@@ -433,85 +439,40 @@ impl ArchiveWriter {
             self.open_new_file().await?;
         }
 
-        self.buffer.extend_from_slice(data);
-
-        if let Some(ref state) = self.state {
-            state
-                .uncompressed_bytes
-                .fetch_add(data.len() as u64, Ordering::Relaxed);
-            trace!(
-                path = %state.path,
-                write_bytes = data.len(),
-                buffer_bytes = self.buffer.len(),
-                total_uncompressed = state.uncompressed_bytes.load(Ordering::Relaxed),
-                total_compressed = state.compressed_bytes.load(Ordering::Relaxed),
-                "Buffered write to archive"
-            );
-        }
-
-        Ok(())
-    }
-
-    /// Write a single record (adds newline).
-    ///
-    /// # Errors
-    ///
-    /// Returns an error when the underlying [`Self::write`] fails.
-    pub async fn write_record(&mut self, record: &[u8]) -> Result<()> {
-        self.write(record).await?;
-        self.write(b"\n").await?;
-        Ok(())
-    }
-
-    /// Flush buffer to storage. Returns compression stats if data was written.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error when compression fails or the compressed bytes cannot be appended to storage.
-    pub async fn flush(&mut self) -> Result<Option<FlushStats>> {
-        if self.buffer.is_empty() {
-            return Ok(None);
-        }
-
-        let uncompressed_len = self.buffer.len() as u64;
-
-        let buffer = std::mem::take(&mut self.buffer);
-        let compressor = Arc::clone(&self.compressor);
+        let uncompressed_bytes = block.len() as u64;
+        let compression = self.compression;
 
         let compress_start = std::time::Instant::now();
-        let compressed = tokio::task::spawn_blocking(move || compressor.compress(&buffer))
+        let compressed = tokio::task::spawn_blocking(move || compress_block(compression, &block))
             .await
             .map_err(|e| {
                 crate::Error::Compression(format!("compression task join failed: {e}"))
             })??;
-        let compression_duration = compress_start.elapsed().as_secs_f64();
-        let compressed_len = compressed.len() as u64;
+        let compression_duration_secs = compress_start.elapsed().as_secs_f64();
+        let compressed_bytes = compressed.len() as u64;
 
-        let appended = match self.state {
-            Some(ref state) => self.storage.append(&state.path, &compressed).await,
-            None => Ok(()),
+        let Some(state) = self.state.as_mut() else {
+            unreachable!("invariant: the file opened above is still open");
         };
+        let appended = self.storage.append(&state.path, &compressed).await;
         if let Err(e) = appended {
-            self.roll_back(&e, uncompressed_len).await;
+            self.roll_back(&e).await;
             return Err(e);
         }
-        if let Some(ref state) = self.state {
-            state
-                .compressed_bytes
-                .fetch_add(compressed_len, Ordering::Relaxed);
-            debug!(
-                path = %state.path,
-                uncompressed = uncompressed_len,
-                compressed = compressed_len,
-                total_file_size = state.compressed_bytes.load(Ordering::Relaxed),
-                "Flushed buffer to storage"
-            );
-        }
+        state.compressed_bytes += compressed_bytes;
+        state.uncompressed_bytes += uncompressed_bytes;
+        debug!(
+            path = %state.path,
+            uncompressed = uncompressed_bytes,
+            compressed = compressed_bytes,
+            total_file_size = state.compressed_bytes,
+            "Appended block to archive file"
+        );
 
         Ok(Some(FlushStats {
-            compressed_bytes: compressed_len,
-            uncompressed_bytes: uncompressed_len,
-            compression_duration_secs: compression_duration,
+            compressed_bytes,
+            uncompressed_bytes,
+            compression_duration_secs,
         }))
     }
 
@@ -519,7 +480,7 @@ impl ArchiveWriter {
     fn should_roll(&self) -> Option<&'static str> {
         let state = self.state.as_ref()?;
 
-        let file_size = state.compressed_bytes.load(Ordering::Relaxed);
+        let file_size = state.compressed_bytes;
         if file_size >= self.policy.max_size_bytes {
             debug!(
                 file_size,
@@ -545,16 +506,14 @@ impl ArchiveWriter {
 
     /// Roll to a new file, recording the closed file in `rolls`.
     async fn roll(&mut self, trigger: &'static str) -> Result<()> {
-        self.flush().await?;
-
         if let Some(state) = self.state.take() {
-            let compressed_bytes = state.compressed_bytes.load(Ordering::Relaxed);
+            let compressed_bytes = state.compressed_bytes;
             let records = self.held_records;
             self.finish(&state.path).await?;
             info!(
                 path = %state.path,
                 file_size = compressed_bytes,
-                uncompressed = state.uncompressed_bytes.load(Ordering::Relaxed),
+                uncompressed = state.uncompressed_bytes,
                 records,
                 trigger,
                 "Closed archive file"
@@ -597,8 +556,8 @@ impl ArchiveWriter {
 
         self.state = Some(ArchiveState {
             path: path.clone(),
-            compressed_bytes: AtomicU64::new(0),
-            uncompressed_bytes: AtomicU64::new(0),
+            compressed_bytes: 0,
+            uncompressed_bytes: 0,
             created_at: now,
         });
         self.files_opened += 1;
@@ -627,16 +586,14 @@ impl ArchiveWriter {
             .replace("{seq}", &format!("{:04}", self.file_seq));
 
         let ext = &self.config.file_extension;
-        let compression_ext = self.compressor.extension();
         let token = &self.token;
 
-        if compression_ext.is_empty() {
-            format!("{path}-{:04}-{token}.{ext}", self.file_seq)
-        } else {
-            format!(
+        match self.compression.codec.extension() {
+            None => format!("{path}-{:04}-{token}.{ext}", self.file_seq),
+            Some(compression_ext) => format!(
                 "{path}-{:04}-{token}.{ext}.{compression_ext}",
                 self.file_seq
-            )
+            ),
         }
     }
 
@@ -644,18 +601,16 @@ impl ArchiveWriter {
     ///
     /// # Errors
     ///
-    /// Returns an error when the final flush or the finishing of the file fails.
+    /// Returns an error when the finishing of the file fails.
     pub async fn close(&mut self) -> Result<Option<CloseStats>> {
-        self.flush().await?;
-
         let close_stats = if let Some(state) = self.state.take() {
-            let compressed_bytes = state.compressed_bytes.load(Ordering::Relaxed);
+            let compressed_bytes = state.compressed_bytes;
             let records = self.held_records;
             self.finish(&state.path).await?;
             info!(
                 path = %state.path,
                 file_size = compressed_bytes,
-                uncompressed = state.uncompressed_bytes.load(Ordering::Relaxed),
+                uncompressed = state.uncompressed_bytes,
                 records,
                 "Closed archive writer"
             );
@@ -674,14 +629,14 @@ impl ArchiveWriter {
     /// Close the open file if the rolling policy has expired, leaving no new
     /// file behind. Returns stats for the closed file.
     ///
-    /// The caller drives this from its own timer, because `write` is otherwise
+    /// The caller drives this from its own timer, because `append_block` is otherwise
     /// the only thing that consults the policy: a destination that stops
     /// receiving data holds its file open until shutdown, and an active one
     /// overruns the interval by however long it waits for the next batch.
     ///
     /// Closing rather than rolling is the difference that matters for an idle
     /// destination -- `roll` would open a replacement, manufacturing an empty
-    /// file every interval, while `write` opens on demand when data returns.
+    /// file every interval, while `append_block` opens on demand when data returns.
     ///
     /// # Errors
     ///
@@ -714,55 +669,127 @@ impl ArchiveWriter {
     pub fn test_current_path(&self) -> Option<&str> {
         self.state.as_ref().map(|s| s.path.as_str())
     }
-
-    /// Bytes the write buffer has allocated, for testing
-    #[cfg(test)]
-    pub fn test_buffer_capacity(&self) -> usize {
-        self.buffer.capacity()
-    }
 }
-
 #[cfg(test)]
 #[allow(clippy::expect_used, clippy::unwrap_used)]
 mod tests {
     use super::*;
-    use crate::compression::create_compressor;
+    use crate::compression::Codec;
     use crate::storage::StorageBackend;
     use async_trait::async_trait;
     use std::collections::HashMap;
-    use std::sync::Arc;
-    use std::sync::Mutex;
+    use std::sync::atomic::AtomicU32;
+    use std::sync::{Arc, Mutex};
 
-    /// In-memory storage backend for unit tests (no disk, no network)
-    struct MemoryBackend {
-        files: Mutex<HashMap<String, Vec<u8>>>,
+    /// What a mock's `close` answers.
+    #[derive(Clone, Copy)]
+    enum OnClose {
+        /// The file is durable at once.
+        Durable,
+        /// The file is staged locally and still to be uploaded.
+        Staged,
+        /// The store refuses the file for good, as it does a key it rejects.
+        Refused,
+        /// The completion fails, as a multipart completion does.
+        Failed,
     }
 
-    impl MemoryBackend {
+    /// What a mock's `append` does, counting appends from 0 across the mock's
+    /// clones.
+    #[derive(Clone, Copy)]
+    enum OnAppend {
+        /// Every append lands.
+        Lands,
+        /// Append number `n` fails, as a full disk does, and the file cannot
+        /// be cut back.
+        FailsAt(u32),
+        /// Append number `n` writes half its bytes and fails, as a disk that
+        /// fills mid-write does, and the file can be cut back.
+        TearsAt(u32),
+    }
+
+    #[derive(Default)]
+    struct Shared {
+        files: Mutex<HashMap<String, Vec<u8>>>,
+        appends: AtomicU32,
+        aborted: Mutex<Vec<String>>,
+    }
+
+    /// In-memory storage with the faults a writer test needs. Clones share the
+    /// files, so a test keeps one to read what the writer's copy wrote.
+    #[derive(Clone)]
+    struct MockBackend {
+        shared: Arc<Shared>,
+        on_close: OnClose,
+        on_append: OnAppend,
+    }
+
+    impl MockBackend {
         fn new() -> Self {
             Self {
-                files: Mutex::new(HashMap::new()),
+                shared: Arc::default(),
+                on_close: OnClose::Durable,
+                on_append: OnAppend::Lands,
             }
         }
 
+        fn on_close(mut self, on_close: OnClose) -> Self {
+            self.on_close = on_close;
+            self
+        }
+
+        fn on_append(mut self, on_append: OnAppend) -> Self {
+            self.on_append = on_append;
+            self
+        }
+
         fn file_count(&self) -> usize {
-            self.files.lock().expect("lock").len()
+            self.shared.files.lock().expect("lock").len()
         }
 
         fn total_bytes(&self) -> usize {
-            self.files
+            self.shared
+                .files
                 .lock()
                 .expect("lock")
                 .values()
                 .map(Vec::len)
                 .sum()
         }
+
+        fn content(&self, path: &str) -> Vec<u8> {
+            self.shared.files.lock().expect("lock")[path].clone()
+        }
+
+        fn aborted(&self) -> Vec<String> {
+            self.shared.aborted.lock().expect("lock").clone()
+        }
+    }
+
+    /// Stands in for a file staged locally for an object store.
+    struct StagedFile(String);
+
+    #[async_trait]
+    impl PendingUpload for StagedFile {
+        fn path(&self) -> &str {
+            &self.0
+        }
+        fn size(&self) -> u64 {
+            0
+        }
+        async fn attempt(&self) -> Result<()> {
+            Ok(())
+        }
+        async fn block(&self, _index: usize) -> Result<Option<Vec<u8>>> {
+            Ok(None)
+        }
+        async fn discard(&self) {}
     }
 
     #[async_trait]
-    impl StorageBackend for MemoryBackend {
+    impl StorageBackend for MockBackend {
         async fn create(&self, path: &str) -> Result<()> {
-            let mut files = self.files.lock().expect("lock");
+            let mut files = self.shared.files.lock().expect("lock");
             if files.contains_key(path) {
                 return Err(crate::Error::AlreadyExists {
                     path: path.to_string(),
@@ -773,30 +800,67 @@ mod tests {
         }
 
         async fn append(&self, path: &str, data: &[u8]) -> Result<()> {
-            self.files
-                .lock()
-                .expect("lock")
-                .get_mut(path)
-                .expect("file exists")
-                .extend_from_slice(data);
+            let number = self.shared.appends.fetch_add(1, Ordering::Relaxed);
+            let mut files = self.shared.files.lock().expect("lock");
+            let file = files.get_mut(path).expect("file exists");
+            match self.on_append {
+                OnAppend::FailsAt(at) if number == at => {
+                    Err(crate::Error::storage("no space left on device"))
+                }
+                OnAppend::TearsAt(at) if number == at => {
+                    file.extend_from_slice(&data[..data.len() / 2]);
+                    Err(crate::Error::Io(std::io::Error::from(
+                        std::io::ErrorKind::StorageFull,
+                    )))
+                }
+                _ => {
+                    file.extend_from_slice(data);
+                    Ok(())
+                }
+            }
+        }
+
+        async fn truncate(&self, path: &str, len: u64) -> Result<()> {
+            if !matches!(self.on_append, OnAppend::TearsAt(_)) {
+                return Err(crate::Error::storage(format!("{path} cannot be cut back")));
+            }
+            let mut files = self.shared.files.lock().expect("lock");
+            let file = files.get_mut(path).expect("file exists");
+            file.truncate(usize::try_from(len).expect("len"));
             Ok(())
         }
 
-        async fn close(&self, _path: &str) -> Result<Closed> {
-            Ok(Closed::Durable)
+        async fn close(&self, path: &str) -> Result<Closed> {
+            match self.on_close {
+                OnClose::Durable => Ok(Closed::Durable),
+                OnClose::Staged => Ok(Closed::Pending(Box::new(StagedFile(path.to_string())))),
+                OnClose::Refused => Err(crate::Error::refused(format!("key rejected: {path}"))),
+                OnClose::Failed => Err(crate::Error::storage(format!(
+                    "local flush failed for {path}"
+                ))),
+            }
+        }
+
+        async fn abort(&self, path: &str) {
+            self.shared
+                .aborted
+                .lock()
+                .expect("lock")
+                .push(path.to_string());
         }
 
         async fn exists(&self, path: &str) -> Result<bool> {
-            Ok(self.files.lock().expect("lock").contains_key(path))
+            Ok(self.shared.files.lock().expect("lock").contains_key(path))
         }
 
         async fn delete(&self, path: &str) -> Result<()> {
-            self.files.lock().expect("lock").remove(path);
+            self.shared.files.lock().expect("lock").remove(path);
             Ok(())
         }
 
         async fn list_prefix(&self, prefix: &str, limit: Option<usize>) -> Result<Vec<String>> {
             let mut keys: Vec<String> = self
+                .shared
                 .files
                 .lock()
                 .expect("lock")
@@ -813,21 +877,28 @@ mod tests {
         }
 
         fn name(&self) -> &'static str {
-            "memory"
+            "mock"
         }
     }
 
-    fn test_writer(policy: RollingPolicy, codec: &str) -> (ArchiveWriter, Arc<MemoryBackend>) {
-        let backend = Arc::new(MemoryBackend::new());
+    fn block(data: &'static [u8]) -> Bytes {
+        Bytes::from_static(data)
+    }
+
+    fn policy(max_size_bytes: u64, max_age_secs: u64) -> RollingPolicy {
+        RollingPolicy {
+            max_size_bytes,
+            max_age_secs,
+        }
+    }
+
+    fn test_writer(policy: RollingPolicy, codec: &str) -> (ArchiveWriter, MockBackend) {
+        let backend = MockBackend::new();
         let writer = test_writer_on(&backend, policy, codec);
         (writer, backend)
     }
 
-    fn test_writer_on(
-        backend: &Arc<MemoryBackend>,
-        policy: RollingPolicy,
-        codec: &str,
-    ) -> ArchiveWriter {
+    fn test_writer_on(backend: &MockBackend, policy: RollingPolicy, codec: &str) -> ArchiveWriter {
         test_writer_with_template(
             backend,
             policy,
@@ -837,7 +908,7 @@ mod tests {
     }
 
     fn test_writer_with_template(
-        backend: &Arc<MemoryBackend>,
+        backend: &MockBackend,
         policy: RollingPolicy,
         codec: &str,
         template: &str,
@@ -848,41 +919,13 @@ mod tests {
             file_extension: "jsonl".to_string(),
             ..Default::default()
         };
-        let compressor = create_compressor(codec, 0).expect("compressor");
-        ArchiveWriter::new(
-            config,
-            policy,
-            compressor,
-            Box::new(MemoryBackendRef(Arc::clone(backend))),
-        )
+        let compression = Compression::new(codec.parse::<Codec>().expect("codec"));
+        ArchiveWriter::new(config, policy, compression, Box::new(backend.clone()))
     }
 
-    /// Wrapper to use Arc<MemoryBackend> as Box<dyn StorageBackend>
-    struct MemoryBackendRef(Arc<MemoryBackend>);
-
-    #[async_trait]
-    impl StorageBackend for MemoryBackendRef {
-        async fn create(&self, path: &str) -> Result<()> {
-            self.0.create(path).await
-        }
-        async fn append(&self, path: &str, data: &[u8]) -> Result<()> {
-            self.0.append(path, data).await
-        }
-        async fn close(&self, path: &str) -> Result<Closed> {
-            self.0.close(path).await
-        }
-        async fn exists(&self, path: &str) -> Result<bool> {
-            self.0.exists(path).await
-        }
-        async fn delete(&self, path: &str) -> Result<()> {
-            self.0.delete(path).await
-        }
-        async fn list_prefix(&self, prefix: &str, limit: Option<usize>) -> Result<Vec<String>> {
-            self.0.list_prefix(prefix, limit).await
-        }
-        fn name(&self) -> &'static str {
-            self.0.name()
-        }
+    /// An uncompressed writer on `backend`, which a test gives a fault.
+    fn writer_on(backend: &MockBackend) -> ArchiveWriter {
+        test_writer_on(backend, RollingPolicy::default(), "none")
     }
 
     #[test]
@@ -892,9 +935,9 @@ mod tests {
             file_extension: "jsonl".to_string(),
             ..Default::default()
         };
-        let compressor = create_compressor("none", 0).expect("compressor");
-        let backend = Box::new(MemoryBackend::new());
-        let writer = ArchiveWriter::new(config, RollingPolicy::default(), compressor, backend);
+        let compression = Compression::NONE;
+        let backend = Box::new(MockBackend::new());
+        let writer = ArchiveWriter::new(config, RollingPolicy::default(), compression, backend);
 
         let ts: Timestamp = "2026-03-15T14:30:00Z".parse().unwrap();
         let path = writer.test_generate_path(&ts);
@@ -912,8 +955,8 @@ mod tests {
                 ..Default::default()
             },
             RollingPolicy::default(),
-            create_compressor("none", 0).expect("compressor"),
-            Box::new(MemoryBackend::new()),
+            Compression::NONE,
+            Box::new(MockBackend::new()),
         );
         let early: Timestamp = "2026-01-02T03:04:05Z".parse().unwrap();
         for (at, stem) in [
@@ -931,9 +974,9 @@ mod tests {
             file_extension: "jsonl".to_string(),
             ..Default::default()
         };
-        let compressor = create_compressor("zstd", 3).expect("compressor");
-        let backend = Box::new(MemoryBackend::new());
-        let writer = ArchiveWriter::new(config, RollingPolicy::default(), compressor, backend);
+        let compression = Compression::new(Codec::Zstd);
+        let backend = Box::new(MockBackend::new());
+        let writer = ArchiveWriter::new(config, RollingPolicy::default(), compression, backend);
 
         let ts = Timestamp::now();
         let path = writer.test_generate_path(&ts);
@@ -949,12 +992,12 @@ mod tests {
             file_extension: "jsonl".to_string(),
             ..Default::default()
         };
-        let compressor = create_compressor("snappy", 0).expect("compressor");
+        let compression = Compression::new(Codec::Snappy);
         let writer = ArchiveWriter::new(
             config,
             RollingPolicy::default(),
-            compressor,
-            Box::new(MemoryBackend::new()),
+            compression,
+            Box::new(MockBackend::new()),
         );
 
         let path = writer.test_generate_path(&Timestamp::now());
@@ -964,14 +1007,14 @@ mod tests {
 
     #[tokio::test]
     async fn test_new_writer_does_not_truncate_existing_file() {
-        let policy = RollingPolicy {
-            max_size_bytes: 1024 * 1024,
-            max_age_secs: 3600,
-        };
-        let backend = Arc::new(MemoryBackend::new());
+        let backend = MockBackend::new();
+        let policy = policy(1024 * 1024, 3600);
 
         let mut first = test_writer_on(&backend, policy.clone(), "none");
-        first.write_record(b"before_restart").await.expect("write");
+        first
+            .append_block(block(b"before_restart\n"))
+            .await
+            .expect("append");
         first.close().await.expect("close");
 
         let after_first = backend.total_bytes();
@@ -980,7 +1023,10 @@ mod tests {
 
         // Second writer on the same hour (ensure sequence is advanced)
         let mut second = test_writer_on(&backend, policy, "none");
-        second.write_record(b"after_restart").await.expect("write");
+        second
+            .append_block(block(b"after_restart\n"))
+            .await
+            .expect("append");
         second.close().await.expect("close");
 
         assert_eq!(
@@ -997,7 +1043,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_seq_resets_when_path_stem_changes() {
-        let backend = Arc::new(MemoryBackend::new());
+        let backend = MockBackend::new();
         // `{timestamp}` gives a different stem each second
         let mut writer = test_writer_with_template(
             &backend,
@@ -1006,13 +1052,19 @@ mod tests {
             "data/{timestamp}",
         );
 
-        writer.write_record(b"first").await.expect("write");
+        writer
+            .append_block(block(b"first\n"))
+            .await
+            .expect("append");
         let first = writer.test_current_path().expect("open file").to_string();
         assert!(first.contains("-0001-"), "expected -0001: {first}");
 
         writer.close().await.expect("close");
         tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
-        writer.write_record(b"second").await.expect("write");
+        writer
+            .append_block(block(b"second\n"))
+            .await
+            .expect("append");
 
         let second = writer.test_current_path().expect("open file");
         assert_ne!(first, second, "stem should have changed");
@@ -1029,16 +1081,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_write_record_creates_file() {
-        let (mut writer, backend) = test_writer(
-            RollingPolicy {
-                max_size_bytes: 1024 * 1024,
-                max_age_secs: 3600,
-            },
-            "none",
-        );
+    async fn test_append_block_creates_file() {
+        let (mut writer, backend) = test_writer(policy(1024 * 1024, 3600), "none");
 
-        writer.write_record(b"hello world").await.expect("write");
+        writer
+            .append_block(block(b"hello world\n"))
+            .await
+            .expect("append");
         writer.close().await.expect("close");
 
         assert_eq!(backend.file_count(), 1);
@@ -1052,44 +1101,30 @@ mod tests {
         assert_eq!(backend.file_count(), 0);
     }
 
+    /// An empty block compresses to a frame that holds nothing, so it is not
+    /// written and does not open a file.
     #[tokio::test]
-    async fn test_flush_on_empty_writer() {
-        let (mut writer, _) = test_writer(RollingPolicy::default(), "none");
-        writer.flush().await.expect("flush on empty writer");
-    }
-
-    #[tokio::test]
-    async fn test_write_empty_record() {
-        let (mut writer, backend) = test_writer(
-            RollingPolicy {
-                max_size_bytes: 1024 * 1024,
-                max_age_secs: 3600,
-            },
-            "none",
-        );
-
-        writer.write_record(b"").await.expect("write empty");
-        writer.close().await.expect("close");
-
-        assert_eq!(backend.file_count(), 1);
+    async fn an_empty_block_writes_nothing() {
+        let (mut writer, backend) = test_writer(RollingPolicy::default(), "zstd");
+        let stats = writer.append_block(Bytes::new()).await.expect("append");
+        assert!(stats.is_none(), "an empty block returns no stats");
+        assert_eq!(backend.file_count(), 0);
+        assert!(writer.test_current_path().is_none());
     }
 
     #[tokio::test]
     async fn test_rolling_by_size_in_memory() {
-        let (mut writer, backend) = test_writer(
-            RollingPolicy {
-                max_size_bytes: 100,
-                max_age_secs: 3600,
-            },
-            "none",
-        );
+        let (mut writer, backend) = test_writer(policy(100, 3600), "none");
 
         for batch in 0..5 {
-            for i in 0..10 {
-                let record = format!("record-{batch}-{i}");
-                writer.write_record(record.as_bytes()).await.expect("write");
-            }
-            writer.flush().await.expect("flush");
+            let records = (0..10)
+                .map(|i| format!("record-{batch}-{i}\n"))
+                .collect::<Vec<String>>()
+                .concat();
+            writer
+                .append_block(Bytes::from(records))
+                .await
+                .expect("append");
         }
         writer.close().await.expect("close");
 
@@ -1101,20 +1136,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_flush_with_spawn_blocking_compression() {
-        let (mut writer, backend) = test_writer(
-            RollingPolicy {
-                max_size_bytes: 1024 * 1024,
-                max_age_secs: 3600,
-            },
-            "zstd",
-        );
+    async fn test_append_block_compresses_off_the_runtime() {
+        let (mut writer, backend) = test_writer(policy(1024 * 1024, 3600), "zstd");
         let data = "x".repeat(10_000);
-        writer.write(data.as_bytes()).await.expect("write");
         let stats = writer
-            .flush()
+            .append_block(Bytes::from(data))
             .await
-            .expect("flush")
+            .expect("append")
             .expect("should have stats");
         assert!(
             stats.compressed_bytes < stats.uncompressed_bytes,
@@ -1127,85 +1155,35 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_multiple_flush_cycles() {
-        let (mut writer, backend) = test_writer(
-            RollingPolicy {
-                max_size_bytes: 1024 * 1024,
-                max_age_secs: 3600,
-            },
-            "lz4",
-        );
+    async fn test_multiple_blocks_in_one_file() {
+        let (mut writer, backend) = test_writer(policy(1024 * 1024, 3600), "lz4");
         for _ in 0..5 {
-            writer
-                .write(b"repeated data for compression test\n")
+            let stats = writer
+                .append_block(block(b"repeated data for compression test\n"))
                 .await
-                .expect("write");
-            let stats = writer.flush().await.expect("flush");
-            assert!(stats.is_some(), "each flush should produce stats");
+                .expect("append");
+            assert!(stats.is_some(), "each block should produce stats");
         }
         writer.close().await.expect("close");
         assert_eq!(backend.file_count(), 1);
     }
 
-    /// A writer holds a write buffer only between a write and its flush, so
-    /// 1024 idle writers -- `archive.max_writers` by default -- hold none.
+    /// A block appended while the previous file is due to roll closes it first,
+    /// and a caller draining only now still sees every close.
     #[tokio::test]
-    async fn an_idle_writer_holds_no_write_buffer() {
-        let backend = Arc::new(MemoryBackend::new());
-        let mut writers = Vec::with_capacity(1024);
-        for _ in 0..1024 {
-            let mut writer = test_writer_on(&backend, RollingPolicy::default(), "none");
-            assert_eq!(
-                writer.test_buffer_capacity(),
-                0,
-                "a new writer allocates nothing"
-            );
-            writer.write_record(b"{\"id\":1}").await.expect("write");
-            assert!(
-                writer.test_buffer_capacity() >= 9,
-                "a write buffers its bytes"
-            );
-            writer.flush().await.expect("flush");
-            writers.push(writer);
+    async fn test_every_roll_between_drains_is_reported() {
+        // A zero-second interval rolls on every block after the first.
+        let (mut writer, backend) = test_writer(policy(1024 * 1024, 0), "none");
+
+        for data in [&b"first\n"[..], b"second\n", b"third\n"] {
+            writer
+                .append_block(Bytes::copy_from_slice(data))
+                .await
+                .expect("append");
         }
-        let held: usize = writers
-            .iter()
-            .map(ArchiveWriter::test_buffer_capacity)
-            .sum();
-        assert_eq!(held, 0, "1024 flushed writers hold {held} buffer bytes");
-    }
-
-    #[tokio::test]
-    async fn test_flush_empty_is_noop() {
-        let (mut writer, _) = test_writer(RollingPolicy::default(), "zstd");
-        let result = writer.flush().await.expect("flush empty");
-        assert!(result.is_none(), "flushing empty buffer should return None");
-    }
-
-    /// `write_record` writes the record and the newline separately, so both
-    /// halves can roll. Reporting one `CloseStats` per call dropped the second
-    /// close, and `files_closed_total` undercounted by that much.
-    #[tokio::test]
-    async fn test_every_roll_in_a_write_record_is_reported() {
-        // A zero-second interval makes each half roll, which is otherwise only
-        // reachable when a batch straddles the boundary.
-        let (mut writer, backend) = test_writer(
-            RollingPolicy {
-                max_size_bytes: 1024 * 1024,
-                max_age_secs: 0,
-            },
-            "none",
-        );
-
-        writer.write_record(b"first").await.expect("write");
-        writer.write_record(b"second").await.expect("write");
 
         let rolls = writer.take_rolls();
-        assert_eq!(
-            rolls.len(),
-            3,
-            "one roll on the first newline, two more across the second record"
-        );
+        assert_eq!(rolls.len(), 2, "the second and third blocks each rolled");
         assert!(rolls.iter().all(|r| r.trigger == Some("age")));
         assert!(
             writer.take_rolls().is_empty(),
@@ -1214,29 +1192,21 @@ mod tests {
         assert_eq!(backend.file_count(), rolls.len() + 1);
     }
 
-    /// The archiver writes a batch with `write`, `flush` and `hold`, never
-    /// `write_record`, so the count of a closed file is what `hold` was given.
+    /// The archiver appends a batch with `append_block` and `hold`, so the
+    /// count of a closed file is what `hold` was given.
     #[tokio::test]
     async fn a_closed_file_reports_the_records_held_against_it() {
-        // A zero-second interval rolls the file at the start of the second write.
-        let (mut writer, _) = test_writer(
-            RollingPolicy {
-                max_size_bytes: 1024 * 1024,
-                max_age_secs: 0,
-            },
-            "none",
-        );
+        // A zero-second interval rolls the file at the start of the second block.
+        let (mut writer, _) = test_writer(policy(1024 * 1024, 0), "none");
 
-        writer.write(b"a\nb\n").await.expect("write");
-        writer.flush().await.expect("flush");
+        writer.append_block(block(b"a\nb\n")).await.expect("append");
         writer.hold(offsets(0, 0..2), 2);
 
-        writer.write(b"c\n").await.expect("write");
-        writer.flush().await.expect("flush");
+        writer.append_block(block(b"c\n")).await.expect("append");
         writer.hold(offsets(0, 2..3), 1);
 
         let rolls = writer.take_rolls();
-        assert_eq!(rolls.len(), 1, "the second write rolled the first file");
+        assert_eq!(rolls.len(), 1, "the second block rolled the first file");
         assert_eq!(rolls[0].records, 2, "records of the file a roll closed");
 
         let closed = writer
@@ -1251,15 +1221,9 @@ mod tests {
     /// idle destination otherwise holds its file open until shutdown.
     #[tokio::test]
     async fn test_close_if_aged_closes_without_opening_a_replacement() {
-        let (mut writer, backend) = test_writer(
-            RollingPolicy {
-                max_size_bytes: 1024 * 1024,
-                max_age_secs: 0,
-            },
-            "none",
-        );
+        let (mut writer, backend) = test_writer(policy(1024 * 1024, 0), "none");
 
-        writer.write_record(b"idle").await.expect("write");
+        writer.append_block(block(b"idle\n")).await.expect("append");
         let before = backend.file_count();
 
         let stats = writer
@@ -1283,15 +1247,9 @@ mod tests {
     /// shred an active destination into one file per tick.
     #[tokio::test]
     async fn test_close_if_aged_leaves_a_live_file_open() {
-        let (mut writer, backend) = test_writer(
-            RollingPolicy {
-                max_size_bytes: 1024 * 1024,
-                max_age_secs: 3600,
-            },
-            "none",
-        );
+        let (mut writer, backend) = test_writer(policy(1024 * 1024, 3600), "none");
 
-        writer.write_record(b"live").await.expect("write");
+        writer.append_block(block(b"live\n")).await.expect("append");
 
         assert!(
             writer
@@ -1308,7 +1266,7 @@ mod tests {
     /// two writers on one destination and window must pick different keys.
     #[test]
     fn two_writers_on_one_stem_and_sequence_pick_different_keys() {
-        let backend = Arc::new(MemoryBackend::new());
+        let backend = MockBackend::new();
         let first = test_writer_on(&backend, RollingPolicy::default(), "none");
         let second = test_writer_on(&backend, RollingPolicy::default(), "none");
         let now = Timestamp::now();
@@ -1344,7 +1302,7 @@ mod tests {
     #[tokio::test]
     async fn held_offsets_settle_delivered_when_the_file_completes() {
         let (mut writer, _) = test_writer(RollingPolicy::default(), "none");
-        writer.write_record(b"one").await.expect("write");
+        writer.append_block(block(b"one\n")).await.expect("append");
         writer.hold(offsets(0, 0..3), 3);
 
         assert!(
@@ -1363,75 +1321,15 @@ mod tests {
         );
     }
 
-    /// Stands in for a file staged locally for an object store.
-    struct StagedFile(String);
-
-    #[async_trait]
-    impl PendingUpload for StagedFile {
-        fn path(&self) -> &str {
-            &self.0
-        }
-        fn size(&self) -> u64 {
-            0
-        }
-        async fn attempt(&self) -> Result<()> {
-            Ok(())
-        }
-        async fn block(&self, _index: usize) -> Result<Option<Vec<u8>>> {
-            Ok(None)
-        }
-        async fn discard(&self) {}
-    }
-
-    /// Closes every file as staged locally, still to be uploaded.
-    struct StagingBackend(Arc<MemoryBackend>);
-
-    #[async_trait]
-    impl StorageBackend for StagingBackend {
-        async fn create(&self, path: &str) -> Result<()> {
-            self.0.create(path).await
-        }
-        async fn append(&self, path: &str, data: &[u8]) -> Result<()> {
-            self.0.append(path, data).await
-        }
-        async fn close(&self, path: &str) -> Result<Closed> {
-            Ok(Closed::Pending(Box::new(StagedFile(path.to_string()))))
-        }
-        async fn exists(&self, path: &str) -> Result<bool> {
-            self.0.exists(path).await
-        }
-        async fn delete(&self, path: &str) -> Result<()> {
-            self.0.delete(path).await
-        }
-        async fn list_prefix(&self, prefix: &str, limit: Option<usize>) -> Result<Vec<String>> {
-            self.0.list_prefix(prefix, limit).await
-        }
-        fn name(&self) -> &'static str {
-            "staging"
-        }
-    }
-
-    fn writer_on(storage: Box<dyn StorageBackend + Send + Sync>) -> ArchiveWriter {
-        let config = ArchiveConfig {
-            destination: "memory://test".to_string(),
-            path_template: "{year}/{month}/{day}/{hour}/archive".to_string(),
-            file_extension: "jsonl".to_string(),
-            ..Default::default()
-        };
-        ArchiveWriter::new(
-            config,
-            RollingPolicy::default(),
-            create_compressor("none", 0).expect("compressor"),
-            storage,
-        )
-    }
-
     /// A file that still has to reach the store is not delivered at close:
     /// its offsets and records travel with the upload.
     #[tokio::test]
     async fn a_staged_file_hands_its_offsets_to_the_upload() {
-        let mut writer = writer_on(Box::new(StagingBackend(Arc::new(MemoryBackend::new()))));
-        writer.write_record(b"staged").await.expect("write");
+        let mut writer = writer_on(&MockBackend::new().on_close(OnClose::Staged));
+        writer
+            .append_block(block(b"staged\n"))
+            .await
+            .expect("append");
         writer.hold(offsets(1, 4..6), 2);
 
         writer.close().await.expect("close");
@@ -1443,40 +1341,15 @@ mod tests {
         assert_eq!(settled.uploads[0].records, 2);
     }
 
-    /// Refuses every close for good, as a store does with a key it rejects.
-    struct RefusingClose(Arc<MemoryBackend>);
-
-    #[async_trait]
-    impl StorageBackend for RefusingClose {
-        async fn create(&self, path: &str) -> Result<()> {
-            self.0.create(path).await
-        }
-        async fn append(&self, path: &str, data: &[u8]) -> Result<()> {
-            self.0.append(path, data).await
-        }
-        async fn close(&self, path: &str) -> Result<Closed> {
-            Err(crate::Error::refused(format!("key rejected: {path}")))
-        }
-        async fn exists(&self, path: &str) -> Result<bool> {
-            self.0.exists(path).await
-        }
-        async fn delete(&self, path: &str) -> Result<()> {
-            self.0.delete(path).await
-        }
-        async fn list_prefix(&self, prefix: &str, limit: Option<usize>) -> Result<Vec<String>> {
-            self.0.list_prefix(prefix, limit).await
-        }
-        fn name(&self) -> &'static str {
-            "refusing-close"
-        }
-    }
-
     /// A file the store refused for good is dropped with its reason, never
     /// errored.
     #[tokio::test]
     async fn a_refused_file_settles_its_records_dropped_with_the_reason() {
-        let mut writer = writer_on(Box::new(RefusingClose(Arc::new(MemoryBackend::new()))));
-        writer.write_record(b"refused").await.expect("write");
+        let mut writer = writer_on(&MockBackend::new().on_close(OnClose::Refused));
+        writer
+            .append_block(block(b"refused\n"))
+            .await
+            .expect("append");
         writer.hold(offsets(2, 0..3), 3);
 
         writer.close().await.expect_err("close must fail");
@@ -1494,137 +1367,59 @@ mod tests {
         assert!(settled.errored.is_empty());
     }
 
-    /// Fails every append after the first, as a full local disk does.
-    struct FailingAppend {
-        inner: Arc<MemoryBackend>,
-        appends: std::sync::atomic::AtomicU32,
-        aborted: Mutex<Vec<String>>,
-    }
-
-    #[async_trait]
-    impl StorageBackend for Arc<FailingAppend> {
-        async fn create(&self, path: &str) -> Result<()> {
-            self.inner.create(path).await
-        }
-        async fn append(&self, path: &str, data: &[u8]) -> Result<()> {
-            if self.appends.fetch_add(1, Ordering::Relaxed) == 0 {
-                self.inner.append(path, data).await
-            } else {
-                Err(crate::Error::storage("no space left on device"))
-            }
-        }
-        async fn close(&self, path: &str) -> Result<Closed> {
-            self.inner.close(path).await
-        }
-        async fn abort(&self, path: &str) {
-            self.aborted.lock().expect("lock").push(path.to_string());
-        }
-        async fn exists(&self, path: &str) -> Result<bool> {
-            self.inner.exists(path).await
-        }
-        async fn delete(&self, path: &str) -> Result<()> {
-            self.inner.delete(path).await
-        }
-        async fn list_prefix(&self, prefix: &str, limit: Option<usize>) -> Result<Vec<String>> {
-            self.inner.list_prefix(prefix, limit).await
-        }
-        fn name(&self) -> &'static str {
-            "failing-append"
-        }
-    }
-
     /// A failed append leaves a gap in the file, so the file is given up, its
-    /// earlier records are read again, and the next write opens a new file.
+    /// earlier records are read again, and the next block opens a new file.
     #[tokio::test]
-    async fn a_failed_append_gives_up_the_file_and_the_next_write_opens_another() {
-        let backend = Arc::new(FailingAppend {
-            inner: Arc::new(MemoryBackend::new()),
-            appends: std::sync::atomic::AtomicU32::new(0),
-            aborted: Mutex::new(Vec::new()),
-        });
-        let mut writer = writer_on(Box::new(Arc::clone(&backend)));
+    async fn a_failed_append_gives_up_the_file_and_the_next_block_opens_another() {
+        let backend = MockBackend::new().on_append(OnAppend::FailsAt(1));
+        let mut writer = writer_on(&backend);
 
-        writer.write(b"first\n").await.expect("write");
-        writer.flush().await.expect("first append lands");
+        writer
+            .append_block(block(b"first\n"))
+            .await
+            .expect("first append lands");
         writer.hold(offsets(0, 0..1), 1);
         let first = writer.test_current_path().expect("open file").to_string();
 
-        writer.write(b"second\n").await.expect("buffered");
-        writer.flush().await.expect_err("second append fails");
+        writer
+            .append_block(block(b"second\n"))
+            .await
+            .expect_err("second append fails");
         assert!(
             writer.test_current_path().is_none(),
             "the broken file is given up"
         );
-        assert_eq!(*backend.aborted.lock().expect("lock"), vec![first.clone()]);
+        assert_eq!(backend.aborted(), vec![first.clone()]);
         let settled = writer.take_settled();
         assert_eq!(settled_offsets(&settled.errored), vec![0]);
 
-        writer.write(b"third\n").await.expect("write");
+        writer
+            .append_block(block(b"third\n"))
+            .await
+            .expect("the next block lands");
         let next = writer.test_current_path().expect("a new file").to_string();
         assert_ne!(first, next);
-    }
-
-    /// Tears the second append half way, as a disk that fills mid-write does,
-    /// and cuts a file back on request.
-    struct TornAppend {
-        inner: Arc<MemoryBackend>,
-        appends: std::sync::atomic::AtomicU32,
-    }
-
-    #[async_trait]
-    impl StorageBackend for Arc<TornAppend> {
-        async fn create(&self, path: &str) -> Result<()> {
-            self.inner.create(path).await
-        }
-        async fn append(&self, path: &str, data: &[u8]) -> Result<()> {
-            if self.appends.fetch_add(1, Ordering::Relaxed) == 1 {
-                self.inner.append(path, &data[..data.len() / 2]).await?;
-                return Err(crate::Error::Io(std::io::Error::from(
-                    std::io::ErrorKind::StorageFull,
-                )));
-            }
-            self.inner.append(path, data).await
-        }
-        async fn truncate(&self, path: &str, len: u64) -> Result<()> {
-            let mut files = self.inner.files.lock().expect("lock");
-            let file = files.get_mut(path).expect("file exists");
-            file.truncate(usize::try_from(len).expect("len"));
-            Ok(())
-        }
-        async fn close(&self, path: &str) -> Result<Closed> {
-            self.inner.close(path).await
-        }
-        async fn exists(&self, path: &str) -> Result<bool> {
-            self.inner.exists(path).await
-        }
-        async fn delete(&self, path: &str) -> Result<()> {
-            self.inner.delete(path).await
-        }
-        async fn list_prefix(&self, prefix: &str, limit: Option<usize>) -> Result<Vec<String>> {
-            self.inner.list_prefix(prefix, limit).await
-        }
-        fn name(&self) -> &'static str {
-            "torn-append"
-        }
+        assert_eq!(backend.file_count(), 2);
     }
 
     /// An append that fails part way is cut back off the file, which keeps its
     /// earlier records held, so writing the same data again leaves one copy.
     #[tokio::test]
     async fn a_failed_append_is_cut_back_and_the_file_kept() {
-        let backend = Arc::new(TornAppend {
-            inner: Arc::new(MemoryBackend::new()),
-            appends: std::sync::atomic::AtomicU32::new(0),
-        });
-        let mut writer = writer_on(Box::new(Arc::clone(&backend)));
+        let backend = MockBackend::new().on_append(OnAppend::TearsAt(1));
+        let mut writer = writer_on(&backend);
 
-        writer.write(b"first\n").await.expect("write");
-        writer.flush().await.expect("first append lands");
+        writer
+            .append_block(block(b"first\n"))
+            .await
+            .expect("first append lands");
         writer.hold(offsets(0, 0..1), 1);
         let path = writer.test_current_path().expect("open file").to_string();
 
-        writer.write(b"second\n").await.expect("buffered");
-        writer.flush().await.expect_err("second append tears");
+        writer
+            .append_block(block(b"second\n"))
+            .await
+            .expect_err("second append tears");
         assert_eq!(
             writer.test_current_path(),
             Some(path.as_str()),
@@ -1635,13 +1430,18 @@ mod tests {
             "nothing is errored or released"
         );
 
-        writer.write(b"second\n").await.expect("write again");
-        writer.flush().await.expect("the retry lands");
+        writer
+            .append_block(block(b"second\n"))
+            .await
+            .expect("the retry lands");
         writer.hold(offsets(0, 1..2), 1);
         writer.close().await.expect("close");
 
-        let content = backend.inner.files.lock().expect("lock")[&path].clone();
-        assert_eq!(content, b"first\nsecond\n", "one whole copy of each block");
+        assert_eq!(
+            backend.content(&path),
+            b"first\nsecond\n",
+            "one whole copy of each block"
+        );
         let settled = writer.take_settled();
         assert_eq!(settled_offsets(&settled.delivered), vec![0, 1]);
         assert!(settled.errored.is_empty());
@@ -1651,17 +1451,17 @@ mod tests {
     /// file's do not.
     #[tokio::test]
     async fn a_roll_settles_the_offsets_of_the_file_it_completes() {
-        let (mut writer, _) = test_writer(
-            RollingPolicy {
-                max_size_bytes: 1024 * 1024,
-                max_age_secs: 0,
-            },
-            "none",
-        );
-        writer.write(b"first\n").await.expect("write");
+        let (mut writer, _) = test_writer(policy(1024 * 1024, 0), "none");
+        writer
+            .append_block(block(b"first\n"))
+            .await
+            .expect("append");
         writer.hold(offsets(0, 0..2), 2);
 
-        writer.write(b"second\n").await.expect("write rolls first");
+        writer
+            .append_block(block(b"second\n"))
+            .await
+            .expect("append rolls first");
         writer.hold(offsets(0, 2..4), 2);
 
         let settled = writer.take_settled();
@@ -1669,54 +1469,12 @@ mod tests {
         assert!(settled.errored.is_empty());
     }
 
-    /// Refuses every close, as an object store does when the multipart
-    /// completion fails.
-    struct FailingClose(Arc<MemoryBackend>);
-
-    #[async_trait]
-    impl StorageBackend for FailingClose {
-        async fn create(&self, path: &str) -> Result<()> {
-            self.0.create(path).await
-        }
-        async fn append(&self, path: &str, data: &[u8]) -> Result<()> {
-            self.0.append(path, data).await
-        }
-        async fn close(&self, path: &str) -> Result<Closed> {
-            Err(crate::Error::storage(format!(
-                "local flush failed for {path}"
-            )))
-        }
-        async fn exists(&self, path: &str) -> Result<bool> {
-            self.0.exists(path).await
-        }
-        async fn delete(&self, path: &str) -> Result<()> {
-            self.0.delete(path).await
-        }
-        async fn list_prefix(&self, prefix: &str, limit: Option<usize>) -> Result<Vec<String>> {
-            self.0.list_prefix(prefix, limit).await
-        }
-        fn name(&self) -> &'static str {
-            "failing-close"
-        }
-    }
-
     /// A file that never completed wrote nothing, so its offsets settle
     /// errored and are read again.
     #[tokio::test]
     async fn a_failed_completion_settles_its_offsets_errored() {
-        let config = ArchiveConfig {
-            destination: "memory://test".to_string(),
-            path_template: "{year}/{month}/{day}/{hour}/archive".to_string(),
-            file_extension: "jsonl".to_string(),
-            ..Default::default()
-        };
-        let mut writer = ArchiveWriter::new(
-            config,
-            RollingPolicy::default(),
-            create_compressor("none", 0).expect("compressor"),
-            Box::new(FailingClose(Arc::new(MemoryBackend::new()))),
-        );
-        writer.write_record(b"lost").await.expect("write");
+        let mut writer = writer_on(&MockBackend::new().on_close(OnClose::Failed));
+        writer.append_block(block(b"lost\n")).await.expect("append");
         writer.hold(offsets(3, 7..9), 2);
 
         writer.close().await.expect_err("close must fail");
@@ -1775,9 +1533,9 @@ mod tests {
             file_extension: "jsonl".to_string(),
             ..Default::default()
         };
-        let compressor = create_compressor("none", 0).expect("compressor");
-        let backend = Box::new(MemoryBackend::new());
-        let writer = ArchiveWriter::new(config, RollingPolicy::default(), compressor, backend);
+        let compression = Compression::NONE;
+        let backend = Box::new(MockBackend::new());
+        let writer = ArchiveWriter::new(config, RollingPolicy::default(), compression, backend);
 
         let path = writer.test_generate_path(&Timestamp::now());
         assert!(

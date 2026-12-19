@@ -9,7 +9,7 @@
 #![allow(clippy::expect_used, clippy::cast_possible_wrap)]
 
 use criterion::{Criterion, Throughput, criterion_group, criterion_main};
-use dfe_archiver::compression::create_compressor;
+use dfe_archiver::compression::{Codec, Compression, compress_block};
 use dfe_archiver::config::RoutingConfig;
 use dfe_archiver::routing::Router;
 use dfe_archiver::types::KafkaMessage;
@@ -46,25 +46,27 @@ fn bench_compression(c: &mut Criterion) {
     group.throughput(Throughput::Bytes(combined.len() as u64));
 
     // Zstd compression
-    let zstd = create_compressor("zstd", 3).expect("zstd");
+    let zstd = Compression::new(Codec::Zstd);
     group.bench_function("zstd_level3", |b| {
-        b.iter(|| zstd.compress(black_box(&combined)));
+        b.iter(|| compress_block(zstd, black_box(&combined)));
     });
 
     // LZ4 compression
-    let lz4 = create_compressor("lz4", 0).expect("lz4");
-    group.bench_function("lz4", |b| b.iter(|| lz4.compress(black_box(&combined))));
+    let lz4 = Compression::new(Codec::Lz4);
+    group.bench_function("lz4", |b| {
+        b.iter(|| compress_block(lz4, black_box(&combined)));
+    });
 
     // Snappy compression
-    let snappy = create_compressor("snappy", 0).expect("snappy");
+    let snappy = Compression::new(Codec::Snappy);
     group.bench_function("snappy", |b| {
-        b.iter(|| snappy.compress(black_box(&combined)));
+        b.iter(|| compress_block(snappy, black_box(&combined)));
     });
 
     // Gzip compression
-    let gzip = create_compressor("gzip", 6).expect("gzip");
+    let gzip = Compression::new(Codec::Gzip);
     group.bench_function("gzip_level6", |b| {
-        b.iter(|| gzip.compress(black_box(&combined)));
+        b.iter(|| compress_block(gzip, black_box(&combined)));
     });
 
     group.finish();
