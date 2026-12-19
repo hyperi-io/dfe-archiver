@@ -6,16 +6,15 @@
 // License:      BUSL-1.1
 // Copyright:    (c) 2026 HYPERI PTY LIMITED
 
-use crate::Result;
 use crate::types::{KafkaMessage, KafkaOffset};
+use bytes::Bytes;
 use compact_str::CompactString;
 use dashmap::DashMap;
 use indexmap::IndexMap;
 use parking_lot::Mutex;
-use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::Instant;
-use tracing::{debug, info, trace};
+use tracing::{debug, trace};
 
 /// Default spool directory, absolute because a relative one resolves under the
 /// container WORKDIR. The image creates it owned by the app user, and the chart
@@ -42,9 +41,6 @@ pub struct TieredBufferConfig {
 
     /// Flush age for hot buffers (seconds)
     pub hot_buffer_age_secs: u64,
-
-    /// Spool directory, created at construction.
-    pub spool_dir: PathBuf,
 }
 
 impl Default for TieredBufferConfig {
@@ -55,7 +51,6 @@ impl Default for TieredBufferConfig {
             hot_buffer_records: 100_000,
             max_hot_bytes: usize::MAX,
             hot_buffer_age_secs: 30,
-            spool_dir: PathBuf::from(DEFAULT_SPOOL_DIR),
         }
     }
 }
@@ -97,7 +92,7 @@ impl HotBuffer {
         self.record_count = 0;
         StagedBatch {
             destination,
-            data: std::mem::take(&mut self.data),
+            data: Bytes::from(std::mem::take(&mut self.data)),
             offsets: std::mem::take(&mut self.offsets),
             record_ends: std::mem::take(&mut self.record_ends),
             record_count,
@@ -154,8 +149,9 @@ pub struct StagedBatch {
     /// Destination key
     pub destination: CompactString,
 
-    /// Serialized records (newline-delimited)
-    pub data: Vec<u8>,
+    /// Serialized records (newline-delimited). Shared, so a write that is
+    /// retried passes the same bytes again without copying them.
+    pub data: Bytes,
 
     /// Offsets of the batch's records, released once the file they are
     /// written into completes
@@ -205,24 +201,13 @@ pub struct BufferStats {
 
 impl TieredBufferManager {
     /// Create new tiered buffer manager
-    ///
-    /// # Errors
-    ///
-    /// Returns an error when the spool directory cannot be created.
-    pub fn new(config: TieredBufferConfig) -> Result<Self> {
-        std::fs::create_dir_all(&config.spool_dir)?;
-
-        info!(
-            spool_dir = %config.spool_dir.display(),
-            "Tiered buffer manager initialized"
-        );
-
-        Ok(Self {
+    pub fn new(config: TieredBufferConfig) -> Self {
+        Self {
             lru: Mutex::new(LruTracker::new(config.max_hot_buffers)),
             hot_buffers: DashMap::with_capacity(config.max_hot_buffers),
             config,
             stats: BufferStats::default(),
-        })
+        }
     }
 
     /// Buffers holding records that an LRU eviction has flushed, since
@@ -436,30 +421,20 @@ mod tests {
         KafkaMessage::for_test(payload.to_vec(), topic, 0, offset)
     }
 
-    /// The manager creates its spool on construction, so every test gets its
-    /// own directory rather than the absolute default the image provides.
-    /// Hold the returned `TempDir` for the test body -- dropping it removes
-    /// the spool.
-    fn spooled(
-        max_hot_buffers: usize,
-        hot_buffer_size: usize,
-    ) -> (tempfile::TempDir, TieredBufferConfig) {
-        let spool = tempfile::tempdir().expect("tempdir");
-        let config = TieredBufferConfig {
+    fn config_with(max_hot_buffers: usize, hot_buffer_size: usize) -> TieredBufferConfig {
+        TieredBufferConfig {
             max_hot_buffers,
             hot_buffer_size,
             hot_buffer_age_secs: 3600,
-            spool_dir: spool.path().to_path_buf(),
             ..Default::default()
-        };
-        (spool, config)
+        }
     }
 
     #[test]
     fn test_lru_eviction() {
-        let (_spool, config) = spooled(2, 10000);
+        let config = config_with(2, 10000);
 
-        let manager = TieredBufferManager::new(config).expect("create manager");
+        let manager = TieredBufferManager::new(config);
 
         let batches = manager.push("dest1", make_message(b"msg1", "topic", 0));
         assert!(batches.is_empty(), "no eviction yet");
@@ -479,8 +454,8 @@ mod tests {
     /// flushes nothing and is not counted.
     #[test]
     fn an_eviction_of_an_empty_buffer_is_not_counted() {
-        let (_spool, config) = spooled(1, 1);
-        let manager = TieredBufferManager::new(config).expect("create");
+        let config = config_with(1, 1);
+        let manager = TieredBufferManager::new(config);
         assert_eq!(manager.push("a", make_message(b"x", "t", 0)).len(), 1);
         assert_eq!(manager.push("b", make_message(b"y", "t", 1)).len(), 1);
         assert_eq!(manager.evictions(), 0);
@@ -488,9 +463,9 @@ mod tests {
 
     #[test]
     fn test_size_based_flush() {
-        let (_spool, config) = spooled(10, 10);
+        let config = config_with(10, 10);
 
-        let manager = TieredBufferManager::new(config).expect("create manager");
+        let manager = TieredBufferManager::new(config);
 
         let batches = manager.push(
             "dest1",
@@ -503,9 +478,9 @@ mod tests {
 
     #[test]
     fn test_flush_all() {
-        let (_spool, config) = spooled(10, 10000);
+        let config = config_with(10, 10000);
 
-        let manager = TieredBufferManager::new(config).expect("create manager");
+        let manager = TieredBufferManager::new(config);
 
         for (offset, destination) in (0..).zip(["dest1", "dest2", "dest3"]) {
             assert!(
@@ -521,8 +496,8 @@ mod tests {
 
     #[test]
     fn test_lru_access_order() {
-        let (_spool, config) = spooled(3, 100_000);
-        let manager = TieredBufferManager::new(config).expect("create");
+        let config = config_with(3, 100_000);
+        let manager = TieredBufferManager::new(config);
         // The second "a" touches it, so "b" is the least recently used.
         for (offset, destination) in (0..).zip(["a", "b", "c", "a"]) {
             assert!(
@@ -538,8 +513,8 @@ mod tests {
 
     #[test]
     fn test_lru_repeated_access_no_eviction() {
-        let (_spool, config) = spooled(2, 100_000);
-        let manager = TieredBufferManager::new(config).expect("create");
+        let config = config_with(2, 100_000);
+        let manager = TieredBufferManager::new(config);
         assert!(manager.push("a", make_message(b"1", "t", 0)).is_empty());
         assert!(manager.push("b", make_message(b"2", "t", 1)).is_empty());
         for i in 2..100 {
@@ -553,8 +528,8 @@ mod tests {
 
     #[test]
     fn test_direct_append_ndjson_format() {
-        let (_spool, config) = spooled(10, 100_000);
-        let manager = TieredBufferManager::new(config).expect("create");
+        let config = config_with(10, 100_000);
+        let manager = TieredBufferManager::new(config);
         for (offset, line) in (0..).zip([&b"line1"[..], b"line2", b"line3"]) {
             assert!(
                 manager
@@ -565,13 +540,13 @@ mod tests {
         let batches = manager.flush_all();
         assert_eq!(batches.len(), 1);
         assert_eq!(batches[0].record_count, 3);
-        assert_eq!(batches[0].data, b"line1\nline2\nline3\n");
+        assert_eq!(&batches[0].data[..], b"line1\nline2\nline3\n");
     }
 
     #[test]
     fn test_direct_append_preserves_offsets() {
-        let (_spool, config) = spooled(10, 100_000);
-        let manager = TieredBufferManager::new(config).expect("create");
+        let config = config_with(10, 100_000);
+        let manager = TieredBufferManager::new(config);
         for i in 0..5 {
             assert!(
                 manager
@@ -592,8 +567,8 @@ mod tests {
 
     #[test]
     fn test_size_flush_triggers_at_buffer_limit() {
-        let (_spool, config) = spooled(10, 20);
-        let manager = TieredBufferManager::new(config).expect("create");
+        let config = config_with(10, 20);
+        let manager = TieredBufferManager::new(config);
         let batches = manager.push("dest", make_message(b"fifteen_bytes!!", "t", 0));
         assert!(batches.is_empty(), "should not flush yet");
         let batches = manager.push("dest", make_message(b"more!", "t", 1));
@@ -603,8 +578,8 @@ mod tests {
 
     #[test]
     fn test_empty_payload_handling() {
-        let (_spool, config) = spooled(10, 100_000);
-        let manager = TieredBufferManager::new(config).expect("create");
+        let config = config_with(10, 100_000);
+        let manager = TieredBufferManager::new(config);
         assert!(manager.push("dest", make_message(b"", "t", 0)).is_empty());
         assert!(
             manager
@@ -612,7 +587,7 @@ mod tests {
                 .is_empty()
         );
         let batches = manager.flush_all();
-        assert_eq!(batches[0].data, b"\ndata\n");
+        assert_eq!(&batches[0].data[..], b"\ndata\n");
         assert_eq!(batches[0].record_count, 2);
     }
 
@@ -623,9 +598,9 @@ mod tests {
         const RECORD: usize = 1024;
         const CAP: usize = 256 * 1024;
         const RECORDS: i64 = 20_000;
-        let (_spool, mut config) = spooled(64, 1024 * 1024 * 1024);
+        let mut config = config_with(64, 1024 * 1024 * 1024);
         config.max_hot_bytes = CAP;
-        let manager = TieredBufferManager::new(config).expect("create");
+        let manager = TieredBufferManager::new(config);
 
         let mut batches = Vec::new();
         let mut most_held = 0;
@@ -663,10 +638,10 @@ mod tests {
     /// At the cap the largest buffer flushes, and a smaller one keeps filling.
     #[test]
     fn the_largest_buffer_flushes_first_at_the_cap() {
-        let (_spool, mut config) = spooled(10, 1024 * 1024);
+        let mut config = config_with(10, 1024 * 1024);
         // Four records of ten bytes pass it.
         config.max_hot_bytes = 39;
-        let manager = TieredBufferManager::new(config).expect("create");
+        let manager = TieredBufferManager::new(config);
 
         for offset in 0..3 {
             let flushed = manager.push("large", make_message(b"123456789", "t", offset));
@@ -687,9 +662,9 @@ mod tests {
     /// cap and the buffer gauges read what the buffers hold.
     #[test]
     fn an_aged_flush_counts_its_bytes_off_the_total() {
-        let (_spool, mut config) = spooled(10, 1024 * 1024);
+        let mut config = config_with(10, 1024 * 1024);
         config.hot_buffer_age_secs = 0;
-        let manager = TieredBufferManager::new(config).expect("create");
+        let manager = TieredBufferManager::new(config);
         let pushed = manager.push("dest", make_message(b"aged", "t", 0));
 
         let aged = manager.flush_aged();
@@ -705,8 +680,8 @@ mod tests {
     /// buffer count and the eviction count follow the evictions.
     #[test]
     fn no_more_than_max_hot_buffers_destinations_buffer_at_once() {
-        let (_spool, config) = spooled(64, 1024 * 1024);
-        let manager = TieredBufferManager::new(config).expect("create");
+        let config = config_with(64, 1024 * 1024);
+        let manager = TieredBufferManager::new(config);
         let evicted: usize = (0..100)
             .map(|offset| {
                 manager
@@ -724,8 +699,8 @@ mod tests {
     /// holds a newline of its own.
     #[test]
     fn records_split_on_record_boundaries_not_newlines() {
-        let (_spool, config) = spooled(10, 100_000);
-        let manager = TieredBufferManager::new(config).expect("create");
+        let config = config_with(10, 100_000);
+        let manager = TieredBufferManager::new(config);
         for (offset, payload) in (0i64..).zip([&b"one"[..], b"two\nlines", b"", b"four"]) {
             assert!(
                 manager

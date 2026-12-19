@@ -2392,8 +2392,10 @@ mod tests {
                 Box::new(backend),
             );
             for flush in flushes {
-                writer.write(flush).await.expect("write");
-                writer.flush().await.expect("flush");
+                writer
+                    .append_block(bytes::Bytes::from_static(flush))
+                    .await
+                    .expect("append");
             }
             writer.close().await.expect("close");
             let file = writer.take_settled().uploads.pop().expect("a staged file");

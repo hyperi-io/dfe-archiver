@@ -174,12 +174,9 @@ async fn test_e2e_kafka_to_file_archive() {
             continue;
         }
 
-        for msg in &messages {
-            writer
-                .write_record(&msg.payload)
-                .await
-                .expect("write record");
-        }
+        common::append_records(&mut writer, messages.iter().map(|msg| &msg.payload))
+            .await
+            .expect("append records");
         total_received += messages.len() as u64;
 
         // Release the offsets, which commits them
@@ -276,12 +273,9 @@ async fn test_e2e_kafka_to_compressed_archive() {
             continue;
         }
 
-        for msg in &messages {
-            writer
-                .write_record(&msg.payload)
-                .await
-                .expect("write record");
-        }
+        common::append_records(&mut writer, messages.iter().map(|msg| &msg.payload))
+            .await
+            .expect("append records");
         total_received += messages.len() as u64;
 
         let tokens: Vec<_> = messages.iter().map(|m| m.token().clone()).collect();

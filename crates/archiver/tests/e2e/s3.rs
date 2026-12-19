@@ -136,10 +136,9 @@ async fn test_s3_archive_roundtrip() {
 
     let mut writer = ArchiveWriter::new(archive_config, policy, compressor, storage);
 
-    for i in 0..100 {
-        let record = common::test_json_message(i, "test-org", "test-event");
-        writer.write_record(&record).await.expect("write record");
-    }
+    common::append_records(&mut writer, common::test_json_messages(0..100))
+        .await
+        .expect("append records");
 
     writer.close().await.expect("close");
     common::upload_closed(&mut writer).await;
@@ -197,12 +196,12 @@ async fn test_s3_rolling_by_size() {
     let mut writer = ArchiveWriter::new(archive_config, policy, compressor, storage);
 
     for batch in 0..10 {
-        for i in 0..5 {
-            let id = batch * 5 + i;
-            let record = common::test_json_message(id, "test-org", "test-event");
-            writer.write_record(&record).await.expect("write record");
-        }
-        writer.flush().await.expect("flush");
+        common::append_records(
+            &mut writer,
+            common::test_json_messages(batch * 5..batch * 5 + 5),
+        )
+        .await
+        .expect("append records");
     }
 
     writer.close().await.expect("close");

@@ -38,10 +38,9 @@ async fn test_file_archive_roundtrip() {
     let mut writer = ArchiveWriter::new(config, policy, compressor, storage);
 
     // Write some records
-    for i in 0..100 {
-        let record = common::test_json_message(i, "test-org", "test-event");
-        writer.write_record(&record).await.expect("write record");
-    }
+    common::append_records(&mut writer, common::test_json_messages(0..100))
+        .await
+        .expect("append records");
 
     // Flush and close
     writer.close().await.expect("close");
@@ -92,9 +91,8 @@ async fn test_file_archive_roundtrip() {
 /// Test rolling by size -- verifies that the writer creates multiple files
 /// when the compressed file size exceeds the rolling threshold.
 ///
-/// Key detail: `should_roll()` checks `compressed_bytes` which only gets
-/// updated during `flush()`. We must call `flush()` between write batches
-/// so the rolling trigger can fire on the next `write()` call.
+/// Key detail: `should_roll()` checks `compressed_bytes`, which each appended
+/// block updates, so the next block rolls the file once it is past the limit.
 #[tokio::test]
 async fn test_rolling_by_size() {
     let (_staging_dir, staging) = common::staging();
@@ -120,16 +118,14 @@ async fn test_rolling_by_size() {
 
     let mut writer = ArchiveWriter::new(config, policy, compressor, storage);
 
-    // Write records in batches with flush between each to update compressed_bytes.
     // Each test message is ~150 bytes, so 5 records = ~750 bytes > 500 byte threshold.
     for batch in 0..10 {
-        for i in 0..5 {
-            let id = batch * 5 + i;
-            let record = common::test_json_message(id, "test-org", "test-event");
-            writer.write_record(&record).await.expect("write record");
-        }
-        // Flush to update compressed_bytes so should_roll() can trigger
-        writer.flush().await.expect("flush");
+        common::append_records(
+            &mut writer,
+            common::test_json_messages(batch * 5..batch * 5 + 5),
+        )
+        .await
+        .expect("append records");
     }
 
     writer.close().await.expect("close");
@@ -177,21 +173,17 @@ async fn test_rolling_by_time() {
     let mut writer = ArchiveWriter::new(config, policy, compressor, storage);
 
     // Write first batch
-    for i in 0..5 {
-        let record = common::test_json_message(i, "test-org", "test-event");
-        writer.write_record(&record).await.expect("write record");
-    }
-    writer.flush().await.expect("flush");
+    common::append_records(&mut writer, common::test_json_messages(0..5))
+        .await
+        .expect("append records");
 
     // Wait for the age threshold to expire
     tokio::time::sleep(std::time::Duration::from_secs(2)).await;
 
     // Write second batch -- should trigger time-based roll
-    for i in 5..10 {
-        let record = common::test_json_message(i, "test-org", "test-event");
-        writer.write_record(&record).await.expect("write record");
-    }
-    writer.flush().await.expect("flush");
+    common::append_records(&mut writer, common::test_json_messages(5..10))
+        .await
+        .expect("append records");
 
     writer.close().await.expect("close");
 

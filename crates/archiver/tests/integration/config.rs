@@ -53,8 +53,8 @@ fn env_example_assignments() -> Vec<(String, String)> {
 ///    Asserted against the resolved setting, never a config dump: `enabled`
 ///    defaults to true, so `false` can only have come from the environment.
 /// 3. `.env.example` starts the binary. It says `cp .env.example .env`, and
-///    dotenvy loads that file before config resolves, so every name in it is a
-///    live override.
+///    scalo's cascade loads that file into the environment before config
+///    resolves, so every name in it is a live override.
 /// 4. `DFE_ARCHIVER_SPOOL_DIR` moves the spool. It is the deployment's only
 ///    way off the default path, and the image is the only place that path
 ///    exists, so a name that reaches nothing is a boot failure in a container.
@@ -157,13 +157,11 @@ fn test_default_config_validates() {
     validate_config(&config).expect("default config should validate");
 }
 
-/// `config-check` run by the binary from `dir` on the fixture config with
-/// `envs` set, returning what it printed.
-fn config_check_with(dir: &std::path::Path, envs: &[(&str, &str)]) -> String {
+/// `config-check` run by the binary from `dir`, with `args` as its options and
+/// `home` as the home directory, returning what it printed.
+fn config_check_in(dir: &std::path::Path, home: &std::path::Path, args: &[&str]) -> String {
     let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_dfe-archiver"));
-    command
-        .args(["--config", &fixture_path(), "config-check"])
-        .current_dir(dir);
+    command.args(args).arg("config-check").current_dir(dir);
     for name in [
         "ARCHIVER_CONFIG",
         "ARCHIVER_DESTINATION",
@@ -172,50 +170,52 @@ fn config_check_with(dir: &std::path::Path, envs: &[(&str, &str)]) -> String {
     ] {
         command.env_remove(name);
     }
-    let out = command
-        .envs(envs.iter().copied())
-        .output()
-        .expect("the binary runs");
+    let out = command.env("HOME", home).output().expect("the binary runs");
     let printed = String::from_utf8_lossy(&out.stderr).into_owned();
     assert!(out.status.success(), "config-check failed:\n{printed}");
     printed
 }
 
-fn config_check_in(dir: &std::path::Path) -> String {
-    config_check_with(dir, &[])
-}
-
-/// The binary reads the `.env` in its working directory and no other.
+/// The `.env` the binary reads is the working directory's, only when no config
+/// file is named.
 ///
 /// A `.env` in a parent directory belongs to whatever project sits above, so a
-/// search up the tree loads another project's settings and credentials.
+/// search up the tree loads another project's settings and credentials. A
+/// named file is the whole config, so no `.env` joins it.
 #[test]
-fn a_dotenv_in_a_parent_directory_is_not_loaded() {
+fn only_the_working_directorys_dotenv_loads_and_a_named_file_is_the_whole_config() {
     let root = tempfile::TempDir::new().expect("tempdir");
     let project = root.path().join("project");
+    let home = root.path().join("home");
     std::fs::create_dir(&project).expect("project dir");
+    std::fs::create_dir(&home).expect("home dir");
     std::fs::write(
         root.path().join(".env"),
         "DFE_ARCHIVER_DESTINATION=file:///tmp/from_parent_dotenv\n",
     )
     .expect("parent .env");
 
-    let printed = config_check_in(&project);
+    let printed = config_check_in(&project, &home, &[]);
     assert!(
         !printed.contains("from_parent_dotenv"),
         "a .env in the parent directory reached the config"
     );
 
-    // The project's own .env still loads.
     std::fs::write(
         project.join(".env"),
         "DFE_ARCHIVER_DESTINATION=file:///tmp/from_project_dotenv\n",
     )
     .expect("project .env");
-    let printed = config_check_in(&project);
+    let printed = config_check_in(&project, &home, &[]);
     assert!(
         printed.contains("from_project_dotenv"),
         "the project's own .env did not reach the config"
+    );
+
+    let printed = config_check_in(&project, &home, &["--config", &fixture_path()]);
+    assert!(
+        !printed.contains("from_project_dotenv"),
+        "a .env joined a config file that was named"
     );
 }
 

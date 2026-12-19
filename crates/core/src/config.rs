@@ -539,7 +539,6 @@ pub struct S3Config {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default, schemars::JsonSchema)]
 #[serde(default)]
 pub struct GcsConfig {
-    pub project_id: Option<String>,
     pub service_account_key: Option<SensitiveString>,
     pub credentials_path: Option<String>,
     pub bucket: String,
@@ -736,9 +735,8 @@ impl Config {
         if let Some(v) = flat_env::flat_env_string(prefix, "GRPC_LISTEN") {
             self.grpc.listen = Some(v);
         }
-        if let Some(v) = flat_env::flat_env_string(prefix, "GRPC_ALLOW_INSECURE_TRANSPORT") {
-            self.grpc.allow_insecure_transport =
-                matches!(v.to_ascii_lowercase().as_str(), "true" | "1" | "yes");
+        if let Some(v) = flat_env::flat_env_bool(prefix, "GRPC_ALLOW_INSECURE_TRANSPORT") {
+            self.grpc.allow_insecure_transport = v;
         }
     }
 
@@ -779,9 +777,8 @@ impl Config {
             self.kafka.tls.trust = scalo::tls_config::TrustChoice::Bundle;
             self.kafka.tls.ca_paths = v.into_iter().map(std::path::PathBuf::from).collect();
         }
-        if let Some(v) = flat_env::flat_env_string(prefix, "KAFKA_ALLOW_INSECURE_TRANSPORT") {
-            self.kafka.allow_insecure_transport =
-                matches!(v.to_ascii_lowercase().as_str(), "true" | "1" | "yes");
+        if let Some(v) = flat_env::flat_env_bool(prefix, "KAFKA_ALLOW_INSECURE_TRANSPORT") {
+            self.kafka.allow_insecure_transport = v;
         }
     }
 
@@ -797,19 +794,16 @@ impl Config {
         }
         if let Some(v) = flat_env::flat_env_string(prefix, "DLQ_MODE") {
             use scalo::dlq::DlqMode;
-            self.dlq.mode = match v.as_str() {
-                "fan_out" => DlqMode::FanOut,
-                "file_only" => DlqMode::FileOnly,
-                "kafka_only" => DlqMode::KafkaOnly,
-                "cascade" => DlqMode::Cascade,
-                other => {
-                    // A typo'd mode must not silently pick a backend -- cascade
-                    // includes the file backend, an EROFS no-op deployed, and
-                    // the archiver aborts boot when that backend fails to init.
-                    tracing::warn!(mode = %other, "unknown DFE_ARCHIVER_DLQ_MODE, using cascade");
-                    DlqMode::Cascade
-                }
-            };
+            use serde::de::{IntoDeserializer, value::Error as ValueError};
+            let parsed: Result<DlqMode, ValueError> =
+                DlqMode::deserialize(v.as_str().into_deserializer());
+            self.dlq.mode = parsed.unwrap_or_else(|e| {
+                // A typo'd mode must not silently pick a backend -- cascade
+                // includes the file backend, an EROFS no-op deployed, and
+                // the archiver aborts boot when that backend fails to init.
+                tracing::warn!(mode = %v, error = %e, "unknown DFE_ARCHIVER_DLQ_MODE, using cascade");
+                DlqMode::Cascade
+            });
         }
     }
 
@@ -859,13 +853,12 @@ impl Config {
             let s3 = self.archive.s3.get_or_insert_with(S3Config::default);
             s3.endpoint = Some(v);
         }
-        if let Some(v) = flat_env::flat_env_string(prefix, "S3_ALLOW_HTTP") {
+        if let Some(v) = flat_env::flat_env_bool(prefix, "S3_ALLOW_HTTP") {
             let s3 = self.archive.s3.get_or_insert_with(S3Config::default);
-            s3.allow_http = matches!(v.to_ascii_lowercase().as_str(), "true" | "1" | "yes");
+            s3.allow_http = v;
         }
-        if let Some(v) = flat_env::flat_env_string(prefix, "ARCHIVE_ALLOW_INSECURE_TRANSPORT") {
-            self.archive.allow_insecure_transport =
-                matches!(v.to_ascii_lowercase().as_str(), "true" | "1" | "yes");
+        if let Some(v) = flat_env::flat_env_bool(prefix, "ARCHIVE_ALLOW_INSECURE_TRANSPORT") {
+            self.archive.allow_insecure_transport = v;
         }
     }
 }

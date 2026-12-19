@@ -8,7 +8,8 @@
 
 #![allow(dead_code, clippy::expect_used)]
 
-use dfe_archiver::archive::ArchiveWriter;
+use bytes::Bytes;
+use dfe_archiver::archive::{ArchiveWriter, FlushStats};
 use dfe_archiver::io::Staging;
 use dfe_archiver::storage::Closed;
 use std::env;
@@ -30,6 +31,20 @@ pub async fn finish(closed: Closed) {
     if let Closed::Pending(upload) = closed {
         upload.attempt().await.expect("upload");
     }
+}
+
+/// Append `records`, a newline after each, to `writer` as one block, as the
+/// archiver appends a batch.
+pub async fn append_records<R: AsRef<[u8]>>(
+    writer: &mut ArchiveWriter,
+    records: impl IntoIterator<Item = R>,
+) -> dfe_archiver::Result<Option<FlushStats>> {
+    let mut block = Vec::new();
+    for record in records {
+        block.extend_from_slice(record.as_ref());
+        block.push(b'\n');
+    }
+    writer.append_block(Bytes::from(block)).await
 }
 
 /// Upload every file `writer` closed, as the archiver's upload tasks do.
@@ -1003,7 +1018,6 @@ pub async fn acquire_gcs(test: &str, bucket: &str) -> Option<GcsFixture> {
             return Some(GcsFixture {
                 config: dfe_archiver::config::GcsConfig {
                     bucket: live_bucket,
-                    project_id: None,
                     service_account_key: inline_key
                         .map(dfe_archiver::config::sensitive::SensitiveString::from),
                     credentials_path: key_path,
@@ -1064,7 +1078,6 @@ pub async fn acquire_gcs(test: &str, bucket: &str) -> Option<GcsFixture> {
     Some(GcsFixture {
         config: dfe_archiver::config::GcsConfig {
             bucket: bucket.to_string(),
-            project_id: None,
             // object_store reads `gcs_base_url` and `disable_oauth` out of the
             // service-account JSON, and that is the ONLY way to redirect its GCS
             // client -- `GcsConfig` has no endpoint field and the builder's
@@ -1946,4 +1959,10 @@ pub fn test_json_message(id: u64, org_id: &str, event_type: &str) -> Vec<u8> {
     })
     .to_string()
     .into_bytes()
+}
+
+/// The test messages numbered `ids`, one per id.
+pub fn test_json_messages(ids: std::ops::Range<u64>) -> Vec<Vec<u8>> {
+    ids.map(|id| test_json_message(id, "test-org", "test-event"))
+        .collect()
 }

@@ -10,6 +10,7 @@
 //! `_org_id` and the archive path follows that. A record with no usable
 //! `_org_id` belongs to the deployment default org, `default`.
 
+use crate::common;
 use dfe_archiver::archive::{ArchiveWriter, RollingPolicy};
 use dfe_archiver::compression::create_compressor;
 use dfe_archiver::config::{ArchiveConfig, Config, TRANSPORT_GRPC};
@@ -58,8 +59,7 @@ async fn archive(config: &Config, topic: &str, payload: &str) -> String {
         create_compressor("none", 0).expect("compressor"),
         create_backend(&archive, &staging).expect("backend"),
     );
-    writer
-        .write_record(payload.as_bytes())
+    common::append_records(&mut writer, [payload.as_bytes()])
         .await
         .expect("write");
     writer.close().await.expect("close");

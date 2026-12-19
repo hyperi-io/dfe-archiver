@@ -852,11 +852,6 @@ $defs:
     description: GCS configuration. A section with no `bucket` takes the destination URL's.
     type: object
     properties:
-      project_id:
-        type:
-        - string
-        - "null"
-        default: null
       service_account_key:
         type:
         - string
