@@ -18,7 +18,7 @@ The archiver reads two sets of settings from two cascades: the archiver's sectio
 
 1. The flat `DFE_ARCHIVER_*` variables below. An empty value reads as unset.
 2. `.env` in the working directory, when no config file is named. It loads into the environment without replacing a variable set before it.
-3. The config file: `--config`, else `DFE_ARCHIVER_CONFIG`, else the first of `config.yaml`, `config/settings.yaml` and `/etc/dfe-archiver/config.yaml` that exists.
+3. The config file: `--config`, else `DFE_ARCHIVER_CONFIG`. With neither, scalo's cascade reads `settings.yaml` from the working directory, `config/` and `/config/`.
 4. The defaults.
 
 These sections take the flat names and no others. `DFE_ARCHIVER_KAFKA__BROKERS` reaches nothing, and neither does an unprefixed `KAFKA_BROKERS` or `ARCHIVER_DESTINATION`, with no warning. The file is read as written, so `${VAR}` in it stays a literal string.
@@ -34,7 +34,7 @@ The running pipeline reads its config once, at startup. The reloader watches the
 3. `settings.<env>.yaml`, then `settings.yaml` with the `--config` file over it, then `defaults.yaml`, each looked for in the working directory, `config/` and `/config/`. `<env>` is `APP_ENV`, `ENVIRONMENT` or `ENV`, and `development` when none is set.
 4. The defaults.
 
-The archiver resolves its config file (`--config`, else `DFE_ARCHIVER_CONFIG`, else a default path) before scalo sets this cascade up, so the one file feeds both the archiver's sections and scalo's, however it was given.
+scalo resolves the config file (`--config`, else `DFE_ARCHIVER_CONFIG`) before it sets this cascade up, so the one file feeds both the archiver's sections and scalo's, however it was given.
 
 ## Environment variables
 
