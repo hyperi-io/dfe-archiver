@@ -12,6 +12,13 @@ members = [
     "crates/core",
     "crates/io",
     "crates/archiver",
+    "crates/dfe-archiver-bench",
+]
+# Every member but the bench crate, which never ships.
+default-members = [
+    "crates/core",
+    "crates/io",
+    "crates/archiver",
 ]
 
 [workspace.package]
