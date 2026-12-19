@@ -14,7 +14,7 @@ A record arrives on Kafka or the scalo Push listener, is routed to a destination
 
 ## The pipeline
 
-Each step is a part in [architecture.md](architecture.md) Figure 1. Here is where each lives in the code.
+Each step is a part in [architecture.md](architecture.md) Figure 2. Here is where each lives in the code.
 
 | Step | Code | What it does |
 |---|---|---|
