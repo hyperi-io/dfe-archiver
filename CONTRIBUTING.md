@@ -15,7 +15,7 @@ dfe-archiver is the sink at the end of the DFE pipeline. Records arrive from Kaf
 | `crates/core/` | Config types, the rolling writer, the hot buffers, routing, codecs, the storage trait. It records no metrics and does no I/O of its own. |
 | `crates/io/` | Kafka and gRPC transports, staging, and the object-store backends behind `create_backend`. Its dependencies, `object_store` and librdkafka through scalo, are the cold-build bottleneck. |
 | `crates/archiver/` | The binary. `archiver.rs` the pipeline loop, `main.rs` the scalo `ServiceApp` wiring, `metrics.rs` the Prometheus surface, `contract.rs` the deployment contract, `writers.rs` the writer cache, `spool_limits.rs` the spool caps. |
-| `crates/archiver/src/config/loader.rs` | `load_config` reads the file and the flat `DFE_ARCHIVER_*` names, and `validate_config` refuses structural faults. Its `init_cascade` takes effect only where nothing set scalo's cascade up first, and in the binary `run_app` already has, from `--config`. |
+| `crates/archiver/src/config/loader.rs` | `load_config` is scalo's `load_typed` on the config file and the flat `DFE_ARCHIVER_*` names, and `validate_config` refuses structural faults. |
 | `crates/archiver/src/bin/pgo_driver.rs` | The second `[[bin]]`, gated on `required-features = ["pgo-driver"]`. The gate keeps it out of the release payload: hyperi-ci skips feature-gated binaries when packaging, and verifies BOLT on the first packaged binary only. |
 | `Dockerfile` | Generated from `contract.rs`. Its header names the generator and schema version. |
 | `docs/architecture.md` | The parts and why it is built this way. `docs/internals.md` is each part in detail, `docs/delivery.md` the delivery guarantee. |

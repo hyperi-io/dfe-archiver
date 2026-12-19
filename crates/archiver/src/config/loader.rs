@@ -11,85 +11,34 @@ use dfe_archiver_core::config::{
     COMPRESSION_CODECS, Config, ENV_PREFIX, TRANSPORT_GRPC, TRANSPORT_KAFKA,
 };
 use dfe_archiver_core::{Error, Result};
-use scalo::config::flat_env::{ApplyFlatEnv, Normalize};
-use std::path::{Path, PathBuf};
 use tracing::info;
-
-/// The variable that names the config file.
-const CONFIG_ENV: &str = "DFE_ARCHIVER_CONFIG";
-
-/// Where the config file is looked for when neither `--config` nor
-/// `DFE_ARCHIVER_CONFIG` names one, first match wins.
-const DEFAULT_CONFIG_PATHS: [&str; 3] = [
-    "config.yaml",
-    "config/settings.yaml",
-    "/etc/dfe-archiver/config.yaml",
-];
-
-/// Initialise scalo's global config cascade with `config_file` as its
-/// settings layer.
-///
-/// `ServiceRuntime` resolves `version_check`, `metrics`, `logger`,
-/// `self_regulation` and `scaling` through `from_cascade()`,
-/// which returns each type's own default when the cascade was never set up --
-/// indistinguishable from a cascade that says "default", and silent. Without
-/// this call no `DFE_ARCHIVER_*__*` variable a chart renders reaches anything, and
-/// without `config_file` in it no scalo section in that file does.
-///
-/// The config reloader re-enters on SIGHUP and on every file change, and the
-/// cascade is a `OnceLock`, so a repeat setup is a no-op rather than an error.
-fn init_cascade(config_file: Option<&str>) {
-    let opts = scalo::config::ConfigOptions {
-        env_prefix: ENV_PREFIX.to_string(),
-        config_paths: config_file.map(PathBuf::from).into_iter().collect(),
-        // `run_app` sets the cascade up first, with `.env` loaded unless a file
-        // is named; re-loading it here would tie every test that loads config
-        // to whatever `.env` sits in the working tree.
-        load_dotenv: false,
-        ..Default::default()
-    };
-    if let Err(e) = scalo::config::setup(opts)
-        && !matches!(e, scalo::config::ConfigError::AlreadyInitialised)
-    {
-        // Every reader falls back to its own default, outranking the deployment.
-        tracing::warn!(error = %e, "config cascade setup failed; deployment overrides will not apply");
-    }
-}
 
 /// Load configuration with cascade: ENV -> .env -> file -> defaults
 ///
 /// Priority (highest to lowest):
-/// 1. Environment variables (flat env overrides)
+/// 1. Environment variables, the flat names and `<PREFIX>_SECTION__KEY`
 /// 2. `.env` in the working directory (never a parent's), which scalo's cascade
 ///    loads only when no config file is named
-/// 3. Config file (YAML), which `config_path` (`--config`) names
+/// 3. Config file (YAML), which `config_path` names: `--config`, else
+///    `DFE_ARCHIVER_CONFIG`
 /// 4. Hard-coded defaults
 ///
-/// The file is the settings layer of a cascade, and a `<PREFIX>_SECTION__KEY`
-/// env var outranks it, for the app's own sections and for the ones scalo owns
-/// (`version_check`, `metrics`, `logger`, `self_regulation`, `scaling`), which
-/// read the cascade `init_cascade` sets up.
+/// The file is read once, as the settings layer of scalo's cascade, so the
+/// sections scalo owns (`version_check`, `metrics`, `logger`, `self_regulation`,
+/// `scaling`) read the same file. With no file named the cascade looks for
+/// `settings.yaml` in the working directory, `config/` and `/config/`.
 ///
 /// # Errors
 ///
 /// Returns an error when the config file cannot be read or parsed, or the result fails [`validate_config`].
 pub fn load_config(config_path: Option<&str>) -> Result<Config> {
-    let source = config_source(config_path);
-    init_cascade(source.as_ref().map(|(path, _)| path.as_str()));
-
-    let mut config = match &source {
-        Some((path, origin)) => {
-            let config = load_from_file(path)?;
-            info!(path = %path, origin, "Loaded configuration");
-            config
-        }
-        None => Config::default(),
-    };
-
-    // Apply flat env overrides (preserves existing env var contract)
     refuse_removed_env(ENV_PREFIX)?;
-    config.apply_flat_env(ENV_PREFIX);
-    config.normalize();
+
+    let config: Config = scalo::config::load_typed(config_path, ENV_PREFIX)
+        .map_err(|e| Error::Config(format!("failed to load config: {e}")))?;
+    if let Some(path) = config_path {
+        info!(path = %path, "Loaded configuration");
+    }
 
     validate_config(&config)?;
 
@@ -97,29 +46,6 @@ pub fn load_config(config_path: Option<&str>) -> Result<Config> {
     config.register_in_registry();
 
     Ok(config)
-}
-
-/// The config file [`load_config`] reads for `config_path`, which the
-/// reloader watches: `--config`, then `DFE_ARCHIVER_CONFIG`, then the first
-/// default location that exists.
-#[must_use]
-pub fn config_file(config_path: Option<&str>) -> Option<String> {
-    config_source(config_path).map(|(path, _)| path)
-}
-
-/// The config file to load and what named it: `--config`, then
-/// `DFE_ARCHIVER_CONFIG`, then the first of [`DEFAULT_CONFIG_PATHS`] that exists.
-fn config_source(config_path: Option<&str>) -> Option<(String, &'static str)> {
-    if let Some(path) = config_path {
-        return Some((path.to_string(), "--config"));
-    }
-    if let Ok(path) = std::env::var(CONFIG_ENV) {
-        return Some((path, CONFIG_ENV));
-    }
-    DEFAULT_CONFIG_PATHS
-        .into_iter()
-        .find(|path| Path::new(path).exists())
-        .map(|path| (path.to_string(), "default location"))
 }
 
 /// Flat env names the `tls` section replaced, each with its replacement.
@@ -136,30 +62,6 @@ fn refuse_removed_env(prefix: &str) -> Result<()> {
         }
     }
     Ok(())
-}
-
-/// Load configuration from a YAML file, read through a cascade over it so a
-/// nested env var reaches the app's own fields.
-fn load_from_file(path: &str) -> Result<Config> {
-    let content = std::fs::read_to_string(path)
-        .map_err(|e| Error::Config(format!("failed to read config file '{path}': {e}")))?;
-
-    // The file parse gives located errors, which the cascade's does not.
-    scalo::yaml::from_str::<Config>(&content, path, scalo::yaml::Profile::Config)
-        .map_err(|e| Error::Config(format!("failed to parse config file: {e}")))?;
-
-    // A cascade per call, as the global one keeps the first file a process loaded.
-    let cascade = scalo::config::Config::new(scalo::config::ConfigOptions {
-        env_prefix: ENV_PREFIX.to_string(),
-        config_paths: vec![PathBuf::from(path)],
-        search_standard_paths: false,
-        load_dotenv: false,
-        ..Default::default()
-    })
-    .map_err(|e| Error::Config(format!("failed to parse config file: {e}")))?;
-    cascade
-        .unmarshal()
-        .map_err(|e| Error::Config(format!("failed to parse config file: {e}")))
 }
 
 /// Validate configuration
@@ -373,6 +275,7 @@ fn require_dlq_topic_names(config: &Config) -> Result<()> {
 #[allow(clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
+    use scalo::config::flat_env::Normalize;
 
     #[test]
     fn test_default_config_is_valid() {
@@ -400,7 +303,7 @@ mod tests {
             ("kafka:\n  tls:\n    ca_path: /ca.pem\n", "ca_paths"),
         ] {
             std::fs::write(&path, yaml).expect("write config");
-            let error = load_from_file(&path.display().to_string())
+            let error = load_config(Some(&path.display().to_string()))
                 .expect_err(yaml)
                 .to_string();
             assert!(error.contains(replacement), "{yaml}: {error}");
@@ -414,28 +317,6 @@ mod tests {
             error.contains(&format!("{ENV_PREFIX}_KAFKA_TLS_CA_PATHS")),
             "{error}"
         );
-    }
-
-    /// The file the reloader watches is the one `load_config` read, whichever
-    /// of `--config`, `DFE_ARCHIVER_CONFIG` or a default location named it.
-    #[test]
-    fn the_watched_config_file_is_the_one_loaded() {
-        let dir = tempfile::TempDir::new().expect("temp dir");
-        let named = dir.path().join("named.yaml").display().to_string();
-        let cases = [
-            (Some("cli.yaml"), None, Some("cli.yaml")),
-            (Some("cli.yaml"), Some(named.as_str()), Some("cli.yaml")),
-            (None, Some(named.as_str()), Some(named.as_str())),
-            (None, None, None),
-        ];
-        for (cli, env, want) in cases {
-            let watched = temp_env::with_var(CONFIG_ENV, env, || config_file(cli));
-            assert_eq!(
-                watched.as_deref(),
-                want,
-                "--config {cli:?}, {CONFIG_ENV} {env:?}"
-            );
-        }
     }
 
     /// A nested env var reaches its field beside a config file, over what the
@@ -455,7 +336,7 @@ mod tests {
                 (format!("{ENV_PREFIX}_GRPC__LISTEN"), Some("127.0.0.1:7001")),
                 (format!("{ENV_PREFIX}_BUFFER__FLUSH_RECORDS"), Some("17")),
             ],
-            || load_from_file(path.to_str().expect("utf-8 path")),
+            || load_config(Some(path.to_str().expect("utf-8 path"))),
         )
         .expect("config loads");
         assert_eq!(config.grpc.listen.as_deref(), Some("127.0.0.1:7001"));
@@ -475,7 +356,7 @@ mod tests {
         )
         .expect("write config");
 
-        let config = load_from_file(path.to_str().expect("utf-8 path")).expect("config loads");
+        let config = load_config(Some(path.to_str().expect("utf-8 path"))).expect("config loads");
         assert_eq!(config.buffer.flush_bytes, 4096);
     }
 
@@ -517,7 +398,8 @@ mod tests {
             )
             .expect("write config");
 
-            let config = load_from_file(path.to_str().expect("utf-8 path")).expect("config loads");
+            let config =
+                load_config(Some(path.to_str().expect("utf-8 path"))).expect("config loads");
             let dlq_config = &config.dlq;
             assert_eq!(dlq_config.mode, mode, "{dlq:?}");
             assert_eq!(dlq_config.kafka.send_timeout_ms, send_timeout_ms, "{dlq:?}");
