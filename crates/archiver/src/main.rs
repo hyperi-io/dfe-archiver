@@ -361,11 +361,6 @@ fn main() {
         let _ = scalo::memory::set_heap_source(heap_allocated_bytes);
     }
 
-    // Ahead of the runtime build so a TOKIO_WORKER_THREADS in the env file is
-    // the one the builder reads. The working directory's .env only:
-    // dotenvy::dotenv() would load the first .env in any parent directory.
-    dotenvy::from_path(".env").ok();
-
     let app = parse_app(std::env::args_os());
 
     // Handle deployment contract commands before run_app

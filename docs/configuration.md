@@ -17,7 +17,7 @@ The archiver reads two sets of settings from two cascades: the archiver's sectio
 `transport`, `kafka`, `grpc`, `archive`, `buffer`, `routing`, `compression` and `dlq` resolve in this order, highest first:
 
 1. The flat `DFE_ARCHIVER_*` variables below. An empty value reads as unset.
-2. `.env` in the working directory, loaded into the environment without replacing a variable set before it.
+2. `.env` in the working directory, when no config file is named. It loads into the environment without replacing a variable set before it.
 3. The config file: `--config`, else `DFE_ARCHIVER_CONFIG`, else the first of `config.yaml`, `config/settings.yaml` and `/etc/dfe-archiver/config.yaml` that exists.
 4. The defaults.
 

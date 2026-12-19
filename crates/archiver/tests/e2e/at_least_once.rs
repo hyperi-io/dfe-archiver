@@ -249,12 +249,10 @@ async fn two_writers_on_one_destination_and_window_write_two_objects() {
     let mut second = writer();
 
     // Both files are open before either completes, as on two replicas.
-    first
-        .write_record(br#"{"replica":1}"#)
+    common::append_records(&mut first, [br#"{"replica":1}"#.as_slice()])
         .await
         .expect("first write");
-    second
-        .write_record(br#"{"replica":2}"#)
+    common::append_records(&mut second, [br#"{"replica":2}"#.as_slice()])
         .await
         .expect("second write");
     first.close().await.expect("first close");

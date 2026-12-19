@@ -11,6 +11,7 @@
 //! value is attacker-controlled, and the path it names must stay one segment
 //! under the archive destination whatever it holds.
 
+use crate::common;
 use dfe_archiver::RoutingConfig;
 use dfe_archiver::archive::{ArchiveWriter, RollingPolicy};
 use dfe_archiver::compression::create_compressor;
@@ -146,8 +147,8 @@ async fn a_hostile_value_writes_under_the_archive_base() {
             create_compressor("none", 0).expect("compressor"),
             create_backend(&archive, &staging).expect("backend"),
         );
-        let written = match writer.write_record(br#"{"n":1}"#).await {
-            Ok(()) => writer.close().await.map(|_| ()),
+        let written = match common::append_records(&mut writer, [br#"{"n":1}"#.as_slice()]).await {
+            Ok(_) => writer.close().await.map(|_| ()),
             Err(e) => Err(e),
         };
         if let Err(e) = written {

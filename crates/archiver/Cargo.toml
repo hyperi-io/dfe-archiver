@@ -41,7 +41,7 @@ dfe-archiver-io = { workspace = true }
 scalo = { workspace = true, features = [
     "config", "config-reload", "logger", "metrics", "service-metrics",
     # kafka and grpc are the only transports `validate_config` accepts.
-    "transport-kafka", "transport-grpc", "http-server", "tiered-sink", "spool",
+    "transport-kafka", "transport-grpc", "tiered-sink",
     # dlq-kafka: the file DLQ is a no-op on the charts' read-only rootfs.
     "scaling", "governor", "expression", "deployment", "config-schema", "cli-service", "memory", "health", "shutdown", "dlq", "dlq-kafka", "version-check",
 ] }
@@ -53,7 +53,6 @@ futures = { workspace = true }
 serde_json = { workspace = true }
 
 clap = { workspace = true }
-dotenvy = { workspace = true }
 
 tracing = { workspace = true }
 
@@ -68,8 +67,8 @@ tempfile = { workspace = true }
 temp-env = { workspace = true }
 criterion = { workspace = true }
 proptest = { workspace = true }
-tokio-test = { workspace = true }
-test-log = { workspace = true }
+bytes = { workspace = true }
+dotenvy = { workspace = true }
 tracing-subscriber = { workspace = true }
 walkdir = { workspace = true }
 reqwest = { workspace = true }

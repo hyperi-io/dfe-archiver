@@ -36,16 +36,13 @@ fn smoke_startup_boots_with_default_config() {
     // Router
     let _router = Router::new(config.routing.clone());
 
-    // Hot buffers, spooled under a temp dir instead of the image's absolute path
-    let spool = tempfile::TempDir::new().expect("spool");
+    // Hot buffers
     let _buffer = TieredBufferManager::new(TieredBufferConfig {
         hot_buffer_size: config.buffer.flush_bytes,
         hot_buffer_records: config.buffer.flush_records,
         hot_buffer_age_secs: config.buffer.flush_age_secs,
-        spool_dir: spool.path().to_path_buf(),
         ..TieredBufferConfig::default()
-    })
-    .expect("hot buffers");
+    });
 
     // Compressor
     let _compressor = create_compressor(&config.compression.codec, config.compression.level)
@@ -60,7 +57,9 @@ fn smoke_startup_boots_with_default_config() {
         max_age_secs: config.roll_interval_secs(),
     };
 
-    // File backend (default destination is file://)
+    // File backend (default destination is file://), staging under a temp dir
+    // instead of the image's absolute path
+    let spool = tempfile::TempDir::new().expect("spool");
     let staging = Staging::open(spool.path().join("uploads"), u64::MAX).expect("staging");
     let _backend = create_backend(&config.archive, &staging).expect("default file backend");
 }

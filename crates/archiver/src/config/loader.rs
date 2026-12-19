@@ -42,9 +42,9 @@ fn init_cascade(config_file: Option<&str>) {
     let opts = scalo::config::ConfigOptions {
         env_prefix: ENV_PREFIX.to_string(),
         config_paths: config_file.map(PathBuf::from).into_iter().collect(),
-        // `main` runs dotenvy before arg parsing, so `.env` is already in the
-        // process environment; re-loading it here would tie every test that
-        // loads config to whatever `.env` sits in the working tree.
+        // `run_app` sets the cascade up first, with `.env` loaded unless a file
+        // is named; re-loading it here would tie every test that loads config
+        // to whatever `.env` sits in the working tree.
         load_dotenv: false,
         ..Default::default()
     };
@@ -60,7 +60,8 @@ fn init_cascade(config_file: Option<&str>) {
 ///
 /// Priority (highest to lowest):
 /// 1. Environment variables (flat env overrides)
-/// 2. `.env` in the working directory, loaded in `main` (never a parent's)
+/// 2. `.env` in the working directory (never a parent's), which scalo's cascade
+///    loads only when no config file is named
 /// 3. Config file (YAML), which `config_path` (`--config`) names
 /// 4. Hard-coded defaults
 ///
@@ -224,8 +225,9 @@ pub fn validate_config(config: &Config) -> Result<()> {
         ));
     }
 
-    // The tiered buffer creates this directory at construction, so an empty
-    // value fails the boot with an errno the operator cannot place.
+    // Staging creates `uploads/` under this directory, so an empty value
+    // resolves under the container's working directory, which the app user
+    // cannot write, and the boot fails with an errno the operator cannot place.
     if config.buffer.spool_dir.trim().is_empty() {
         return Err(Error::Config(
             "buffer.spool_dir cannot be empty".to_string(),
