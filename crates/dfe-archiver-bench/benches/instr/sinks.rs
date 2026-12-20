@@ -125,6 +125,10 @@ impl Intake {
     }
 
     /// The message a payload arrives as, at `offset` of partition 0.
+    #[allow(
+        clippy::cast_possible_wrap,
+        reason = "an index into a bench's payloads is far below i64::MAX, and a checked conversion would add to the counted instructions"
+    )]
     fn message(&self, at: usize) -> KafkaMessage {
         KafkaMessage::for_test(self.payloads[at].clone(), TOPIC, 0, at as i64)
     }
