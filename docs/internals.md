@@ -10,19 +10,17 @@
 
 # How the archiver works
 
-A record arrives on Kafka or the scalo Push listener, is routed to a destination, buffered in memory, compressed into that destination's open file, and released once the file is durable. [storage.md](storage.md) has routing, compression and the storage backends. Delivery is in [delivery.md](delivery.md), every key in [configuration.md](configuration.md), every metric in [metrics.md](metrics.md). [architecture.md](architecture.md) has the parts and why they are built this way, and [CONTRIBUTING.md](../CONTRIBUTING.md#where-things-live) the crates.
+A record arrives on Kafka or the scalo Push listener, is routed to a destination, buffered in memory, compressed into that destination's open file, and released once the file is durable. Routing, compression and the storage backends are in [storage.md](storage.md). Delivery is in [delivery.md](delivery.md), every key in [configuration.md](configuration.md), every metric in [metrics.md](metrics.md). The parts, and why they are built this way, are in [architecture.md](architecture.md), and the crates in [CONTRIBUTING.md](../CONTRIBUTING.md#where-things-live).
 
 ## The pipeline
 
 Each step is a part in [architecture.md](architecture.md) Figure 2. Here is where each lives in the code.
 
-| Step | Code | What it does |
-|---|---|---|
-| Receive | `crates/io/src/transport.rs` | Takes up to `kafka.batch_size` records a call, 10,000 by default |
-| Route | `crates/core/src/routing/` | Picks each record's destination ([Routing](storage.md#routing)) |
-| Buffer | `crates/core/src/buffer/` | Holds records in memory per destination ([Buffers and writers](#buffers-and-writers)) |
-| Write | `crates/core/src/archive/`, `crates/core/src/compression/` | Compresses each flush into the open file, and rolls it |
-| Delivery | `crates/archiver/src/archiver.rs`, `crates/io/src/storage.rs` | Syncs a local file or uploads a staged one, then releases its records ([delivery.md](delivery.md)) |
+- Receive (`crates/io/src/transport.rs`) takes up to `kafka.batch_size` records a call, 10,000 by default.
+- Route (`crates/core/src/routing/`) picks each record's destination ([Routing](storage.md#routing)).
+- Buffer (`crates/core/src/buffer/`) holds records in memory per destination ([Buffers and writers](#buffers-and-writers)).
+- Write (`crates/core/src/archive/`, `crates/core/src/compression/`) compresses each flush into the open file and rolls it.
+- Delivery (`crates/archiver/src/archiver.rs`, `crates/io/src/storage.rs`) syncs a local file or uploads a staged one, then releases its records ([delivery.md](delivery.md)).
 
 ## Two transports, one pipeline
 
@@ -30,7 +28,7 @@ Each step is a part in [architecture.md](architecture.md) Figure 2. Here is wher
 
 | `transport` | How records arrive | Release point |
 |---|---|---|
-| `kafka` | a consumer group over the topics | the offset commit, once the archive file holding the record is complete |
+| `kafka` | a consumer group over the topics | the offset commit, once the record's file completes |
 | `grpc` | the scalo Push listener, from the previous stage | none: the push was answered when its records were queued |
 
 On `kafka` an empty `kafka.topics` turns on discovery, re-read every `kafka.topic_refresh_secs`, so a source added later is archived without a restart. It takes every topic `kafka.topic_exclude` keeps, by default all but Kafka's internal and `_dlq` topics, narrowed by `kafka.topic_include` when set. Where a source has both `<name>_land` and `<name>_load`, it keeps `_land`, the record as it arrived, where dfe-loader keeps `_load`.
@@ -45,14 +43,15 @@ The binary compiles in scalo's `transport-kafka` and `transport-grpc` alone, and
 
 An archiver with no `archive.destination` starts anyway. It stays Ready, serves `/livez`, `/readyz` and `/metrics`, opens no broker connection, binds no listener, logs the reason once, reports the `work_config` health component `Degraded` and holds `pipeline_idle` at 1. A change to the `--config` file, or a SIGHUP, reloads the config, and one that names a destination starts the pipeline with no restart. The gate is scalo's (`scalo::lifecycle`), and the predicate is `Config::idle_reason`.
 
-Structural faults still refuse at startup: an unknown transport, `grpc` with no listen address, `kafka` with no brokers, and a codec or routing mode that does not exist.
+Structural faults still refuse at startup: an unknown transport, `grpc` with no listen address, `kafka` with no brokers, and a codec or routing mode that doesn't exist.
 
 ## Buffers and writers
 
 Each destination gets a hot buffer in memory and an archive writer with one open file. Nothing spills to disk ahead of the writers.
 
 - At most 64 destinations buffer at once. A record for another first flushes the buffer that has gone longest without one, counted in `hot_buffer_evictions_total`.
-- A buffer flushes at `buffer.flush_bytes` plus one record, at `buffer.flush_records`, or once `buffer.flush_age_secs` has gone by since its last flush, checked on each record and on a timer.
+- A buffer flushes at `buffer.flush_bytes` plus one record, at `buffer.flush_records`, or once its first record is `buffer.flush_age_secs` old.
+- Age is checked as records arrive and by a timer that fires every `buffer.flush_age_secs`, so with no other traffic a record can wait close to twice that.
 - All buffers together hold at most a quarter of the memory guard's limit. Past it the largest flush first, so `flush_bytes` is a ceiling per destination, never multiplied by the destination count.
 - A buffer allocates nothing until a record arrives and hands its memory to the batch it flushes. The cap counts bytes buffered, and a growing buffer's allocation can run to twice that.
 - Past `archive.max_writers` writers, the one that has gone longest without a write closes in the background and its file completes as on a roll (`writer_evictions_total`). It keeps its slot until it closes, so a write for another destination waits.
@@ -62,15 +61,15 @@ Each destination gets a hot buffer in memory and an archive writer with one open
 |---|---|---|
 | `buffer.flush_bytes` | 1 MiB | Size at which a destination's buffer flushes into its file |
 | `buffer.flush_records` | 100,000 | Record count at which a buffer flushes, whatever its size |
-| `buffer.flush_age_secs` | 60 | Seconds since its last flush at which a buffer flushes |
-| `buffer.writer_parallelism` | 2 | Object-store uploads at once, each holding four parts of `archive.multipart_chunk_size` |
+| `buffer.flush_age_secs` | 60 | Age of the first record at which a buffer flushes |
+| `buffer.writer_parallelism` | 2 | Object-store uploads at once, four parts each |
 | `buffer.spool_dir` | `/var/spool/dfe/archiver` | Parent of the staging directory, `uploads/` |
 | `buffer.staged_bytes_cap` | 8/9 of the spool budget | Staged bytes past which intake pauses. Must be above 0 |
-| `buffer.min_free_spool_bytes` | 1/9 of the spool budget | Free bytes the spool volume needs at startup when staging holds nothing to upload |
+| `buffer.min_free_spool_bytes` | 1/9 of the spool budget | Free bytes needed at startup |
 | `buffer.quarantine_bytes_cap` | 1/9 of the spool budget | Bytes the quarantine directory may hold |
 | `archive.max_writers` | 1024 | Archive writers open at once, closing ones included |
 
-The 64-buffer count and the quarter share are fixed, not configured.
+Each upload part is `archive.multipart_chunk_size`. `buffer.min_free_spool_bytes` is checked when staging holds nothing to upload. The 64-buffer count and the quarter share are fixed, not configured.
 
 The spool budget is 90% of the size limit declared for the spool volume, which the chart passes in `SCALO_WRITABLE_PATH_LIMITS` for each `emptyDir` with a `sizeLimit`. So the three caps are 80%, 10% and 10% of that limit, 8, 1 and 1 GiB on the contract's 10Gi volume, and a larger volume raises all three. With no limit declared, as in docker or on a bare host, they are 8, 1 and 1 GiB. A key that is set wins.
 
@@ -80,7 +79,7 @@ A file closes when its compressed size reaches `archive.roll_size_bytes` (1 GiB)
 
 The roll interval is `archive.roll_interval_secs`. Unset, it is 300 s when offsets are held (`kafka` with acknowledgements on) or on `grpc`, otherwise 3600 s, because held offsets cost memory ([delivery.md](delivery.md#holding-costs-memory)).
 
-A file's key is the routed destination, then `archive.path_template` expanded, then `-<seq>-<writer id>`, then `.jsonl` and the codec's extension:
+A file's key is the routed destination, then `archive.path_template` expanded, then `-<seq>-<writer id>`, then `archive.file_extension` (`jsonl`) and the codec's extension:
 
 ```text
 events/acme/2026/10/29/03-0001-9c41d2e07b3a5f68.jsonl.zst
@@ -97,6 +96,6 @@ The writer id is 16 hex digits no other writer shares. A staged file is never ch
 
 ## Scaling
 
-The deployment contract's ScaledObject scales on CPU alone and declares no raw Kafka lag trigger. dfe-infra adds the `scaling_pressure` trigger in the profiles that want it, and the engine's [KEDA scaling page](https://github.com/hyperi-io/dfe-engine/blob/main/docs/deployment/keda-scaling.md) lists every app's triggers.
+The deployment contract's ScaledObject scales on CPU alone and declares no raw Kafka lag trigger. dfe-infra adds the `scaling_pressure` trigger in the profiles that want it, and every app's triggers are on the engine's [KEDA scaling page](https://github.com/hyperi-io/dfe-engine/blob/main/docs/deployment/keda-scaling.md).
 
-`scaling_pressure` is scalo's weighted composite of the three terms `scaling_components()` registers in `crates/archiver/src/lib.rs`, served at `/scaling/pressure`. `kafka_lag` is the consumer's position lag, records past its read position, because the committed-offset lag grows by up to a roll interval of intake as long as open files hold their commit. On `grpc` nothing sets it, so it stays at zero. `buffer_depth` is the hot-buffer count and `memory` the guard's pressure ratio. An open sink circuit zeroes the composite. scalo's memory gate (`scaling.memory_gate_threshold`) never fires here, because nothing gives the engine a memory reading.
+`scaling_pressure` is scalo's weighted composite of the three terms `scaling_components()` registers in `crates/archiver/src/lib.rs`, served at `/scaling/pressure`. `kafka_lag` is the consumer's position lag, records past its read position, because the committed-offset lag grows by up to a roll interval of intake as long as open files hold their commit. On `grpc` nothing sets it, so it stays at zero. `buffer_depth` is the hot-buffer count and `memory` the guard's pressure ratio. An open sink circuit zeroes the composite. scalo's memory gate (`scaling.memory_gate_threshold`) sets the composite to 100, and reads the memory guard only with `scaling.runtime_feed: true`, which is off by default.

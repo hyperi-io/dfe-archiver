@@ -66,7 +66,7 @@ config:
 ---
 flowchart LR
   accTitle: L3 Components -- dfe-archiver
-  accDescr: Records arrive from Kafka topics or are pushed by the previous stage. Inside, the intake receives, routes and buffers them, then the output writes files and delivers them. Files land in a local path or a bucket, and records refused for good go to the DLQ topic when the DLQ is on.
+  accDescr: Records arrive from Kafka topics or are pushed by the previous stage. Inside, the intake receives, routes and buffers them, then the output writes files and delivers them. Files land in a local path or a bucket, and records rejected for good go to the DLQ topic when the DLQ is on.
   topics("<b>Kafka topics</b><br/><span>the records to archive</span>")
   stage("<b>Previous stage</b><br/><span>pushes on the grpc transport</span>")
   subgraph archiver["dfe-archiver"]
@@ -80,7 +80,7 @@ flowchart LR
   topics -->|records| archiver
   stage -->|pushes| archiver
   archiver -->|files| store
-  archiver -.->|refused| dlq
+  archiver -.->|rejected| dlq
   class topics,dlq bus
   class stage ext
   class intake,output part
@@ -101,12 +101,12 @@ flowchart LR
   %% merrow:end
 ```
 
-*Figure 1. L3 Components -- dfe-archiver. The Previous stage is external, and the refused arrow takes refused records to the DLQ topic when the DLQ is on.* Up: top of dfe-archiver. Down: [L4 Detail -- Intake and output](#how-data-flows).
+*Figure 1. L3 Components -- dfe-archiver. The Previous stage is external, and the rejected arrow takes records to the DLQ topic when the DLQ is on.* Up: top of dfe-archiver. Down: [L4 Detail -- Intake and output](#how-data-flows).
 
 ## How data flows
 
 1. Receive takes up to `kafka.batch_size` records a call, 10,000 by default, from a Kafka consumer group or the scalo Push listener. Nothing after it knows which transport delivered them.
-2. Route picks each record's destination: its topic, then the value of each routing field, `_org_id` by default.
+2. Route picks each record's destination: its topic, then the value of each routing field, `_org_id` by default on `kafka` and `_source` then `_org_id` on `grpc`.
 3. Buffer holds records in memory per destination and flushes by size, count or age.
 4. Write compresses each flush into that destination's open file. A file rolls at 1 GiB compressed or at the roll interval.
 5. Delivery syncs a closed local file, or uploads a staged one, and only then releases its records. On `kafka` that release is the offset commit.
@@ -200,19 +200,28 @@ flowchart TB
 
 *Figure 2. L4 Detail -- Intake and output.* Up: L3 Components -- dfe-archiver, above. Down: [L4 Detail -- Delivery](delivery.md).
 
-A record refused for good, by the store, the codec or the nesting check, goes to the DLQ topic when the DLQ is on.
+A record rejected for good, by the store, the codec or the nesting check, goes to the DLQ topic when the DLQ is on.
 
 ## Components
 
+The two boxes in Figure 1, then the parts inside each:
+
 | Part | Role | Page |
 |---|---|---|
-| Receive | The Kafka consumer or the Push listener, picked by `transport` | [Two transports, one pipeline](internals.md#two-transports-one-pipeline) |
-| Route | Topic, then routing fields, each segment encoded so it never names another directory | [Routing](storage.md#routing) |
-| Buffer | At most 64 hot buffers, a quarter of the memory limit between them | [Buffers and writers](internals.md#buffers-and-writers) |
-| Write | One open file per destination, compressed frames, rolled by size or age | [Files roll by compressed size or age](internals.md#files-roll-by-compressed-size-or-age) |
-| Delivery | Sync or upload, then release. The DLQ, shutdown and disk limits | [delivery.md](delivery.md) |
+| Intake | Receive, route and buffer | [internals.md](internals.md) |
+| Output | Write and deliver | [delivery.md](delivery.md) |
+
+- Intake
+  - Receive: the Kafka consumer or the Push listener, picked by `transport` ([Two transports, one pipeline](internals.md#two-transports-one-pipeline))
+  - Route: topic, then routing fields, each segment encoded so it never names another directory ([Routing](storage.md#routing))
+  - Buffer: at most 64 hot buffers, a quarter of the memory limit between them ([Buffers and writers](internals.md#buffers-and-writers))
+- Output
+  - Write: one open file per destination, compressed frames, rolled by size or age ([Files roll by compressed size or age](internals.md#files-roll-by-compressed-size-or-age))
+  - Delivery: sync or upload, then release, with the DLQ, shutdown and disk limits ([delivery.md](delivery.md))
 
 ## External dependencies
+
+What the archiver needs beside itself, and what can stand in for each:
 
 | Dependency | Needed for | Swappable |
 |---|---|---|
@@ -232,22 +241,18 @@ The image is the same everywhere. What changes is the transport and the destinat
 
 ## Design considerations
 
-| Aspect | How it is handled |
-|---|---|
-| Security | Every path segment is encoded, so a field value never names another directory, and every backend rejects an absolute path or a `..` segment. Store credentials come from each SDK's own chain or from a Secret as environment variables |
-| Reliability | On `kafka` no record is lost while the topic holds it. A kill or store outage costs duplicates or lag. A failed upload keeps its file and offsets and retries with backoff |
-| Operations | `/livez`, `/readyz`, `/metrics` and `/scaling/pressure` on port 9090. A config change or SIGHUP reloads `kafka.batch_size` and starts an idle archiver, and any other change logs that it needs a restart |
-| Performance | Upload memory stays near 64 MiB whatever the file size. Held offsets cost about 32 bytes each, which is why the roll interval drops to 300 s when they are held |
+- Security: every path segment is encoded, so a field value never names another directory, and every backend rejects an absolute path or a `..` segment. Store credentials come from each SDK's own chain or from a Secret as environment variables.
+- Reliability: on `kafka` no record is lost while the topic holds it. A kill or store outage costs duplicates or lag. A failed upload keeps its file and offsets and retries with backoff.
+- Operations: `/livez`, `/readyz`, `/metrics` and `/scaling/pressure` are on port 9090. A config change or SIGHUP reloads `kafka.batch_size` and starts an idle archiver, and any other change to the archiver's sections logs that it needs a restart.
+- Performance: upload memory stays near 64 MiB whatever the file size. Held offsets cost about 32 bytes each, which is why the roll interval drops to 300 s when they are held.
 
 ## Why it's built this way
 
-| Decision | Reason |
-|---|---|
-| Release on a durable file, not on write | A file is an upload in progress until it rolls, and a kill abandons it. Committing at write would lose what the open file held |
-| Stage, then upload whole | A multipart upload read from the staged copy signs its requests afresh on every attempt, however long the store was down, and the loop never waits on the store |
-| Pressure pauses intake | Held records and staged bytes feed the self-regulation latch, so a store outage turns into lag rather than memory or disk growth |
-| A unique writer id in every key | A staged file is never checked against the store. Without it two replicas could pick one key and the later upload would replace the earlier object |
-| `_land` over `_load` on discovery | The archive keeps the record as it arrived. dfe-loader keeps `_load` |
+- Release on a durable file, not on write. A file is an upload in progress until it rolls, and a kill abandons it. Committing at write would lose what the open file held.
+- Stage, then upload whole. A multipart upload read from the staged copy signs its requests afresh on every attempt, however long the store was down, and the loop never waits on the store.
+- Pressure pauses intake. Held records and staged bytes feed the self-regulation latch, so a store outage turns into lag rather than memory or disk growth.
+- A unique writer id in every key. A staged file is never checked against the store. Without it two replicas could pick one key and the later upload would replace the earlier object.
+- `_land` over `_load` on discovery. The archive keeps the record as it arrived. dfe-loader keeps `_load`.
 
 ## Diagram map
 
