@@ -3,6 +3,49 @@
 Rendered by CI and committed back at the end of a release -- do not edit by
 hand. Release notes also appear on the GitHub Releases page, one per tag.
 
+## [1.7.56](https://github.com/hyperi-io/dfe-archiver/compare/v1.7.55...v1.7.56) (2026-12-22)
+
+### What's Changed
+* fix(routing): read fields with grippo json::Paths by @catinspace-au in https://github.com/hyperi-io/dfe-archiver/pull/211
+* fix: rebuild on scalo 2.14.54 by @catinspace-au in https://github.com/hyperi-io/dfe-archiver/pull/212
+* fix: rebuild on scalo 2.14.55 by @catinspace-au in https://github.com/hyperi-io/dfe-archiver/pull/213
+* fix(deps): use grippo's JSON paths through scalo by @catinspace-au in https://github.com/hyperi-io/dfe-archiver/pull/214
+* fix(docs): split storage out of internals.md by @catinspace-au in https://github.com/hyperi-io/dfe-archiver/pull/215
+* fix(deps): let scalo choose rdkafka's linking feature by @catinspace-au in https://github.com/hyperi-io/dfe-archiver/pull/216
+* fix: rebuild on scalo 2.14.64 by @catinspace-au in https://github.com/hyperi-io/dfe-archiver/pull/218
+* fix(ci): grant id-token write for release signing by @catinspace-au in https://github.com/hyperi-io/dfe-archiver/pull/220
+* fix: read the config file through scalo's cascade by @catinspace-au in https://github.com/hyperi-io/dfe-archiver/pull/222
+* fix: serve the gRPC Push listener over TLS by @catinspace-au in https://github.com/hyperi-io/dfe-archiver/pull/219
+* fix: lock a test container's low port before Docker binds it by @catinspace-au in https://github.com/hyperi-io/dfe-archiver/pull/221
+* fix(deps): move to scalo 2.14.68 by @catinspace-au in https://github.com/hyperi-io/dfe-archiver/pull/223
+* fix(archiver): release held files with tokens from recv by @catinspace-au in https://github.com/hyperi-io/dfe-archiver/pull/225
+* fix(security): move serde_json to 1.0.157 by @catinspace-au in https://github.com/hyperi-io/dfe-archiver/pull/226
+* fix(tls): take object store client TLS from scalo by @catinspace-au in https://github.com/hyperi-io/dfe-archiver/pull/227
+* fix(grpc): add allow_insecure_transport opt-in by @catinspace-au in https://github.com/hyperi-io/dfe-archiver/pull/228
+* fix(bench): skip compression ratios with --list by @catinspace-au in https://github.com/hyperi-io/dfe-archiver/pull/229
+* fix(tls): move to scalo 2.14.73 and cnsa2 by @catinspace-au in https://github.com/hyperi-io/dfe-archiver/pull/230
+* fix(deps): move to scalo 2.14.74 and grippo 0.4.0 by @catinspace-au in https://github.com/hyperi-io/dfe-archiver/pull/231
+* fix(deps): move serde to 1.0.230 by @catinspace-au in https://github.com/hyperi-io/dfe-archiver/pull/232
+* fix: read routing fields through grippo's thread scratch by @catinspace-au in https://github.com/hyperi-io/dfe-archiver/pull/233
+* fix(docs): drop the dead CONTRIBUTING link by @catinspace-au in https://github.com/hyperi-io/dfe-archiver/pull/234
+* fix(buffer): drop the unread HotBuffer last_access field by @catinspace-au in https://github.com/hyperi-io/dfe-archiver/pull/235
+* perf(buffer): skip LRU reorder for the last key by @catinspace-au in https://github.com/hyperi-io/dfe-archiver/pull/236
+* perf(io): keep the transport's payload buffer by @catinspace-au in https://github.com/hyperi-io/dfe-archiver/pull/237
+* fix(security): refuse a staged manifest whose block sizes wrap by @catinspace-au in https://github.com/hyperi-io/dfe-archiver/pull/238
+* fix(security): cap routed values and decompressed block size by @catinspace-au in https://github.com/hyperi-io/dfe-archiver/pull/239
+* test(fuzz): add archiver fuzz targets and a seed smoke test by @catinspace-au in https://github.com/hyperi-io/dfe-archiver/pull/240
+* fix(deps): update redpandadata/redpanda Docker tag to v26.2.8 by @renovate[bot] in https://github.com/hyperi-io/dfe-archiver/pull/241
+* fix: move to scalo 2.14.81 and grippo 0.5.0 by @catinspace-au in https://github.com/hyperi-io/dfe-archiver/pull/244
+* fix(deps): move to grippo 0.5.1 by @catinspace-au in https://github.com/hyperi-io/dfe-archiver/pull/245
+* fix(deps): move to grippo 0.5.4 by @catinspace-au in https://github.com/hyperi-io/dfe-archiver/pull/246
+* fix: log the records of a closed archive file by @catinspace-au in https://github.com/hyperi-io/dfe-archiver/pull/247
+* fix: drop dead code and unused archiver features by @catinspace-au in https://github.com/hyperi-io/dfe-archiver/pull/248
+* fix: load config through scalo's load_typed by @catinspace-au in https://github.com/hyperi-io/dfe-archiver/pull/249
+* fix(docs): refresh diagrams to the house style by @catinspace-au in https://github.com/hyperi-io/dfe-archiver/pull/251
+* test(bench): add the instr bench on bench-harness by @catinspace-au in https://github.com/hyperi-io/dfe-archiver/pull/252
+* fix: move to scalo 2.14.83 and grippo 0.5.7 by @catinspace-au in https://github.com/hyperi-io/dfe-archiver/pull/253
+* fix(deps): move to scalo 2.14.84 and grippo 0.5.10 by @catinspace-au in https://github.com/hyperi-io/dfe-archiver/pull/254
+
 ## [1.7.55](https://github.com/hyperi-io/dfe-archiver/compare/v1.7.54...v1.7.55) (2026-12-01)
 
 ### What's Changed

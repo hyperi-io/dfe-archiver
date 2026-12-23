@@ -25,9 +25,9 @@ FAKE_GCS_TAG="1.56.1"
 
 # The JVM image, the same pin scalo's own tests use: apache/kafka-native before 4.4.0 segfaults in getpwuid on ~2% of starts.
 # renovate: datasource=docker depName=apache/kafka
-KAFKA_TAG="4.3.1"
+KAFKA_TAG="4.3.2"
 # The digest of KAFKA_TAG, on its own line because the Renovate regex stops at a colon.
-KAFKA_DIGEST="sha256:77e3df9054047a88b520d0cc46e16696d3b22022e1d580aeccd2632df6532837"
+KAFKA_DIGEST="sha256:852a0d49fc4e656b022e7f23785411802c9a088c78a7c5e39f33969de9c227a7"
 
 # The semver line only, the same pin as dfe-fetcher: the CalVer tags (2026.07.0 on) exit 55 with "License activation failed" unless LOCALSTACK_AUTH_TOKEN is set, so reject a CalVer bump.
 # 4.x is the newest line that boots with no token, verified on 4.14.0 (build 2026-02-26).

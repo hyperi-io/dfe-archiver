@@ -12,13 +12,11 @@
 
 Delivery makes a closed file durable and only then releases its records, and is one part of [dfe-archiver](architecture.md).
 
-| Fact | Value |
-|---|---|
-| Repo | `hyperi-io/dfe-archiver`, `crates/archiver/src/archiver.rs` and `crates/io/src/storage.rs` |
-| Image and chart | `ghcr.io/hyperi-io/dfe-archiver`, and the thin Helm chart each release assembles from the deployment contract |
-| Config | `kafka.acknowledgements.enabled`, `archive.roll_interval_secs`, the `buffer.*` spool caps ([configuration.md](configuration.md)) |
-| Endpoints | `/livez`, `/readyz`, `/metrics` and `/scaling/pressure` on port 9090 |
-| Metrics | `messages_archived_total`, `uploads_pending`, `staged_bytes`, `messages_dropped_total{reason}` ([metrics.md](metrics.md)) |
+- Code: `crates/archiver/src/archiver.rs` and `crates/io/src/storage.rs` in `hyperi-io/dfe-archiver`
+- Image and chart: `ghcr.io/hyperi-io/dfe-archiver`, and the thin Helm chart each release assembles from the deployment contract
+- Config: `kafka.acknowledgements.enabled`, `archive.roll_interval_secs` and the `buffer.*` spool caps ([configuration.md](configuration.md))
+- Endpoints: `/livez`, `/readyz`, `/metrics` and `/scaling/pressure` on port 9090
+- Metrics: `messages_archived_total`, `uploads_pending`, `staged_bytes` and `messages_dropped_total{reason}` ([metrics.md](metrics.md))
 
 A record's offset is released only after its file is synced or uploaded.
 
@@ -37,6 +35,8 @@ config:
     htmlLabels: true
   elk:
     preset: modelOrder
+    nodePlacementStrategy: BRANDES_KOEPF
+    nodePlacementAlignment: BALANCED
   themeVariables:
     fontSize: 15px
     lineColor: "#64748B"
@@ -60,6 +60,7 @@ config:
     .labelBkg{background:transparent!important}
     span.edgeLabel{display:inline-block;background:#FFFFFF!important;color:#1E293B;border:1px solid #94A3B8;border-radius:999px;padding:2px 10px;font-size:12px;font-weight:500}
     span.edgeLabel p{background:transparent!important}
+    span.edgeLabel:empty{display:none}
     .label-icon{width:20px;height:20px;vertical-align:-4px;margin-right:6px}
     .icon-shape path[stroke-width="0"][fill="none"]{fill:#FFFFFF;stroke:#FFFFFF;stroke-width:12px;stroke-linejoin:round}
     .icon-shape p{background:transparent!important;color:#0F172A}
@@ -108,7 +109,9 @@ flowchart TB
 
 *Figure 1. L4 Detail -- Delivery. Offsets are released last, once the file is synced or stored.* Up: [L3 Components -- dfe-archiver](architecture.md). Down: none.
 
-On `kafka` with `kafka.acknowledgements.enabled` (the default) no record is lost as long as the topic holds it. A kill, a failed upload, a failing local disk or a store outage costs duplicates or consumer lag. Kafka's retention deletes records whether or not the archiver has read them, and a commit that falls below the log start resets to the earliest record left, so size retention for the longest outage you will ride out. One case drops a record: it is refused for good, by the store, the codec or the nesting check, and no DLQ can take it. That record is counted. On `grpc` the archive copy is at-most-once, because the listener answers each push once its records are queued ([internals.md](internals.md#two-transports-one-pipeline)). How the pipeline gets a record into a file is [internals.md](internals.md).
+On `kafka` with `kafka.acknowledgements.enabled` (the default) no record is lost as long as the topic holds it. A kill, a failed upload, a failing local disk or a store outage costs duplicates or consumer lag. Kafka's retention deletes records whether or not the archiver has read them, and a commit that falls below the log start resets to the earliest record left, so size retention for the longest outage you will ride out.
+
+One case drops a record: it is rejected for good, by the store, the codec or the nesting check, and no DLQ can take it. That record is counted. On `grpc` the archive copy is at-most-once, because the listener answers each push once its records are queued ([internals.md](internals.md#two-transports-one-pipeline)). How the pipeline gets a record into a file is [internals.md](internals.md).
 
 ## A record is released when its file is durable
 
@@ -118,7 +121,7 @@ Default routing on `_org_id` sends one partition's records to several files that
 
 An object-store file is written to `<buffer.spool_dir>/uploads` and uploaded whole once it closes, in a background task the loop collects each cycle, so the loop never waits on the store. A failed upload keeps the staged file and its held offsets and tries again. The waits double from 0.5 s to a 60 s ceiling, each within 20% either side of its step so uploads that failed together spread out. Every attempt is a fresh multipart upload from the staged copy, so it signs its requests afresh however long the store has been down. A failed attempt aborts its upload.
 
-A staged copy that cannot be read back, because it is missing, unreadable by permission or shorter than the bytes staged, moves to `<buffer.spool_dir>/uploads/quarantine` and its offsets are released `Errored`. Any other read error, EIO included, is retried.
+A staged copy that can't be read back, because it is missing, unreadable by permission or shorter than the bytes staged, moves to `<buffer.spool_dir>/uploads/quarantine` and its offsets are released `Errored`. Any other read error, EIO included, is retried.
 
 ### Holding costs memory
 
@@ -126,41 +129,49 @@ A held record costs about 32 bytes until its file is durable. At 10,000 records 
 
 As uploads fail, held records and staged bytes grow, so both are pressure sources on the self-regulation latch. Held records read against a quarter of the memory limit at 32 bytes each, and staged bytes against `buffer.staged_bytes_cap`. Past the latch's `pause_above` (0.8 by default) the consumer pauses its partitions and the Push listener sheds pushes with `Unavailable`, so a store outage turns into lag rather than memory or disk growth. With self-regulation off nothing pauses, and the archiver logs that at startup.
 
-## Refused for good goes to the DLQ
+## Rejected for good goes to the DLQ
 
-A refusal of the object itself is the one permanent failure. That is an invalid path, a key past 1024 bytes, checked before any record is staged, a name the local filesystem cannot hold, or an `EntityTooLarge`, `KeyTooLongError` or `InvalidObjectName` code in the `<Code>` element of the store's response, never in the request URI, whose key segments come from records. Anything else, credentials and a missing bucket included, is retried, because retrying costs lag where dropping costs records.
+A rejection of the object itself is the one permanent store failure. That is an invalid path, a key past 1024 bytes, checked before any record is staged, a name the local filesystem can't hold, or an `EntityTooLarge`, `KeyTooLongError` or `InvalidObjectName` code in the `<Code>` element of the store's response, never in the request URI, whose key segments come from records. Anything else, credentials and a missing bucket included, is retried, because retrying costs lag where dropping costs records.
 
 A file the store rejects is read back a block at a time, each block one flush, decompressed separately, and its records go to the DLQ one entry per line with the routed destination. A payload that holds a newline spans lines, so when a file holds more lines than records each block goes whole, as one entry saying so, and no record is split across entries. The file's offsets are released `Rejected` once the DLQ confirms them.
 
-A batch the codec rejects as it is written goes to the DLQ through scalo's confirming write, one entry per record, and a record's offset is released `Rejected` once the DLQ confirms its write. Before any write, `Dlq::refusal` screens each entry. The Kafka backend is the one with a ceiling, the producer's `message.max.bytes`, against the entry as written: a JSON object goes in as itself and anything else as text or base64. A file backend beside Kafka, as under the default `dlq.mode: cascade`, takes what Kafka rejects, so a DLQ rejects an entry when Kafka is its one backend. A record no backend can hold is released `Dropped`, counted and logged, and the rest still go. A broker or topic ceiling below the producer's is not seen there, and fails the write instead.
+A batch the codec rejects as it is written goes to the DLQ through scalo's confirming write, one entry per record, and a record's offset is released `Rejected` once the DLQ confirms its write.
 
-With the DLQ off, as it always is on `grpc`, a refused batch or file is released `Dropped` with its reason. A failed DLQ write is released `Errored`, because it can clear. Inbound-filter dead letters are screened the same way, and one no backend can hold is dropped, because the filter routed it out of the archive by policy.
+Before any write, `Dlq::refusal` screens each entry. The Kafka backend is the one with a ceiling, the producer's `message.max.bytes`, against the entry as written: a JSON object goes in as itself and anything else as text or base64. A file backend beside Kafka, as under the default `dlq.mode: cascade`, takes what Kafka rejects, so a DLQ rejects an entry when Kafka is its one backend. A record no backend can hold is released `Dropped`, counted and logged, and the rest still go. A broker or topic ceiling below the producer's is not seen there, and fails the write instead.
+
+With the DLQ off, as it always is on `grpc`, a rejected batch or file is released `Dropped` with its reason. A failed DLQ write is released `Errored`, because it can clear. Inbound-filter dead letters are screened the same way, and one no backend can hold is dropped, because the filter routed it out of the archive by policy.
 
 Every dropped record is counted in `messages_dropped_total` under one `reason`: `refused` (the store or the codec, with the DLQ off), `dlq_too_large`, `too_deep` (nested past the parse depth, with the DLQ off) or `unreplayable`.
 
 ## A local write that fails is held, never dropped
 
-A local write that fails in a way that can clear, a full or failing disk or staging that cannot be created, is never dead-lettered. The failed append is cut back to the file's last whole block, and the batch and its offsets are held as the write is retried, the waits doubling from 0.1 s to a 5 s ceiling. The loop receives nothing until the write lands, so nothing later is read or committed past it, and a disk that stays broken shows as lag and one warning.
+A local write that fails in a way that can clear, a full or failing disk or staging that can't be created, is never dead-lettered. The failed append is cut back to the file's last whole block, and the batch and its offsets are held as the write is retried, the waits doubling from 0.1 s to a 5 s ceiling. The loop receives nothing until the write lands, so nothing later is read or committed past it, and a disk that stays broken shows as lag and one warning.
 
-As it waits, a file the write rolled uploads at once, and another destination's file closes at its roll interval and uploads, because nothing but the store taking files frees a full staging disk. Once shutdown begins, a write still failing gets 10 s more, then its batch is released `Errored`. A file that cannot be cut back, or cannot complete because its sync or staging failed, is given up, with its offsets `Errored`.
+As it waits, a file the write rolled uploads at once, and another destination's file closes at its roll interval and uploads, because nothing but the store taking files frees a full staging disk. Once shutdown begins, a write still failing gets 10 s more, then its batch is released `Errored`. A file that can't be cut back, or can't complete because its sync or staging failed, is given up, with its offsets `Errored`.
 
-Nothing reads an `Errored` span again short of a restart or rebalance, and scalo's consumer has no seek back to the commit floor, so the loop ends with `Error::Withheld`. The process drains, exits non-zero, and the restart reads again from the committed offset. A source that cannot deliver the records again, `grpc` or `kafka` with acknowledgements off, let them go at receipt, so they are counted in `messages_dropped_total{reason="unreplayable"}` instead.
+Nothing reads an `Errored` span again short of a restart or rebalance, and scalo's consumer can't seek back to the commit floor, so the loop ends with `Error::Withheld`. The process drains, exits non-zero, and the restart reads again from the committed offset. A source that can't deliver the records again, `grpc` or `kafka` with acknowledgements off, let them go at receipt, so they are counted in `messages_dropped_total{reason="unreplayable"}` instead.
 
 ## Failures and what they cost
+
+What each failure does on `kafka`, and what happens to its records:
+
+<!-- doclint-disable-start DOC-TABLE-1 -->
 
 | Failure | Outcome | Records |
 |---|---|---|
 | Kill before the file is durable | The restart reads every record the file held again, and removes the staged files it left | Duplicates, up to one roll interval plus pending uploads |
 | Upload fails | File and offsets kept, upload aborted and retried, intake paused near the caps | Delayed, never lost |
-| Staged copy cannot be read back | File quarantined, offsets released `Errored`, the process exits and restarts | Duplicates |
+| Staged copy can't be read back | File quarantined, offsets released `Errored`, the process exits and restarts | Duplicates |
 | Store rejects the object for good, DLQ confirms | Records read back into the DLQ, offsets released | In the DLQ |
 | Store rejects the object for good, DLQ off | Offsets released `Dropped`, counted, reason logged | Dropped |
 | Local write fails in a way that can clear | Append cut back, batch and offsets held, write retried, intake held | Delayed, never lost |
 | Local write still failing 10 s into shutdown | Offsets released `Errored`, the restart reads them again | Duplicates |
-| Local file cannot complete or be cut back | Offsets released `Errored`, the process exits and restarts | Duplicates |
+| Local file can't complete or be cut back | Offsets released `Errored`, the process exits and restarts | Duplicates |
 | Codec rejects a batch, DLQ confirms | Offsets released `Rejected` | In the DLQ |
-| Refused for good, no DLQ backend can hold one record | That record's offset released `Dropped`, counted, reason logged, the rest to the DLQ | That record dropped |
-| Refused for good, DLQ write fails | Offsets released `Errored`, the process exits and restarts | Duplicates |
+| Rejected for good, no DLQ backend can hold one record | That record's offset released `Dropped`, counted, reason logged, the rest to the DLQ | That record dropped |
+| Rejected for good, DLQ write fails | Offsets released `Errored`, the process exits and restarts | Duplicates |
+
+<!-- doclint-disable-end -->
 
 ## Shutdown and restart
 
@@ -175,9 +186,9 @@ Quarantine holds at most `buffer.quarantine_bytes_cap`, and a file past it is re
 
 ## Disk stays under the spool volume's limit
 
-Archive files are all that sit on local disk: the open file of a local destination, and under `<buffer.spool_dir>/uploads` the staged copy of each object-store file until the store takes it, with the quarantine beside them.
+Archive files on local disk are the open file of a local destination, and under `<buffer.spool_dir>/uploads` the staged copy of each object-store file until the store takes it, with the quarantine beside them. The DLQ's file backend also writes locally, under `/var/spool/dfe/dlq`, when `dlq.mode` uses it.
 
-1. At startup the archiver does not start with less than `buffer.min_free_spool_bytes` free on the staging volume, read once staging is settled. When it kept complete files to upload it starts anyway and warns, because nothing but a running archiver uploads them.
+1. At startup the archiver doesn't start with less than `buffer.min_free_spool_bytes` free on the staging volume, read once staging is settled. When it kept complete files to upload it starts anyway and warns, because nothing but a running archiver uploads them.
 2. Staged bytes pause intake at the latch's `pause_above` share of `buffer.staged_bytes_cap`, which sits under the volume's `emptyDir` limit, past which kubelet evicts the pod.
 3. Quarantine holds at most `buffer.quarantine_bytes_cap`, and a file past it is removed and counted.
 4. A local write that finds the disk full is held and retried, never dropped, as uploads free the staging disk.

@@ -14,7 +14,7 @@ static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 // A build at the x86-64-v3 floor refuses an older CPU with a message instead of SIGILL.
 scalo::require_cpu_floor!();
 
-use clap::{Parser, Subcommand};
+use clap::Parser;
 use dfe_archiver::config::{
     ConfigReloader, ReloaderConfig, SharedConfig, load_config, validate_config,
 };
@@ -36,23 +36,7 @@ struct App {
     common: CommonArgs,
 
     #[command(subcommand)]
-    command: Option<Command>,
-}
-
-#[derive(Debug, Clone, Subcommand)]
-enum Command {
-    #[command(flatten)]
-    Standard(StandardCommand),
-
-    /// Generate Dockerfile from deployment contract
-    EmitDockerfile {
-        /// Output path (- for stdout)
-        #[arg(default_value = "-")]
-        output: String,
-    },
-
-    /// Print deployment contract as JSON
-    EmitContract,
+    command: Option<StandardCommand>,
 }
 
 impl ServiceApp for App {
@@ -75,10 +59,7 @@ impl ServiceApp for App {
     }
 
     fn command(&self) -> Option<&StandardCommand> {
-        match &self.command {
-            Some(Command::Standard(cmd)) => Some(cmd),
-            _ => None,
-        }
+        self.command.as_ref()
     }
 
     /// Not ready until the pipeline sets its readiness flag.
@@ -344,38 +325,6 @@ fn main() {
     }
 
     let app = App::parse_from(std::env::args_os());
-
-    // Handle deployment contract commands before run_app
-    // (these don't need logger/config init)
-    match &app.command {
-        Some(Command::EmitDockerfile { output }) => {
-            let content = dfe_archiver::contract::emit_dockerfile().unwrap_or_else(|e| {
-                eprintln!("error: the deployment contract is invalid: {e}");
-                std::process::exit(1);
-            });
-            if output == "-" {
-                print!("{content}");
-            } else {
-                std::fs::write(output, &content).unwrap_or_else(|e| {
-                    eprintln!("error: failed to write {output}: {e}");
-                    std::process::exit(1);
-                });
-                eprintln!("Dockerfile written to {output}");
-            }
-            return;
-        }
-        Some(Command::EmitContract) => {
-            match deployment_contract().to_json() {
-                Ok(json) => println!("{json}"),
-                Err(e) => {
-                    eprintln!("error: failed to serialise the deployment contract: {e}");
-                    std::process::exit(1);
-                }
-            }
-            return;
-        }
-        _ => {}
-    }
 
     let workers = worker_threads(
         std::env::var("TOKIO_WORKER_THREADS").ok().as_deref(),

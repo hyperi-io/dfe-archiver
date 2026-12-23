@@ -21,6 +21,7 @@ How dfe-archiver is built, and how to run it.
 - [dfe-archiver architecture](architecture.md) -- the parts, how a record flows through them, and why
 - [DFE Archiver build and design notes](design.md) -- how it is built and released, and the decisions behind it
 - [Testing](testing.md) -- which tests run where, and the containers they start
+- [Performance counts](performance.md) -- the instruction-count bench and its workloads
 - [config-schema.yaml](config-schema.yaml) -- the configuration as a JSON Schema (YAML)
 - [config-schema.json](config-schema.json) -- the configuration as a JSON Schema (JSON)
 - [capability-catalog.yaml](capability-catalog.yaml) -- what the app can do, as a catalogue (YAML)
