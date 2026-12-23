@@ -63,7 +63,7 @@ struct HotBuffer {
     offsets: Vec<KafkaOffset>,
     record_ends: Vec<usize>,
     record_count: usize,
-    created_at: Instant,
+    first_record_at: Instant,
 }
 
 impl HotBuffer {
@@ -74,11 +74,14 @@ impl HotBuffer {
             offsets: Vec::new(),
             record_ends: Vec::new(),
             record_count: 0,
-            created_at: Instant::now(),
+            first_record_at: Instant::now(),
         }
     }
 
     fn push(&mut self, payload: &[u8], offset: KafkaOffset) {
+        if self.is_empty() {
+            self.first_record_at = Instant::now();
+        }
         self.data.extend_from_slice(payload);
         self.data.push(b'\n');
         self.offsets.push(offset);
@@ -87,7 +90,6 @@ impl HotBuffer {
     }
 
     fn drain(&mut self, destination: CompactString) -> StagedBatch {
-        self.created_at = Instant::now();
         let record_count = self.record_count;
         self.record_count = 0;
         StagedBatch {
@@ -104,7 +106,7 @@ impl HotBuffer {
     }
 
     fn age_secs(&self) -> u64 {
-        self.created_at.elapsed().as_secs()
+        self.first_record_at.elapsed().as_secs()
     }
 
     fn is_empty(&self) -> bool {
@@ -416,6 +418,7 @@ pub struct BufferStatsSnapshot {
 #[allow(clippy::expect_used)]
 mod tests {
     use super::*;
+    use std::time::Duration;
 
     fn make_message(payload: &[u8], topic: &str, offset: i64) -> KafkaMessage {
         KafkaMessage::for_test(payload.to_vec(), topic, 0, offset)
@@ -674,6 +677,29 @@ mod tests {
             "the record flushes once, at the push or by age"
         );
         assert_eq!(manager.stats().current_hot_bytes, manager.held_bytes());
+    }
+
+    #[test]
+    fn a_first_record_after_an_idle_spell_waits_for_its_batch() {
+        let mut config = config_with(10, 1024 * 1024);
+        config.hot_buffer_age_secs = 30;
+        let manager = TieredBufferManager::new(config);
+        let before = manager.push("dest", make_message(b"before", "t", 0));
+        assert!(before.is_empty());
+        manager.flush_all();
+        let minute_ago = Instant::now()
+            .checked_sub(Duration::from_secs(60))
+            .expect("the host has been up for a minute");
+        manager
+            .hot_buffers
+            .get_mut("dest")
+            .expect("a drained buffer stays")
+            .first_record_at = minute_ago;
+
+        let pushed = manager.push("dest", make_message(b"after", "t", 1));
+        assert!(pushed.is_empty(), "the first record flushed on its own");
+        assert!(manager.flush_aged().is_empty());
+        assert_eq!(manager.flush_all()[0].record_count, 1);
     }
 
     /// No more than `max_hot_buffers` destinations buffer at once, and the
