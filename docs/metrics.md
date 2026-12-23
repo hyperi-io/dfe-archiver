@@ -66,7 +66,7 @@ The `reason` labels:
 | `uploads_pending` | Staged files the store hasn't confirmed |
 | `staged_bytes` | Bytes staged and not yet uploaded |
 | `compression_ratio` | Compressed over uncompressed bytes of the last batch written |
-| `events_per_second` | Records received per second since the last batch |
+| `events_per_second` | Records received per second, 0 when none arrive |
 | `pipeline_last_batch_timestamp_seconds` | Unix time of the last batch processed |
 
 ## Histograms

@@ -319,20 +319,17 @@ impl ArchiverMetrics {
         }
     }
 
-    /// Recalculate and emit the events-per-second gauge.
-    ///
-    /// Call once per pipeline loop iteration. Uses a simple counter/elapsed
-    /// approach: accumulates events since last call, divides by elapsed seconds,
-    /// then resets. This gives a true instantaneous rate rather than relying on
-    /// Prometheus `rate()` over scrape intervals.
+    /// Set the events-per-second gauge from the records received since it was
+    /// last set, at most once a second. A call that receives nothing for a
+    /// second or more reads 0.
     pub fn update_eps(&self) {
-        let count = self.eps_counter.swap(0, Ordering::Relaxed);
         let mut last = self.eps_last_update.lock();
         let elapsed = last.elapsed().as_secs_f64();
-        if elapsed > 0.0 {
-            let eps = count as f64 / elapsed;
-            gauge!("events_per_second").set(eps);
+        if elapsed < 1.0 {
+            return;
         }
+        let count = self.eps_counter.swap(0, Ordering::Relaxed);
+        gauge!("events_per_second").set(count as f64 / elapsed);
         *last = Instant::now();
     }
 
