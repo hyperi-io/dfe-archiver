@@ -101,6 +101,15 @@ fn counter(manager: &MetricsManager, name: &str) -> u64 {
         .sum()
 }
 
+/// The unlabelled archiver gauge `name`, or `None` before anything set it.
+fn gauge(manager: &MetricsManager, name: &str) -> Option<f64> {
+    let prefix = format!("archiver_{name} ");
+    manager
+        .render()
+        .lines()
+        .find_map(|line| line.strip_prefix(&prefix)?.trim().parse().ok())
+}
+
 /// The records `messages_dropped_total` counts under `reason`.
 fn dropped(manager: &MetricsManager, reason: &str) -> u64 {
     let prefix = format!(r#"archiver_messages_dropped_total{{reason="{reason}"}} "#);
@@ -1081,6 +1090,19 @@ async fn a_keyless_pushed_record_lands_under_its_source_and_org_by_default() {
         counter(&manager, "messages_archived_total") >= 3
     })
     .await;
+    wait_until("the gauges fell to zero with no further batch", || async {
+        ["hot_buffers_bytes", "uploads_pending", "events_per_second"]
+            .iter()
+            .all(|name| gauge(&manager, name) == Some(0.0))
+    })
+    .await;
+    assert!(
+        manager.render().lines().any(|line| line
+            .strip_prefix(r#"archiver_buffer_flush_trigger_total{trigger="age"} "#)
+            .is_some_and(|count| count != "0")),
+        "the timer's flush counts as age:\n{}",
+        manager.render()
+    );
     stop(&archiver, running).await;
 
     let files = archived_files(dir.path());

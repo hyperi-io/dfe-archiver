@@ -12,6 +12,7 @@ use compact_str::CompactString;
 use dashmap::DashMap;
 use indexmap::IndexMap;
 use parking_lot::Mutex;
+use scalo::metrics::FlushTrigger;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::Instant;
 use tracing::{debug, trace};
@@ -89,7 +90,7 @@ impl HotBuffer {
         self.record_count += 1;
     }
 
-    fn drain(&mut self, destination: CompactString) -> StagedBatch {
+    fn drain(&mut self, destination: CompactString, trigger: FlushTrigger) -> StagedBatch {
         let record_count = self.record_count;
         self.record_count = 0;
         StagedBatch {
@@ -98,6 +99,7 @@ impl HotBuffer {
             offsets: std::mem::take(&mut self.offsets),
             record_ends: std::mem::take(&mut self.record_ends),
             record_count,
+            trigger,
         }
     }
 
@@ -166,6 +168,9 @@ pub struct StagedBatch {
 
     /// Record count
     pub record_count: usize,
+
+    /// Why the buffer flushed. The shared memory cap counts as size.
+    pub trigger: FlushTrigger,
 }
 
 impl StagedBatch {
@@ -250,7 +255,7 @@ impl TieredBufferManager {
                 self.stats
                     .current_hot_bytes
                     .fetch_sub(buffer.size(), Ordering::Relaxed);
-                batches_to_write.push(buffer.drain(evict_key));
+                batches_to_write.push(buffer.drain(evict_key, FlushTrigger::Eviction));
                 self.stats
                     .hot_buffer_evictions
                     .fetch_add(1, Ordering::Relaxed);
@@ -280,24 +285,24 @@ impl TieredBufferManager {
         );
 
         let trigger = if entry.size() >= self.config.hot_buffer_size {
-            Some("size")
+            Some(FlushTrigger::Size)
         } else if entry.record_count >= self.config.hot_buffer_records {
-            Some("records")
+            Some(FlushTrigger::Records)
         } else if entry.age_secs() >= self.config.hot_buffer_age_secs {
-            Some("age")
+            Some(FlushTrigger::Age)
         } else {
             None
         };
         if let Some(trigger) = trigger {
             debug!(
                 destination = %key,
-                trigger,
+                trigger = trigger.as_label(),
                 records = entry.record_count,
                 bytes = entry.size(),
                 "Hot buffer flush"
             );
             let flush_bytes = entry.size();
-            let batch = entry.drain(key);
+            let batch = entry.drain(key, trigger);
             self.stats
                 .current_hot_bytes
                 .fetch_sub(flush_bytes, Ordering::Relaxed);
@@ -333,14 +338,14 @@ impl TieredBufferManager {
                 cap = self.config.max_hot_bytes,
                 "Hot buffers reached their memory cap; flushing the largest"
             );
-            batches.push(entry.drain(key));
+            batches.push(entry.drain(key, FlushTrigger::Size));
             self.stats
                 .current_hot_bytes
                 .fetch_sub(bytes, Ordering::Relaxed);
         }
     }
 
-    /// Flush all hot buffers (for shutdown or time-based flush)
+    /// Flush all hot buffers for shutdown
     pub fn flush_all(&self) -> Vec<StagedBatch> {
         let mut batches = Vec::new();
         let keys: Vec<_> = self.hot_buffers.iter().map(|e| e.key().clone()).collect();
@@ -359,7 +364,7 @@ impl TieredBufferManager {
                 self.stats
                     .current_hot_bytes
                     .fetch_sub(entry.size(), Ordering::Relaxed);
-                batches.push(entry.drain(key.clone()));
+                batches.push(entry.drain(key.clone(), FlushTrigger::Shutdown));
             }
         }
 
@@ -384,7 +389,7 @@ impl TieredBufferManager {
                 self.stats
                     .current_hot_bytes
                     .fetch_sub(entry.size(), Ordering::Relaxed);
-                batches.push(entry.drain(key));
+                batches.push(entry.drain(key, FlushTrigger::Age));
             }
         }
 
@@ -450,6 +455,7 @@ mod tests {
         let batches = manager.push("dest3", make_message(b"msg3", "topic", 2));
         assert_eq!(batches.len(), 1, "should evict one");
         assert_eq!(batches[0].destination.as_str(), "dest1");
+        assert_eq!(batches[0].trigger, FlushTrigger::Eviction);
         assert_eq!(manager.evictions(), 1, "the eviction is counted");
     }
 
@@ -477,6 +483,7 @@ mod tests {
 
         assert_eq!(batches.len(), 1, "should flush");
         assert_eq!(batches[0].destination.as_str(), "dest1");
+        assert_eq!(batches[0].trigger, FlushTrigger::Size);
     }
 
     #[test]
@@ -495,6 +502,7 @@ mod tests {
 
         let batches = manager.flush_all();
         assert_eq!(batches.len(), 3, "should flush all");
+        assert!(batches.iter().all(|b| b.trigger == FlushTrigger::Shutdown));
     }
 
     #[test]
@@ -654,6 +662,7 @@ mod tests {
         assert_eq!(flushed.len(), 1);
         assert_eq!(flushed[0].destination.as_str(), "large");
         assert_eq!(flushed[0].record_count, 3);
+        assert_eq!(flushed[0].trigger, FlushTrigger::Size);
         assert_eq!(
             manager.held_bytes(),
             10,
@@ -675,6 +684,12 @@ mod tests {
             pushed.len() + aged.len(),
             1,
             "the record flushes once, at the push or by age"
+        );
+        assert!(
+            pushed
+                .iter()
+                .chain(&aged)
+                .all(|b| b.trigger == FlushTrigger::Age)
         );
         assert_eq!(manager.stats().current_hot_bytes, manager.held_bytes());
     }
