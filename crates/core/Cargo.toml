@@ -25,8 +25,7 @@ workspace = true
 # dlq-kafka: the file DLQ is a no-op on the charts' read-only rootfs.
 # grippo-json: routing's json::Paths and depth scan, with no regex or serde layer.
 # tls: the Push listener's `grpc.listen_tls` section.
-# compression-snappy: the block writer's four codecs, snappy included.
-scalo = { workspace = true, features = ["transport-kafka", "dlq", "dlq-kafka", "config-schema", "grippo-json", "tls", "compression-snappy"] }
+scalo = { workspace = true, features = ["transport-kafka", "dlq", "dlq-kafka", "config-schema", "grippo-json", "tls", "metrics", "compression-snappy"] }
 
 schemars = { workspace = true }
 

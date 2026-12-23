@@ -43,7 +43,6 @@ use scalo::backoff::Backoff;
 use scalo::dlq::{Dlq, DlqEntry, DlqSource};
 use scalo::logger::helpers::{log_debounced, log_sampled, log_state_change};
 use scalo::memory::MemoryGuard;
-use scalo::metrics::FlushTrigger;
 use scalo::parse_guard::MAX_PARSE_DEPTH;
 use scalo::scaling::ScalingPressure;
 use scalo::transport::filter::FilteredDlqEntry;
@@ -1229,6 +1228,8 @@ impl Archiver {
                     settled.absorb(self.collect_uploads());
                     self.release_settled(settled).await;
                     self.staging.retry_removals().await;
+                    // No batch arrives while intake is paused or idle, and the uploads and buffers still move.
+                    self.refresh_gauges();
                 }
 
                 result = async {
@@ -1274,7 +1275,6 @@ impl Archiver {
         self.route_filter_dlq(dlq_entries, filtered).await;
         if !messages.is_empty() {
             self.process_messages(messages).await;
-            self.metrics.update_eps();
         }
     }
 
@@ -1312,7 +1312,8 @@ impl Archiver {
         // release point.
         self.release_settled(settled).await;
 
-        self.update_pipeline_metrics();
+        self.metrics.set_last_batch_timestamp();
+        self.refresh_gauges();
     }
 
     /// Where one record goes, or `None` for a record refused before the
@@ -1414,7 +1415,7 @@ impl Archiver {
                     destination = %batch.destination,
                     records = batch.record_count,
                     bytes = batch.data.len(),
-                    trigger = "size_or_eviction",
+                    trigger = batch.trigger.as_label(),
                     "Buffer staged batch"
                 );
             }
@@ -1694,10 +1695,9 @@ impl Archiver {
         self.sink.set(open);
     }
 
-    /// Update buffer stats, scaling pressure, and pipeline gauges
-    fn update_pipeline_metrics(&self) {
-        self.metrics.set_last_batch_timestamp();
-
+    /// Refresh the buffer, upload, rate and scaling gauges.
+    fn refresh_gauges(&self) {
+        self.metrics.update_eps();
         let stats = self.buffer.stats();
         self.metrics
             .set_hot_buffer_stats(stats.current_hot_buffers, stats.current_hot_bytes);
@@ -1924,7 +1924,7 @@ impl Archiver {
         let backend = self.startup_config.archive.backend_name();
         let bytes = batch.data.len() as u64;
         self.metrics
-            .record_flush(duration.as_secs_f64(), FlushTrigger::Size);
+            .record_flush(duration.as_secs_f64(), batch.trigger);
         self.metrics.record_bytes_written(bytes);
         self.metrics.record_batch_size(bytes);
         self.metrics
@@ -2663,11 +2663,12 @@ mod tests {
     #[test]
     fn flush_records_sets_the_record_count_a_buffer_flushes_at() {
         assert_eq!(Config::default().buffer.flush_records, 100_000);
+        let batch = first_flush(|config| config.buffer.flush_records = 3);
         assert_eq!(
-            first_flush(|config| config.buffer.flush_records = 3).record_count,
-            3,
+            batch.record_count, 3,
             "a configured flush_records moves the flush"
         );
+        assert_eq!(batch.trigger, scalo::metrics::FlushTrigger::Records);
         assert_eq!(
             first_flush(|config| config.buffer.flush_records = 50).record_count,
             50

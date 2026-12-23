@@ -7,9 +7,8 @@
 // Copyright:    (c) 2026 HYPERI PTY LIMITED
 
 use crate::{Error, Result};
-use scalo::compression::Decoder;
 pub use scalo::compression::{Codec, Compression};
-use std::io::{Read, Write};
+use std::io::{ErrorKind, Write};
 
 /// `data` as one frame or member in the codec's framed format.
 ///
@@ -37,43 +36,15 @@ pub fn compress_block(compression: Compression, data: &[u8]) -> Result<Vec<u8>> 
 /// Returns [`Error::Compression`] when `data` is not valid for the codec, or
 /// when it decompresses to more than `limit` bytes.
 pub fn decompress_block(compression: Compression, data: &[u8], limit: usize) -> Result<Vec<u8>> {
-    let mut decompressed = Vec::new();
-    if compression.codec == Codec::Lz4 {
-        // scalo's LZ4 decoder ends its stream at the end of the first frame.
-        let mut rest = data;
-        while !rest.is_empty() {
-            let decoder = stream_decoder(compression, &mut rest)?;
-            read_within(decoder, &mut decompressed, limit, compression.codec)?;
-        }
-    } else {
-        let decoder = stream_decoder(compression, data)?;
-        read_within(decoder, &mut decompressed, limit, compression.codec)?;
-    }
-    Ok(decompressed)
-}
-
-fn stream_decoder<R: Read>(compression: Compression, input: R) -> Result<Decoder<R>> {
+    let codec = compression.codec;
     compression
-        .decoder(input)
-        .map_err(|e| Error::Compression(format!("{} decompress failed: {e}", compression.codec)))
-}
-
-/// Append what `reader` yields to `out`, failing once `out` passes `limit` bytes.
-///
-/// Reads at most one byte past the limit, so an output the codec would expand
-/// without bound never grows past `limit + 1`.
-fn read_within(reader: impl Read, out: &mut Vec<u8>, limit: usize, codec: Codec) -> Result<()> {
-    let remaining = u64::try_from(limit - out.len().min(limit)).unwrap_or(u64::MAX);
-    reader
-        .take(remaining.saturating_add(1))
-        .read_to_end(out)
-        .map_err(|e| Error::Compression(format!("{codec} decompress failed: {e}")))?;
-    if out.len() > limit {
-        return Err(Error::Compression(format!(
-            "{codec} block expands past the {limit} byte limit"
-        )));
-    }
-    Ok(())
+        .decode_limited(data, limit)
+        .map_err(|e| match e.kind() {
+            ErrorKind::FileTooLarge => {
+                Error::Compression(format!("{codec} block expands past the {limit} byte limit"))
+            }
+            _ => Error::Compression(format!("{codec} decompress failed: {e}")),
+        })
 }
 
 #[cfg(test)]
