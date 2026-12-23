@@ -15,14 +15,14 @@ The archiver keeps a compressed copy of every record it receives, in files you c
 It writes one record per line, exactly as it arrived, then a newline. A payload that holds a newline spans two lines. The archiver parses a record to route it and never changes it, and it keeps no Kafka key, offset or timestamp. Lines are compressed, `zstd` unless `compression.codec` says otherwise:
 
 | Codec | File ends in |
-|-------|--------------|
-| zstd (default) | `.jsonl.zst` |
-| lz4 | `.jsonl.lz4` |
-| snappy | `.jsonl.sz` |
-| gzip | `.jsonl.gz` |
-| none | `.jsonl` |
+|---|---|
+| `zstd` (default) | `.jsonl.zst` |
+| `lz4` | `.jsonl.lz4` |
+| `snappy` | `.jsonl.sz` |
+| `gzip` | `.jsonl.gz` |
+| `none` | `.jsonl` |
 
-`compression.enabled: false` writes uncompressed files whatever `codec` says.
+`compression.enabled: false` writes uncompressed files whatever `codec` says. `archive.file_extension` replaces the `jsonl` in the name.
 
 Each flush appends one complete frame, so a file is a standard concatenated stream. `zstd -dc`, `lz4 -dc` or `gzip -dc` reads it whole.
 
@@ -42,7 +42,7 @@ The routed part is the Kafka topic then the routing fields (`events/acme`). By d
 
 An object-store file is staged under `buffer.spool_dir/uploads` and uploaded whole once it closes. Nothing is visible in the bucket until then.
 
-In a DFE deployment, dfe-infra's values set `DFE_ARCHIVER_DESTINATION` from `archive.localPath` alone, as a `file://` path, and mount an `emptyDir` there, so files on that path last as long as the pod and no longer. With no local path the variable is empty, the archiver reads it as unset, and the `archive.destination` in its config file stands. The values set an object store's `s3.endpoint` and `s3.bucket`. Store credentials come from the optional `dfe-archiver-s3` Secret, or from the store SDK's credential chain where the Secret does not exist.
+In a DFE deployment, dfe-infra's values set `DFE_ARCHIVER_DESTINATION` from `archive.localPath` alone, as a `file://` path, and mount an `emptyDir` there, so files on that path last as long as the pod and no longer. With no local path the variable is empty, the archiver reads it as unset, and the `archive.destination` in its config file stands. The values set an object store's `s3.endpoint` and `s3.bucket`. Store credentials come from the optional `dfe-archiver-s3` Secret, or from the store SDK's credential chain where the Secret doesn't exist.
 
 The archiver never deletes an archived file, so retention belongs to the store. Set a lifecycle rule on the bucket or container, or clean the directory yourself on a `file://` path. Add a rule for incomplete multipart uploads as well. A failed attempt aborts its upload, and an abort that itself fails leaves parts behind until that rule removes them.
 
@@ -57,6 +57,6 @@ There is no restore command. A file is the records, so you decompress it and put
 Check two things first:
 
 - On `kafka` with acknowledgements on, the archive is at-least-once. A record can appear in two files after a rebalance or a restart, so a replay can write it twice.
-- On `grpc` the archive is at-most-once. A kill loses what the queue and the open files held, and those records are not in any file.
+- On `grpc` the archive is at-most-once. A kill loses what the queue and the buffers held. An open file on a `file://` destination keeps what was written to it, and on an object store the unfinished staged file is moved to quarantine, never uploaded.
 
 Which one applies depends on the deployment profile. In DFE, the slim and mesh profiles run the archiver on `grpc` with the DLQ off, so their archive is at-most-once. The single and scale profiles run it on `kafka`.
