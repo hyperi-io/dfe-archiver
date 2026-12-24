@@ -992,6 +992,9 @@ async fn a_local_write_failure_on_the_direct_transport_holds_until_the_disk_reco
 /// gauges count the records waiting, and the rate falls back to zero.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_gauges_follow_between_batches() {
+    if common::in_own_process(module_path!(), scalo::test_name!()).await {
+        return;
+    }
     init_logs();
     let dir = tempfile::TempDir::new().expect("temp dir");
     let mut config = direct_to_file(dir.path());
