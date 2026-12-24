@@ -533,8 +533,8 @@ mod tests {
         for (compression, named) in [
             ("enabled: false\n", "enabled"),
             ("codec: zstd\n  enabled: true\n", "enabled"),
-            ("codec: Zstd\n", "Zstd"),
-            ("codec: bogus\n", "bogus"),
+            ("codec: Zstd\n", "expected one of none, zstd"),
+            ("codec: bogus\n", "at line 4"),
             ("level: 5\n", "codec"),
         ] {
             std::fs::write(
