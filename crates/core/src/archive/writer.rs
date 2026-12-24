@@ -398,8 +398,7 @@ impl ArchiveWriter {
 
     /// Take the number of files opened since the last call, resetting the count.
     ///
-    /// The archiver crate drains this into `files_created_total`, the success
-    /// denominator for the sink-failure alert.
+    /// The archiver crate drains this into `files_created_total`.
     pub fn take_files_opened(&mut self) -> u64 {
         std::mem::take(&mut self.files_opened)
     }
