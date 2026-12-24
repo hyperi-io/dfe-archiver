@@ -1591,6 +1591,12 @@ async fn a_held_write_frees_its_own_disk(
         (0..stalled.end).collect::<Vec<_>>(),
         "every record lands once"
     );
+    for key in store.keys(BUCKET).await {
+        assert!(
+            !store.read(BUCKET, &key).await.is_empty(),
+            "an object holding no record was uploaded: {key}"
+        );
+    }
 }
 
 /// A write that rolls a file and then cannot stage the next one uploads the
