@@ -396,6 +396,16 @@ impl TieredBufferManager {
         batches
     }
 
+    /// Records the hot buffers hold, summed buffer by buffer so a push keeps
+    /// no total of its own.
+    #[must_use]
+    pub fn held_records(&self) -> usize {
+        self.hot_buffers
+            .iter()
+            .map(|entry| entry.record_count)
+            .sum()
+    }
+
     /// Get current stats snapshot
     pub fn stats(&self) -> BufferStatsSnapshot {
         BufferStatsSnapshot {

@@ -943,6 +943,13 @@ async fn a_local_write_failure_on_the_direct_transport_holds_until_the_disk_reco
         "a failing local write ended the loop"
     );
     assert_eq!(counter(&manager, "messages_dropped_total"), 0);
+    // The held batch has left the hot buffers, and the loop is inside its write.
+    wait_until("the buffer gauges followed the held write", || async {
+        ["hot_buffers_bytes", "buffer_bytes", "buffer_records"]
+            .iter()
+            .all(|name| gauge(&manager, name) == Some(0.0))
+    })
+    .await;
 
     unblock_archive(dir.path());
     wait_until("every record landed once the disk recovered", || async {
@@ -952,6 +959,32 @@ async fn a_local_write_failure_on_the_direct_transport_holds_until_the_disk_reco
     stop(&archiver, running).await;
     assert_eq!(archived_ids(dir.path()), (0..5).collect::<Vec<_>>());
     assert_eq!(counter(&manager, "messages_dropped_total"), 0);
+}
+
+/// The gauges are set with no further batch and no age flush due: the buffer
+/// gauges count the records waiting, and the rate falls back to zero.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_gauges_follow_between_batches() {
+    init_logs();
+    let dir = tempfile::TempDir::new().expect("temp dir");
+    let mut config = direct_to_file(dir.path());
+    // Past the wait below, so no age flush empties the buffer or runs the timer.
+    config.buffer.flush_age_secs = 600;
+    let (manager, metrics) = metrics();
+
+    let archiver = archiver(&config, &metrics).await;
+    let running = tokio::spawn({
+        let archiver = Arc::clone(&archiver);
+        async move { archiver.run().await }
+    });
+    push_all(&config, 0..3).await;
+    wait_until("the gauges show three records waiting", || async {
+        gauge(&manager, "buffer_records") == Some(3.0)
+            && gauge(&manager, "events_per_second") == Some(0.0)
+    })
+    .await;
+    stop(&archiver, running).await;
+    assert_eq!(archived_ids(dir.path()), vec![0, 1, 2]);
 }
 
 /// On the direct transport a batch still failing when shutdown stops
@@ -1521,6 +1554,12 @@ async fn a_held_write_frees_its_own_disk(
         "a file reached the store while the write waited",
         || async { !store.keys(BUCKET).await.is_empty() },
     )
+    .await;
+    wait_until("the upload gauges fell while the write waited", || async {
+        ["uploads_pending", "staged_bytes"]
+            .iter()
+            .all(|name| gauge(&manager, name) == Some(0.0))
+    })
     .await;
     drop(cap);
     stop(&archiver, running).await;
