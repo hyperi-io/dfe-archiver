@@ -36,8 +36,8 @@ LOCALSTACK_TAG="4.14"
 
 # scalo's TLS broker makes its certificates in this image. The same pin as scalo's transport::kafka::test_support.
 # renovate: datasource=docker depName=alpine/openssl
-OPENSSL_TAG="3.5.9"
-OPENSSL_DIGEST="sha256:1c361a204e9791bec6202bccbd1065eafaa65cb5a1a9a06ae000238569fba6a2"
+OPENSSL_TAG="3.5.10"
+OPENSSL_DIGEST="sha256:397a274428e17bcddd5c4b3a9d8d7ae8c37fe478ccba90456c4e2354153f86b0"
 
 IMAGES=(
     "mcr.microsoft.com/azure-storage/azurite:${AZURITE_TAG}"

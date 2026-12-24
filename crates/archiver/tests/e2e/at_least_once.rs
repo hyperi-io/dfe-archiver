@@ -185,7 +185,7 @@ async fn stop(archiver: &Archiver, running: tokio::task::JoinHandle<dfe_archiver
 /// file every second and routed by topic.
 fn archive_to(store: &S3StoreFixture, spool: &Path) -> Config {
     let mut config = Config::default();
-    config.archive.destination = format!("minio://{BUCKET}/archive");
+    config.archive.destination = format!("minio://{}/archive", store.name(BUCKET));
     config.archive.minio = Some(store.config(BUCKET));
     config.compression = Compression::NONE;
     config.routing.mode = "topic".to_string();
@@ -199,8 +199,8 @@ fn archive_to(store: &S3StoreFixture, spool: &Path) -> Config {
 fn kafka_to(kafka: &KafkaFixture, store: &S3StoreFixture, spool: &Path, topic: &str) -> Config {
     let mut config = archive_to(store, spool);
     config.kafka.brokers = vec![kafka.bootstrap.clone()];
-    config.kafka.group_id = GROUP.to_string();
-    config.kafka.topics = vec![topic.to_string()];
+    config.kafka.group_id = kafka.name(GROUP);
+    config.kafka.topics = vec![kafka.name(topic)];
     config.kafka.batch_size = 1000;
     config
 }
@@ -242,7 +242,7 @@ async fn two_writers_on_one_destination_and_window_write_two_objects() {
     let (_staging_dir, staging) = common::staging();
 
     let archive = ArchiveConfig {
-        destination: format!("minio://{BUCKET}/events"),
+        destination: format!("minio://{}/events", store.name(BUCKET)),
         minio: Some(store.config(BUCKET)),
         ..ArchiveConfig::default()
     };
@@ -284,6 +284,9 @@ async fn two_writers_on_one_destination_and_window_write_two_objects() {
 /// open file held, so the next one reads every one of them again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_kill_before_roll_re_reads_the_records_the_open_file_held() {
+    if common::in_own_process(module_path!(), scalo::test_name!()).await {
+        return;
+    }
     init_logs();
     let Some(kafka) = common::acquire_kafka("kill_before_roll").await else {
         return;
@@ -364,6 +367,9 @@ async fn a_kill_before_roll_re_reads_the_records_the_open_file_held() {
 /// already answered: the answer is the only acknowledgement the sender gets.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_graceful_stop_under_traffic_writes_every_record_it_answered() {
+    if common::in_own_process(module_path!(), scalo::test_name!()).await {
+        return;
+    }
     init_logs();
     let Some(store) = common::acquire_s3_store("graceful_stop_under_traffic").await else {
         return;
@@ -454,6 +460,9 @@ async fn a_graceful_stop_under_traffic_writes_every_record_it_answered() {
 /// read from it, so the archive error total stays at zero.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_deleted_topic_is_not_counted_as_archive_errors() {
+    if common::in_own_process(module_path!(), scalo::test_name!()).await {
+        return;
+    }
     init_logs();
     let Some(kafka) = common::acquire_kafka("topic_deleted").await else {
         return;
@@ -500,6 +509,9 @@ async fn a_deleted_topic_is_not_counted_as_archive_errors() {
 /// and once the store answers every record lands once and the commit follows.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_store_that_fails_until_it_recovers_loses_nothing() {
+    if common::in_own_process(module_path!(), scalo::test_name!()).await {
+        return;
+    }
     init_logs();
     let Some(kafka) = common::acquire_kafka("store_recovers").await else {
         return;
@@ -566,6 +578,9 @@ async fn a_store_that_fails_until_it_recovers_loses_nothing() {
 /// counted, the commit moves past them, and the loop keeps running.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_key_the_store_refuses_for_good_is_dropped_and_the_commit_moves_on() {
+    if common::in_own_process(module_path!(), scalo::test_name!()).await {
+        return;
+    }
     init_logs();
     let Some(kafka) = common::acquire_kafka("store_refuses").await else {
         return;
@@ -613,6 +628,9 @@ async fn a_key_the_store_refuses_for_good_is_dropped_and_the_commit_moves_on() {
 /// holds the batch the commit moves past it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_batch_the_dlq_refuses_ends_the_loop_and_the_restart_dead_letters_it() {
+    if common::in_own_process(module_path!(), scalo::test_name!()).await {
+        return;
+    }
     init_logs();
     let Some(kafka) = common::acquire_kafka("dlq_refuses").await else {
         return;
@@ -632,7 +650,7 @@ async fn a_batch_the_dlq_refuses_ends_the_loop_and_the_restart_dead_letters_it()
     let mut config = kafka_to(&kafka, &store, spool.path(), "events");
     // Past the 1024-byte object key limit, so every file's key is refused for good.
     config.archive.path_template = format!("{}/{{year}}", "k".repeat(1100));
-    dead_letter_to(&mut config, "refusing-dlq");
+    dead_letter_to(&mut config, &kafka.name("refusing-dlq"));
     let (manager, metrics) = metrics();
 
     kafka.produce("events", &records(0..20)).await;
@@ -668,7 +686,7 @@ async fn a_batch_the_dlq_refuses_ends_the_loop_and_the_restart_dead_letters_it()
     );
 
     // The restart, with a DLQ that takes the batch and the key still refused.
-    dead_letter_to(&mut config, "dlq");
+    dead_letter_to(&mut config, &kafka.name("dlq"));
     let second = archiver(&config, &metrics).await;
     let running = tokio::spawn({
         let second = Arc::clone(&second);
@@ -716,6 +734,9 @@ fn undeliverable_dead_letter() -> Vec<u8> {
 /// of restarting into the same refusal.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_refused_batch_drops_only_the_record_no_dlq_can_hold() {
+    if common::in_own_process(module_path!(), scalo::test_name!()).await {
+        return;
+    }
     init_logs();
     let Some(kafka) = common::acquire_kafka("dlq_never_holds").await else {
         return;
@@ -734,7 +755,7 @@ async fn a_refused_batch_drops_only_the_record_no_dlq_can_hold() {
     // Long enough that the small records wait for the oversize one, which
     // flushes the buffer as one batch.
     config.buffer.flush_age_secs = 10;
-    dead_letter_to(&mut config, "dlq");
+    dead_letter_to(&mut config, &kafka.name("dlq"));
     // No payload cap, which would cut the oversize record down to one the DLQ holds.
     config.dlq.max_payload_bytes = None;
     let (manager, metrics) = metrics();
@@ -768,7 +789,7 @@ async fn a_refused_batch_drops_only_the_record_no_dlq_can_hold() {
         "only the record too large on its own is dropped"
     );
     assert_eq!(counter(&manager, "messages_dlq_total"), 20);
-    assert_dead_letters_are(&kafka.read_all("dlq"), 0..20);
+    assert_dead_letters_are(&kafka.read_all("dlq"), &kafka.name("events"), 0..20);
     assert!(
         store.keys(BUCKET).await.is_empty(),
         "nothing reached the store"
@@ -781,6 +802,9 @@ async fn a_refused_batch_drops_only_the_record_no_dlq_can_hold() {
 /// follows -- a 13 MB record included.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_local_write_failure_holds_the_batch_until_the_disk_recovers() {
+    if common::in_own_process(module_path!(), scalo::test_name!()).await {
+        return;
+    }
     init_logs();
     let Some(kafka) = common::acquire_kafka("local_failure_holds").await else {
         return;
@@ -795,7 +819,7 @@ async fn a_local_write_failure_holds_the_batch_until_the_disk_recovers() {
     let spool = tempfile::TempDir::new().expect("spool");
     let mut config = kafka_to(&kafka, &store, spool.path(), "events");
     config.archive.roll_interval_secs = Some(2);
-    dead_letter_to(&mut config, "dlq");
+    dead_letter_to(&mut config, &kafka.name("dlq"));
     let (manager, metrics) = metrics();
 
     kafka.produce("events", &records(0..20)).await;
@@ -922,6 +946,9 @@ fn unblock_archive(dir: &Path) {
 /// dropped, and every record is archived once the disk recovers.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_local_write_failure_on_the_direct_transport_holds_until_the_disk_recovers() {
+    if common::in_own_process(module_path!(), scalo::test_name!()).await {
+        return;
+    }
     init_logs();
     let dir = tempfile::TempDir::new().expect("temp dir");
     let config = direct_to_file(dir.path());
@@ -965,6 +992,9 @@ async fn a_local_write_failure_on_the_direct_transport_holds_until_the_disk_reco
 /// gauges count the records waiting, and the rate falls back to zero.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_gauges_follow_between_batches() {
+    if common::in_own_process(module_path!(), scalo::test_name!()).await {
+        return;
+    }
     init_logs();
     let dir = tempfile::TempDir::new().expect("temp dir");
     let mut config = direct_to_file(dir.path());
@@ -992,6 +1022,9 @@ async fn the_gauges_follow_between_batches() {
 /// reason rather than lost without a trace.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_write_still_failing_at_shutdown_on_the_direct_transport_is_counted_dropped() {
+    if common::in_own_process(module_path!(), scalo::test_name!()).await {
+        return;
+    }
     init_logs();
     let dir = tempfile::TempDir::new().expect("temp dir");
     let config = direct_to_file(dir.path());
@@ -1023,6 +1056,9 @@ async fn a_write_still_failing_at_shutdown_on_the_direct_transport_is_counted_dr
 /// give up on a write that keeps failing by itself, or the process never exits.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_drain_with_no_shutdown_signal_still_gives_up_on_a_failing_write() {
+    if common::in_own_process(module_path!(), scalo::test_name!()).await {
+        return;
+    }
     init_logs();
     let dir = tempfile::TempDir::new().expect("temp dir");
     let config = direct_to_file(dir.path());
@@ -1098,6 +1134,9 @@ fn archived_files(dir: &Path) -> Vec<std::path::PathBuf> {
 /// `_source` and then its `_org_id`, with no topic folder above them.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_keyless_pushed_record_lands_under_its_source_and_org_by_default() {
+    if common::in_own_process(module_path!(), scalo::test_name!()).await {
+        return;
+    }
     init_logs();
     let dir = tempfile::TempDir::new().expect("temp dir");
     let mut config = Config {
@@ -1166,6 +1205,9 @@ async fn a_keyless_pushed_record_lands_under_its_source_and_org_by_default() {
 /// and the commit moves past them once the DLQ confirms them.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_file_the_store_refuses_at_upload_dead_letters_every_record() {
+    if common::in_own_process(module_path!(), scalo::test_name!()).await {
+        return;
+    }
     init_logs();
     let Some(kafka) = common::acquire_kafka("upload_refused").await else {
         return;
@@ -1187,7 +1229,7 @@ async fn a_file_the_store_refuses_at_upload_dead_letters_every_record() {
     config.archive.path_template = format!("{REFUSED_SEGMENT}/{{year}}");
     // The file is read back through the codec it was written with.
     config.compression = Compression::new(Codec::Zstd);
-    dead_letter_to(&mut config, "dlq");
+    dead_letter_to(&mut config, &kafka.name("dlq"));
     let (manager, metrics) = metrics();
 
     kafka.produce("events", &records(0..20)).await;
@@ -1213,7 +1255,7 @@ async fn a_file_the_store_refuses_at_upload_dead_letters_every_record() {
     );
     assert_eq!(counter(&manager, "messages_dlq_total"), 20);
     assert_eq!(counter(&manager, "messages_archived_total"), 0);
-    assert_dead_letters_are(&kafka.read_all("dlq"), 0..20);
+    assert_dead_letters_are(&kafka.read_all("dlq"), &kafka.name("events"), 0..20);
     assert!(
         store.keys(BUCKET).await.is_empty(),
         "nothing reached the store"
@@ -1222,14 +1264,18 @@ async fn a_file_the_store_refuses_at_upload_dead_letters_every_record() {
 
 /// Assert the DLQ `entries` are one per record of `ids`, each intact and
 /// carrying the routed destination a batch carries, not the file path.
-fn assert_dead_letters_are(entries: &[Vec<u8>], ids_expected: std::ops::Range<u64>) {
+fn assert_dead_letters_are(
+    entries: &[Vec<u8>],
+    destination: &str,
+    ids_expected: std::ops::Range<u64>,
+) {
     let mut dead: Vec<(u64, Vec<u8>)> = entries
         .iter()
         .map(|bytes| {
             let entry: scalo::dlq::DlqEntry = serde_json::from_slice(bytes).expect("a DLQ entry");
             assert_eq!(
                 entry.destination.as_deref(),
-                Some("events"),
+                Some(destination),
                 "a dead letter names the routed destination"
             );
             let id = ids(&[String::from_utf8(entry.payload.clone()).expect("utf-8")])[0];
@@ -1252,6 +1298,9 @@ fn assert_dead_letters_are(entries: &[Vec<u8>], ids_expected: std::ops::Range<u6
 /// that fits, intact, and drops and counts only the one too large.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_file_refused_at_upload_drops_only_the_record_no_dlq_can_hold() {
+    if common::in_own_process(module_path!(), scalo::test_name!()).await {
+        return;
+    }
     init_logs();
     let Some(kafka) = common::acquire_kafka("upload_refused_oversize").await else {
         return;
@@ -1272,7 +1321,7 @@ async fn a_file_refused_at_upload_drops_only_the_record_no_dlq_can_hold() {
     config.archive.minio = Some(refusing.config(BUCKET));
     config.archive.path_template = format!("{REFUSED_SEGMENT}/{{year}}");
     config.compression = Compression::new(Codec::Zstd);
-    dead_letter_to(&mut config, "dlq");
+    dead_letter_to(&mut config, &kafka.name("dlq"));
     // No payload cap, which would cut the oversize record down to one the DLQ holds.
     config.dlq.max_payload_bytes = None;
     let (manager, metrics) = metrics();
@@ -1303,7 +1352,7 @@ async fn a_file_refused_at_upload_drops_only_the_record_no_dlq_can_hold() {
     );
     assert_eq!(counter(&manager, "messages_dlq_total"), 20);
     assert_eq!(counter(&manager, "messages_archived_total"), 0);
-    assert_dead_letters_are(&kafka.read_all("dlq"), 0..20);
+    assert_dead_letters_are(&kafka.read_all("dlq"), &kafka.name("events"), 0..20);
     assert!(
         store.keys(BUCKET).await.is_empty(),
         "nothing reached the store"
@@ -1315,6 +1364,9 @@ async fn a_file_refused_at_upload_drops_only_the_record_no_dlq_can_hold() {
 /// once the pressure clears.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_push_listener_refuses_pushes_while_the_governor_holds_intake() {
+    if common::in_own_process(module_path!(), scalo::test_name!()).await {
+        return;
+    }
     init_logs();
     let Some(store) = common::acquire_s3_store("push_under_pressure").await else {
         return;
@@ -1402,36 +1454,6 @@ const SIGXFSZ: i32 = 25;
 
 /// The error a write past `RLIMIT_FSIZE` fails with once `SIGXFSZ` is caught.
 const EFBIG: i32 = 27;
-
-/// Set on the child process [`in_child_process`] runs a test in.
-const CHILD_ENV: &str = "DFE_ARCHIVER_TEST_IN_CHILD";
-
-/// Run the test `name` of this module again in a child process of its own,
-/// so a process-wide file-size cap reaches no other test, under nextest or
-/// `cargo test` alike. `true` in the parent, once the child passed.
-async fn in_child_process(name: &str) -> bool {
-    if std::env::var_os(CHILD_ENV).is_some() {
-        return false;
-    }
-    let module = module_path!()
-        .split_once("::")
-        .map_or(module_path!(), |(_, rest)| rest);
-    let test = format!("{module}::{name}");
-    let output = tokio::process::Command::new(std::env::current_exe().expect("test binary"))
-        .args([test.as_str(), "--exact", "--nocapture", "--test-threads=1"])
-        .env(CHILD_ENV, "1")
-        .output()
-        .await
-        .expect("run the test in a child process");
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    print!("{stdout}");
-    eprint!("{}", String::from_utf8_lossy(&output.stderr));
-    assert!(
-        output.status.success() && stdout.contains("test result: ok. 1 passed"),
-        "{test} did not pass in its child process"
-    );
-    true
-}
 
 /// `prlimit` on this process with `args`, its output on success.
 fn prlimit(args: &[&str]) -> String {
@@ -1575,7 +1597,9 @@ async fn a_held_write_frees_its_own_disk(
 /// rolled file while it waits, because that upload is what frees the disk.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_write_waiting_for_disk_uploads_the_file_it_rolled() {
-    if in_child_process("a_write_waiting_for_disk_uploads_the_file_it_rolled").await {
+    // Held for the child, which caps its own file size.
+    let _store = common::acquire_s3_store("held_write_rolled").await;
+    if common::in_child_process(module_path!(), scalo::test_name!()).await {
         return;
     }
     a_held_write_frees_its_own_disk(
@@ -1590,7 +1614,9 @@ async fn a_write_waiting_for_disk_uploads_the_file_it_rolled() {
 /// still closes at its roll interval and uploads.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_write_waiting_for_disk_lets_an_aged_file_close_and_upload() {
-    if in_child_process("a_write_waiting_for_disk_lets_an_aged_file_close_and_upload").await {
+    // Held for the child, which caps its own file size.
+    let _store = common::acquire_s3_store("held_write_aged").await;
+    if common::in_child_process(module_path!(), scalo::test_name!()).await {
         return;
     }
     a_held_write_frees_its_own_disk(
@@ -1606,6 +1632,9 @@ async fn a_write_waiting_for_disk_lets_an_aged_file_close_and_upload() {
 /// quarantines the one it never completed, rather than deleting either.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_stopped_process_s_complete_file_is_uploaded_on_the_direct_transport() {
+    if common::in_own_process(module_path!(), scalo::test_name!()).await {
+        return;
+    }
     init_logs();
     let Some(store) = common::acquire_s3_store("staged_recovery").await else {
         return;
@@ -1705,6 +1734,9 @@ fn too_deep_records() -> Vec<Vec<u8>> {
 /// all of them and the loop keeps running.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_deeply_nested_record_is_dead_lettered_and_the_rest_are_archived() {
+    if common::in_own_process(module_path!(), scalo::test_name!()).await {
+        return;
+    }
     init_logs();
     let Some(kafka) = common::acquire_kafka("too_deep").await else {
         return;
@@ -1721,7 +1753,7 @@ async fn a_deeply_nested_record_is_dead_lettered_and_the_rest_are_archived() {
     // Expression routing is the mode that parses each record.
     config.routing.mode = "expression".to_string();
     config.archive.roll_interval_secs = Some(2);
-    dead_letter_to(&mut config, "dlq");
+    dead_letter_to(&mut config, &kafka.name("dlq"));
     let (manager, metrics) = metrics();
 
     let deep = too_deep_records();
@@ -1750,17 +1782,18 @@ async fn a_deeply_nested_record_is_dead_lettered_and_the_rest_are_archived() {
         (0..20).collect::<Vec<_>>(),
         "every record around the deep ones is archived, once"
     );
+    let events = kafka.name("events");
     let mut dead: Vec<Vec<u8>> = kafka
         .read_all("dlq")
         .iter()
         .map(|bytes| {
             let entry: scalo::dlq::DlqEntry = serde_json::from_slice(bytes).expect("a DLQ entry");
             assert_eq!(entry.reason, TOO_DEEP);
-            assert_eq!(entry.destination.as_deref(), Some("events"));
+            assert_eq!(entry.destination.as_deref(), Some(events.as_str()));
             let source = entry
                 .source
                 .expect("a dead letter names where it came from");
-            assert_eq!(source.topic.as_deref(), Some("events"));
+            assert_eq!(source.topic.as_deref(), Some(events.as_str()));
             entry.payload
         })
         .collect();
@@ -1777,6 +1810,9 @@ async fn a_deeply_nested_record_is_dead_lettered_and_the_rest_are_archived() {
 /// depth is dropped and counted, and the records around it are archived.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_deeply_nested_record_with_no_dlq_is_dropped_and_the_rest_are_archived() {
+    if common::in_own_process(module_path!(), scalo::test_name!()).await {
+        return;
+    }
     init_logs();
     let Some(store) = common::acquire_s3_store("too_deep_no_dlq").await else {
         return;

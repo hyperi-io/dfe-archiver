@@ -12,6 +12,10 @@ use bytes::Bytes;
 use dfe_archiver::archive::{ArchiveWriter, FlushStats};
 use dfe_archiver::io::Staging;
 use dfe_archiver::storage::Closed;
+use scalo::deployment::test_support::shared_service::{
+    self, OwnedContainer, Ready, ServiceSpec, SharedContainer, Suite,
+};
+use scalo::transport::kafka::test_support::{KAFKA_PORT, kafka_spec};
 use std::env;
 use std::net::ToSocketAddrs;
 use std::time::Duration;
@@ -89,30 +93,6 @@ pub fn require_service_in_ci(service: &str, reason: &str) {
     eprintln!("{service} unavailable, test will skip: {reason}");
 }
 
-/// Poll until `host_port` accepts a TCP connection, at 250ms cadence.
-///
-/// Every container fixture below needs this AFTER its readiness wait, because a
-/// log line is not a bound socket. Under load -- eight tests starting containers
-/// at once -- the message the wait strategy matches arrives while Docker's
-/// published port is still not accepting, and the first HTTP call fails with
-/// "error sending request". Measured: three of nineteen e2e tests failed that way
-/// at `--test-threads 8` and none at the default 2.
-///
-/// Tokio's connect walks every resolved address, so this is also immune to the
-/// IPv6-first problem [`tcp_reachable`] documents.
-async fn wait_for_port(host_port: &str, attempts: u32) -> Result<(), String> {
-    for _ in 0..attempts {
-        if tokio::net::TcpStream::connect(host_port).await.is_ok() {
-            return Ok(());
-        }
-        tokio::time::sleep(Duration::from_millis(250)).await;
-    }
-    Err(format!(
-        "nothing accepting TCP on {host_port} after {}s",
-        f64::from(attempts) * 0.25
-    ))
-}
-
 /// Is a Docker daemon reachable?
 fn docker_available() -> bool {
     std::process::Command::new("docker")
@@ -123,28 +103,15 @@ fn docker_available() -> bool {
         .is_ok_and(|s| s.success())
 }
 
-/// Fail when a container this suite starts for itself would not come up.
-///
-/// Stricter than [`require_service_in_ci`], and deliberately so. That one covers
-/// a service the suite does NOT own -- a developer without the dev stack up is a
-/// legitimate skip. A container the suite starts is different: if Docker is
-/// there, a failure to start it is OUR fault, so skipping hides a broken fixture
-/// behind a green run.
-///
-/// This is not hypothetical. A wait strategy pointed at stdout when
-/// fake-gcs-server logs to stderr made all five GCS tests time out at 60s and
-/// then report PASS. Sixty seconds of nothing, five times, green.
-///
-/// Only a genuinely absent Docker still skips.
-pub fn require_container_in_ci(service: &str, reason: &str) {
-    assert!(
-        !docker_available(),
-        "{service} would not start although Docker is running ({reason}). \
-         This suite owns that container, so a failure to start it is a fault \
-         here, not a missing dependency -- skipping would report green while \
-         testing nothing."
-    );
-    require_service_in_ci(service, reason);
+/// Whether a test can start `service`: without a Docker daemon it skips, and
+/// fails in CI. With one, a container that does not come up panics the test,
+/// so a broken fixture never passes as a skip.
+fn containers_available(service: &str) -> bool {
+    if docker_available() {
+        return true;
+    }
+    require_service_in_ci(service, "no Docker daemon answers");
+    false
 }
 
 /// Test backend mode.
@@ -276,9 +243,7 @@ fn minio_host_port() -> String {
 /// tear a shared container down from, so the honest options are "leak it" or
 /// "do not start it".
 ///
-/// Where a test genuinely needs a container of its own it starts one via
-/// testcontainers under [`container_name`], which is per-test, labelled, and
-/// removed on drop.
+/// The containers this suite starts for itself are the shared ones below.
 pub fn ensure_minio() -> bool {
     let host_port = minio_host_port();
     // 2s, and every resolved address: see `tcp_reachable`.
@@ -297,67 +262,104 @@ pub fn ensure_minio() -> bool {
 
 // -- Container naming and cleanup --------------------------------------
 //
-// Every container this suite starts carries a name saying which repo, which
-// suite and which service it is, so an operator reading `docker ps` can tell
-// what left it behind. testcontainers' default is random hex, untraceable the
-// moment one survives.
+// scalo's `shared_service` starts ONE container per service for the whole run,
+// `dfe-archiver-test-integration-<service>-r<run>`, removed once the test
+// runner exits. Tests keep apart on it with their own topics, consumer groups
+// and buckets, named by `scoped`.
 //
-// Naming is PER-TEST -- `dfe-archiver-test-integration-<test>-<service>` --
-// because nextest runs each test in its own PROCESS, so two tests calling the
-// same `acquire_*` start two containers whatever the name suggests. On one
-// shared name the first create wins and the rest fail with "name is already in
-// use", fall into their skip branch, and report green while testing nothing.
-// Random names already meant one container per test, so per-test naming costs
-// nothing; a shared name would be the regression.
+// A test that asserts what happens to its own container holds one alone, named
+// `dfe-archiver-test-integration-<test>-<service>`, removed when it drops.
 //
 // The dev-stack containers (`archiver-s3` and friends in
 // docker-compose.dev.yaml) are deliberately NOT renamed to this scheme. They
 // belong to the developer who ran `docker compose up` and are correctly named
 // for that -- see `ensure_minio`.
 //
-// Cleanup is belt AND braces, because Drop is not enough: normal completion and
-// a panic both unwind so Drop stops the container, but a SIGKILL, an abort or
-// Ctrl-C does not, and testcontainers 0.27 has no resource reaper. A
-// deterministic name makes that leak WORSE than a random one, because the leaked
-// container holds the name and every later run fails on it. `reap_stale` closes
-// that, so a leak costs the next run nothing.
-//
-// The label goes on as well, so a sweep can find these when the names are not
-// known:
+// The labels go on every container, so a sweep can find them when the names are
+// not known:
 //   docker rm -f $(docker ps -aq --filter label=io.hyperi.test.suite=dfe-archiver-integration)
 
 /// Label marking every container this suite starts, for bulk cleanup.
 pub const TEST_SUITE_LABEL: (&str, &str) = ("io.hyperi.test.suite", "dfe-archiver-integration");
 
-/// Labels for a container this suite starts: what it is, and whose run owns it.
-///
-/// The name says what and why; these say WHO, which is the question someone
-/// actually has on finding a leftover. `ps -p <owner-pid>` answers "is that run
-/// still going, or is this rubbish I can remove?".
-fn test_labels(service: &str) -> Vec<(String, String)> {
-    vec![
-        (
-            TEST_SUITE_LABEL.0.to_string(),
-            TEST_SUITE_LABEL.1.to_string(),
-        ),
-        (
-            "io.hyperi.test.repo".to_string(),
-            "dfe-archiver".to_string(),
-        ),
-        ("io.hyperi.test.service".to_string(), service.to_string()),
-        (
-            "io.hyperi.test.owner-pid".to_string(),
-            std::process::id().to_string(),
-        ),
-    ]
+/// What names and labels this suite's containers.
+pub const SUITE: Suite = Suite {
+    repo: "dfe-archiver",
+    manifest_dir: env!("CARGO_MANIFEST_DIR"),
+    tmp_dir: option_env!("CARGO_TARGET_TMPDIR"),
+};
+
+/// `text` as Docker, S3, Azure and Kafka all accept it in a name: lowercase,
+/// with every other character collapsed to `-`.
+fn slug(text: &str) -> String {
+    text.chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() {
+                c.to_ascii_lowercase()
+            } else {
+                '-'
+            }
+        })
+        .collect()
 }
 
-/// Container name for a backing service in this suite.
+/// `name` as `test`'s own on a container every test shares.
+fn scoped(name: &str, test: &str) -> String {
+    format!("{name}-{}", slug(test))
+}
+
+/// The run's one container for `spec`, started by the first test to ask.
+async fn shared(spec: ServiceSpec) -> SharedContainer {
+    require_pulled(&spec.image);
+    tokio::task::spawn_blocking(move || shared_service::acquire(&SUITE, &spec))
+        .await
+        .expect("acquire a shared container")
+}
+
+/// Set on the child process [`in_child_process`] runs a test in.
+const CHILD_ENV: &str = "DFE_ARCHIVER_TEST_IN_CHILD";
+
+/// Run the test `name` of `module` again in a child process of its own, for a
+/// test that changes process-wide state. `true` in the parent, once the child
+/// passed.
 ///
-/// Pass `Some(test)` -- the owning test -- for anything a test starts for
-/// itself, which is everything here. `None` is the form for a container started
-/// once for a whole test binary; nothing does that, and using it from several
-/// tests would make them collide on the name rather than share the container.
+/// A parent that takes a shared container does so before this call: a container
+/// lives as long as the process that started it.
+pub async fn in_child_process(module: &str, name: &str) -> bool {
+    if std::env::var_os(CHILD_ENV).is_some() {
+        return false;
+    }
+    let module = module.split_once("::").map_or(module, |(_, rest)| rest);
+    let test = format!("{module}::{name}");
+    let output = tokio::process::Command::new(std::env::current_exe().expect("test binary"))
+        .args([test.as_str(), "--exact", "--nocapture", "--test-threads=1"])
+        .env(CHILD_ENV, "1")
+        // Without it the child would start shared containers of its own.
+        .env("NEXTEST_RUN_ID", shared_service::run_id())
+        .output()
+        .await
+        .expect("run the test in a child process");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    print!("{stdout}");
+    eprint!("{}", String::from_utf8_lossy(&output.stderr));
+    assert!(
+        output.status.success() && stdout.contains("test result: ok. 1 passed"),
+        "{test} did not pass in its child process"
+    );
+    true
+}
+
+/// [`in_child_process`] under `cargo test`, for a test that reads the global
+/// metrics recorder or other state one process holds once. nextest already
+/// gives each test its own process.
+pub async fn in_own_process(module: &str, name: &str) -> bool {
+    std::env::var_os("NEXTEST").is_none() && in_child_process(module, name).await
+}
+
+/// Container name for a container one test holds alone.
+///
+/// Pass `Some(test)` -- the owning test. `None` is the form for a container
+/// started once for a whole test binary; nothing does that.
 ///
 /// Names are lowercased with non-alphanumerics collapsed to `-`, because Docker
 /// only accepts `[a-zA-Z0-9][a-zA-Z0-9_.-]*` and a Rust test path
@@ -365,17 +367,6 @@ fn test_labels(service: &str) -> Vec<(String, String)> {
 /// rejected at create time as what reads like a Docker fault.
 #[must_use]
 pub fn container_name(test: Option<&str>, service: &str) -> String {
-    let slug = |s: &str| {
-        s.chars()
-            .map(|c| {
-                if c.is_ascii_alphanumeric() {
-                    c.to_ascii_lowercase()
-                } else {
-                    '-'
-                }
-            })
-            .collect::<String>()
-    };
     match test {
         Some(t) => format!(
             "dfe-archiver-test-integration-{}-{}",
@@ -436,24 +427,105 @@ fn pin(name: &str) -> &'static str {
         .unwrap_or_else(|| panic!("scripts/pull-test-images.sh assigns no {name}"))
 }
 
-/// `name` at `tag`, which in CI must already be pulled: a pull inside a test spends its timeout.
-fn pinned_image(name: &str, tag: &str) -> testcontainers::GenericImage {
-    let reference = format!("{name}:{tag}");
-    if env::var_os("CI").is_some() && env::var_os("NEXTEST").is_some() && docker_available() {
+/// Fail in CI on an image the run did not pull first: a pull inside a test
+/// spends its timeout.
+fn require_pulled(image: &str) {
+    if env::var_os("CI").is_some() && env::var_os("NEXTEST").is_some() {
         let held = std::process::Command::new("docker")
-            .args(["image", "inspect", &reference])
+            .args(["image", "inspect", image])
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
             .status()
             .is_ok_and(|s| s.success());
         assert!(
             held,
-            "{reference} was not pulled before the run: nextest's pull-test-images \
+            "{image} was not pulled before the run: nextest's pull-test-images \
              setup script pulls every image a fixture starts, so add it to \
              scripts/pull-test-images.sh"
         );
     }
-    testcontainers::GenericImage::new(name, tag)
+}
+
+/// How long an emulator may take from create to ready, a pull included.
+const CONTAINER_STARTUP: Duration = Duration::from_secs(90);
+
+/// `LocalStack` serving S3, the suite's S3 store.
+fn localstack_spec() -> ServiceSpec {
+    ServiceSpec {
+        ports: vec![4566],
+        // S3 only. LocalStack starts every service it is asked for.
+        env: vec![("SERVICES".to_string(), "s3".to_string())],
+        ready: Ready::Log("Ready."),
+        ..ServiceSpec::new(
+            "localstack",
+            format!("localstack/localstack:{}", pin("LOCALSTACK_TAG")),
+            CONTAINER_STARTUP,
+        )
+    }
+}
+
+/// Azurite serving blobs alone.
+fn azurite_spec() -> ServiceSpec {
+    ServiceSpec {
+        ports: vec![10000],
+        // --blobHost 0.0.0.0 is required or Azurite binds 127.0.0.1 INSIDE the
+        // container, where the published port cannot reach it.
+        args: ["azurite-blob", "--blobHost", "0.0.0.0"]
+            .map(String::from)
+            .to_vec(),
+        ready: Ready::Log("Azurite Blob service successfully listens"),
+        ..ServiceSpec::new(
+            "azurite",
+            format!(
+                "mcr.microsoft.com/azure-storage/azurite:{}",
+                pin("AZURITE_TAG")
+            ),
+            CONTAINER_STARTUP,
+        )
+    }
+}
+
+/// fake-gcs-server, in memory over plain HTTP.
+fn fake_gcs_spec() -> ServiceSpec {
+    ServiceSpec {
+        ports: vec![4443],
+        // -backend memory keeps it disposable, and plain http avoids having to
+        // trust the emulator's self-signed certificate from a Rust client.
+        args: ["-scheme", "http", "-backend", "memory"]
+            .map(String::from)
+            .to_vec(),
+        ready: Ready::Log("server started at"),
+        ..ServiceSpec::new(
+            "fake-gcs",
+            format!("fsouza/fake-gcs-server:{}", pin("FAKE_GCS_TAG")),
+            CONTAINER_STARTUP,
+        )
+    }
+}
+
+/// scalo's single-node broker on the image this repo pins, taking the record
+/// size broker, topic and producer agree on in a deployment.
+fn kafka_service_spec() -> ServiceSpec {
+    let mut spec = kafka_spec(None);
+    spec.image = format!("apache/kafka:{}@{}", pin("KAFKA_TAG"), pin("KAFKA_DIGEST"));
+    spec.env.extend(
+        [
+            (
+                "KAFKA_MESSAGE_MAX_BYTES",
+                scalo::transport::kafka::MESSAGE_MAX_BYTES.to_string(),
+            ),
+            (
+                "KAFKA_SHARE_COORDINATOR_STATE_TOPIC_REPLICATION_FACTOR",
+                "1".to_string(),
+            ),
+            (
+                "KAFKA_SHARE_COORDINATOR_STATE_TOPIC_MIN_ISR",
+                "1".to_string(),
+            ),
+        ]
+        .map(|(key, value)| (key.to_string(), value)),
+    );
+    spec
 }
 
 // -- Azurite (Azure Blob emulator) -------------------------------------
@@ -465,104 +537,102 @@ const AZURITE_KEY: &str =
     "Eby8vdM02xNOcqFlqUwJPLlmEtlCDXJ1OUzFT50uSRZ6IFsuFq2UVErCz4I6tq/K1SZFPTOtr/KBHBeksoGMGw==";
 
 /// An Azure Blob target for a test: a live account if one is configured, else an
-/// Azurite this fixture owns. Dropping it stops and removes any container.
+/// Azurite, shared or this fixture's alone.
 pub struct AzureFixture {
     /// Config pointed at the target, ready for `ObjectStoreBackend::new_azure`.
     pub config: dfe_archiver::config::AzureConfig,
-    container: Option<testcontainers::ContainerAsync<testcontainers::GenericImage>>,
+    emulated: bool,
+    /// The Azurite this fixture alone holds, removed when it drops.
+    _alone: Option<OwnedContainer>,
 }
 
 impl AzureFixture {
-    /// Did this fixture start its own container? False when a live Azure account
-    /// is configured, in which case there is nothing for a cleanup test to check.
+    /// Is the target an Azurite this suite started? False when a live Azure
+    /// account is configured, in which case there is no container to check.
     #[must_use]
     pub fn manages_container(&self) -> bool {
-        self.container.is_some()
+        self.emulated
     }
 }
 
-/// An Azure Blob target for `test`, writing into blob container `container`.
-///
-/// A live account wins when `AZURE_STORAGE_ACCOUNT` names one that ANSWERS;
-/// otherwise an Azurite started for this test alone. Azurite is what makes the
-/// Azure backend testable with no Azure subscription: `new_azure` talks to it
-/// over the same `object_store` client it uses against Azure Blob.
+/// The live Azure account `AZURE_STORAGE_ACCOUNT` names, when it answers.
 ///
 /// The account is probed rather than taken on trust because a stale
 /// `AZURE_STORAGE_ACCOUNT` in a developer's `.env` would otherwise silently
 /// steer every Azure test away from the emulator and into a DNS failure. Presence of a variable is not evidence of a service.
+fn live_azure(container: &str) -> Option<AzureFixture> {
+    load_dotenv();
+    let account_name = env::var("AZURE_STORAGE_ACCOUNT").ok()?;
+    let host_port = format!("{account_name}.blob.core.windows.net:443");
+    if !tcp_reachable(&host_port, Duration::from_secs(3)) {
+        eprintln!("the account AZURE_STORAGE_ACCOUNT names does not answer -- using Azurite");
+        return None;
+    }
+    Some(AzureFixture {
+        config: dfe_archiver::config::AzureConfig {
+            account_name,
+            account_key: env::var("AZURE_STORAGE_KEY")
+                .ok()
+                .map(dfe_archiver::config::sensitive::SensitiveString::from),
+            sas_token: None,
+            container: env::var("AZURE_CONTAINER").unwrap_or_else(|_| container.to_string()),
+            use_emulator: false,
+            endpoint: None,
+        },
+        emulated: false,
+        _alone: None,
+    })
+}
+
+/// An Azure Blob target for `test`, writing into a blob container of its own
+/// named after `container`.
+///
+/// A live account wins when `AZURE_STORAGE_ACCOUNT` names one that ANSWERS;
+/// otherwise the run's shared Azurite. Azurite is what makes the Azure backend
+/// testable with no Azure subscription: `new_azure` talks to it over the same
+/// `object_store` client it uses against Azure Blob.
 ///
 /// Returns `None` when neither is available -- having failed the run in CI,
 /// where a skip would be a green job that tested nothing.
 pub async fn acquire_azure(test: &str, container: &str) -> Option<AzureFixture> {
-    use testcontainers::ImageExt;
-    use testcontainers::core::{IntoContainerPort, WaitFor};
-    use testcontainers::runners::AsyncRunner;
-
-    load_dotenv();
-    if let Ok(account_name) = env::var("AZURE_STORAGE_ACCOUNT") {
-        let host_port = format!("{account_name}.blob.core.windows.net:443");
-        if tcp_reachable(&host_port, Duration::from_secs(3)) {
-            return Some(AzureFixture {
-                config: dfe_archiver::config::AzureConfig {
-                    account_name,
-                    account_key: env::var("AZURE_STORAGE_KEY")
-                        .ok()
-                        .map(dfe_archiver::config::sensitive::SensitiveString::from),
-                    sas_token: None,
-                    container: env::var("AZURE_CONTAINER")
-                        .unwrap_or_else(|_| container.to_string()),
-                    use_emulator: false,
-                    endpoint: None,
-                },
-                container: None,
-            });
-        }
-        eprintln!(
-            "AZURE_STORAGE_ACCOUNT names {host_port}, which does not answer -- using Azurite"
-        );
+    if let Some(live) = live_azure(container) {
+        return Some(live);
     }
+    if !containers_available("Azurite") {
+        return None;
+    }
+    let azurite = shared(azurite_spec()).await;
+    Some(azurite_fixture(&azurite, &scoped(container, test), None).await)
+}
 
+/// [`acquire_azure`] on an Azurite `test` holds alone, named for it and removed
+/// when the fixture drops.
+pub async fn acquire_azure_alone(test: &str, container: &str) -> Option<AzureFixture> {
+    if let Some(live) = live_azure(container) {
+        return Some(live);
+    }
+    if !containers_available("Azurite") {
+        return None;
+    }
     let name = container_name(Some(test), "azurite");
     // This name belongs to this test alone, so anything holding it is a leak.
     reap_stale(&name);
+    let spec = azurite_spec();
+    require_pulled(&spec.image);
+    let owned =
+        tokio::task::spawn_blocking(move || shared_service::start_alone(&SUITE, &spec, &name))
+            .await
+            .expect("start an Azurite of this test's own");
+    let azurite = owned.container.clone();
+    Some(azurite_fixture(&azurite, container, Some(owned)).await)
+}
 
-    let tag = pin("AZURITE_TAG");
-    let image = pinned_image("mcr.microsoft.com/azure-storage/azurite", tag)
-        .with_exposed_port(10000u16.tcp())
-        .with_wait_for(WaitFor::message_on_stdout(
-            "Azurite Blob service successfully listens",
-        ))
-        // Blob only: the queue and table services are not used and each one
-        // costs another port and another readiness line to wait on.
-        // --blobHost 0.0.0.0 is required or Azurite binds 127.0.0.1 INSIDE the
-        // container, where the published port cannot reach it.
-        .with_cmd(["azurite-blob", "--blobHost", "0.0.0.0"])
-        .with_container_name(&name)
-        .with_labels(test_labels("azurite"));
-
-    let started = match image.start().await {
-        Ok(c) => c,
-        Err(e) => {
-            require_container_in_ci("Azurite", &format!("container start failed: {e}"));
-            return None;
-        }
-    };
-    let host = match started.get_host().await {
-        Ok(h) => h,
-        Err(e) => {
-            require_container_in_ci("Azurite", &format!("get_host: {e}"));
-            return None;
-        }
-    };
-    let port = match started.get_host_port_ipv4(10000u16).await {
-        Ok(p) => p,
-        Err(e) => {
-            require_container_in_ci("Azurite", &format!("get_host_port: {e}"));
-            return None;
-        }
-    };
-
+/// A fixture on the Azurite `azurite`, with blob container `container` created.
+async fn azurite_fixture(
+    azurite: &SharedContainer,
+    container: &str,
+    alone: Option<OwnedContainer>,
+) -> AzureFixture {
     // Azurite serves the legacy emulator URL layout, account name in the path:
     // http://host:port/devstoreaccount1/<container>/<blob>. Baking the account
     // into the endpoint is what makes object_store's non-emulator code path
@@ -575,18 +645,13 @@ pub async fn acquire_azure(test: &str, container: &str) -> Option<AzureFixture> 
     // `with_endpoint`, so it cannot address a random published port without
     // mutating process env -- unsound under `cargo test`, where tests share a
     // process.
-    let endpoint = format!("http://{host}:{port}/{AZURITE_ACCOUNT}");
+    let endpoint = format!("http://{}/{AZURITE_ACCOUNT}", azurite.addr(10000));
 
-    if let Err(e) = wait_for_port(&format!("{host}:{port}"), 120).await {
-        require_container_in_ci("Azurite", &e);
-        return None;
-    }
-    if let Err(e) = create_blob_container(&endpoint, container).await {
-        require_container_in_ci("Azurite", &format!("could not create blob container: {e}"));
-        return None;
-    }
+    create_blob_container(&endpoint, container)
+        .await
+        .unwrap_or_else(|e| panic!("could not create blob container: {e}"));
 
-    Some(AzureFixture {
+    AzureFixture {
         config: dfe_archiver::config::AzureConfig {
             account_name: AZURITE_ACCOUNT.to_string(),
             account_key: Some(dfe_archiver::config::sensitive::SensitiveString::from(
@@ -597,8 +662,9 @@ pub async fn acquire_azure(test: &str, container: &str) -> Option<AzureFixture> 
             use_emulator: false,
             endpoint: Some(endpoint),
         },
-        container: Some(started),
-    })
+        emulated: true,
+        _alone: alone,
+    }
 }
 
 /// The API version every signed request below declares.
@@ -735,39 +801,36 @@ pub async fn azurite_blob_len(
 
 // -- LocalStack (AWS S3 emulator) --------------------------------------
 
-/// An S3 target for a test: a live bucket if one is configured, else a
-/// `LocalStack` this fixture owns.
+/// An S3 target for a test: a live bucket if one is configured, else the run's
+/// shared `LocalStack`.
 pub struct S3Fixture {
     /// Config pointed at the target, ready for `ObjectStoreBackend::new_s3`.
     pub config: dfe_archiver::config::S3Config,
-    container: Option<testcontainers::ContainerAsync<testcontainers::GenericImage>>,
+    emulated: bool,
 }
 
 impl S3Fixture {
-    /// Did this fixture start its own container?
+    /// Is the target the emulator this suite started?
     #[must_use]
     pub fn manages_container(&self) -> bool {
-        self.container.is_some()
+        self.emulated
     }
 }
 
-/// An S3 target for `test`, writing into `bucket`.
+/// An S3 target for `test`, writing into a bucket of its own named after
+/// `bucket`.
 ///
 /// Live first, but only when `DFE_ARCHIVER_S3_BUCKET` comes with credentials -- a bucket name
 /// on its own is not evidence of access, and the repo's `.env` sets one with no
 /// keys, which is exactly the case that has to fall through to the emulator.
 ///
 /// `LocalStack` rather than the dev-stack `MinIO` because the rest of the fleet
-/// already standardises on it (dfe-fetcher, dfe-receiver) and because a
-/// per-test container cleans itself up, which a shared compose service cannot.
+/// already standardises on it (dfe-fetcher, dfe-receiver) and because the run
+/// removes its own container, which a shared compose service cannot.
 /// `MinIO` keeps its own tests: `new_minio` is a separate code path.
 ///
 /// Returns `None` when neither is available -- having failed the run in CI.
 pub async fn acquire_s3(test: &str, bucket: &str) -> Option<S3Fixture> {
-    use testcontainers::ImageExt;
-    use testcontainers::core::{IntoContainerPort, WaitFor};
-    use testcontainers::runners::AsyncRunner;
-
     load_dotenv();
     if let Ok(live_bucket) = env::var("DFE_ARCHIVER_S3_BUCKET") {
         let key_id = env::var("DFE_ARCHIVER_S3_ACCESS_KEY_ID").ok();
@@ -786,7 +849,7 @@ pub async fn acquire_s3(test: &str, bucket: &str) -> Option<S3Fixture> {
                     allow_http: env::var("DFE_ARCHIVER_S3_ALLOW_HTTP")
                         .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true")),
                 },
-                container: None,
+                emulated: false,
             });
         }
         eprintln!(
@@ -794,58 +857,18 @@ pub async fn acquire_s3(test: &str, bucket: &str) -> Option<S3Fixture> {
         );
     }
 
-    let name = container_name(Some(test), "localstack");
-    // This name belongs to this test alone, so anything holding it is a leak.
-    reap_stale(&name);
-
-    let image = pinned_image("localstack/localstack", pin("LOCALSTACK_TAG"))
-        .with_exposed_port(4566u16.tcp())
-        .with_wait_for(WaitFor::message_on_stdout("Ready."))
-        // S3 only. LocalStack starts every service it is asked for, and the rest
-        // are dead weight in a storage test's startup time.
-        .with_env_var("SERVICES", "s3")
-        .with_container_name(&name)
-        .with_labels(test_labels("localstack"));
-
-    let started = match image.start().await {
-        Ok(c) => c,
-        Err(e) => {
-            require_container_in_ci("LocalStack", &format!("container start failed: {e}"));
-            return None;
-        }
-    };
-    let host = match started.get_host().await {
-        Ok(h) => h,
-        Err(e) => {
-            require_container_in_ci("LocalStack", &format!("get_host: {e}"));
-            return None;
-        }
-    };
-    let port = match started.get_host_port_ipv4(4566u16).await {
-        Ok(p) => p,
-        Err(e) => {
-            require_container_in_ci("LocalStack", &format!("get_host_port: {e}"));
-            return None;
-        }
-    };
-    let endpoint = format!("http://{host}:{port}");
-
-    if let Err(e) = wait_for_port(&format!("{host}:{port}"), 120).await {
-        require_container_in_ci("LocalStack", &e);
+    if !containers_available("LocalStack") {
         return None;
     }
-    if let Err(e) = wait_for_localstack_s3(&endpoint).await {
-        require_container_in_ci("LocalStack", &e);
-        return None;
-    }
-    if let Err(e) = create_s3_bucket(&endpoint, bucket).await {
-        require_container_in_ci("LocalStack", &e);
-        return None;
-    }
+    let endpoint = localstack_endpoint().await;
+    let bucket = scoped(bucket, test);
+    create_s3_bucket(&endpoint, &bucket)
+        .await
+        .unwrap_or_else(|e| panic!("{e}"));
 
     Some(S3Fixture {
         config: dfe_archiver::config::S3Config {
-            bucket: bucket.to_string(),
+            bucket,
             // object_store requires a region even where the server ignores it.
             region: Some("us-east-1".to_string()),
             access_key_id: Some("test".to_string()),
@@ -857,8 +880,18 @@ pub async fn acquire_s3(test: &str, bucket: &str) -> Option<S3Fixture> {
             // means the test exercises `S3Config.allow_http` doing its job.
             allow_http: true,
         },
-        container: Some(started),
+        emulated: true,
     })
+}
+
+/// The shared `LocalStack`'s endpoint, once its S3 answers.
+async fn localstack_endpoint() -> String {
+    let localstack = shared(localstack_spec()).await;
+    let endpoint = format!("http://{}", localstack.addr(4566));
+    wait_for_localstack_s3(&endpoint)
+        .await
+        .unwrap_or_else(|e| panic!("LocalStack: {e}"));
+    endpoint
 }
 
 /// Wait until `LocalStack`'s S3 is actually serving.
@@ -954,19 +987,19 @@ pub async fn localstack_object_len(
 
 // -- fake-gcs-server (Google Cloud Storage emulator) -------------------
 
-/// A GCS target for a test: a live bucket if credentials are configured, else a
-/// fake-gcs-server this fixture owns.
+/// A GCS target for a test: a live bucket if credentials are configured, else
+/// the run's shared fake-gcs-server.
 pub struct GcsFixture {
     /// Config pointed at the target, ready for `ObjectStoreBackend::new_gcs`.
     pub config: dfe_archiver::config::GcsConfig,
-    container: Option<testcontainers::ContainerAsync<testcontainers::GenericImage>>,
+    emulated: bool,
 }
 
 impl GcsFixture {
-    /// Did this fixture start its own container?
+    /// Is the target the emulator this suite started?
     #[must_use]
     pub fn manages_container(&self) -> bool {
-        self.container.is_some()
+        self.emulated
     }
 
     /// Can this target serve the archiver's WRITE path?
@@ -979,7 +1012,7 @@ impl GcsFixture {
     /// credential test with no credentials should be loud.
     #[must_use]
     pub fn can_write(&self) -> bool {
-        if self.container.is_none() {
+        if !self.emulated {
             return true;
         }
         require_service_in_ci(
@@ -993,7 +1026,8 @@ impl GcsFixture {
     }
 }
 
-/// A GCS target for `test`, writing into `bucket`.
+/// A GCS target for `test`, writing into a bucket of its own named after
+/// `bucket`.
 ///
 /// Live first, but only when `GCS_BUCKET` comes with a credential that actually
 /// exists -- `storage.googleapis.com` always resolves, so unlike Azure there is
@@ -1003,10 +1037,6 @@ impl GcsFixture {
 ///
 /// Returns `None` when neither is available -- having failed the run in CI.
 pub async fn acquire_gcs(test: &str, bucket: &str) -> Option<GcsFixture> {
-    use testcontainers::ImageExt;
-    use testcontainers::core::{IntoContainerPort, WaitFor};
-    use testcontainers::runners::AsyncRunner;
-
     load_dotenv();
     if let Ok(live_bucket) = env::var("GCS_BUCKET") {
         let inline_key = env::var("GCS_SERVICE_ACCOUNT_KEY").ok();
@@ -1022,62 +1052,25 @@ pub async fn acquire_gcs(test: &str, bucket: &str) -> Option<GcsFixture> {
                         .map(dfe_archiver::config::sensitive::SensitiveString::from),
                     credentials_path: key_path,
                 },
-                container: None,
+                emulated: false,
             });
         }
         eprintln!("GCS_BUCKET is set but no usable credential is -- using fake-gcs-server instead");
     }
 
-    let name = container_name(Some(test), "fake-gcs");
-    // This name belongs to this test alone, so anything holding it is a leak.
-    reap_stale(&name);
-
-    let image = pinned_image("fsouza/fake-gcs-server", pin("FAKE_GCS_TAG"))
-        .with_exposed_port(4443u16.tcp())
-        // STDERR: fake-gcs-server's slog default writes there and stdout stays
-        // empty, so waiting on stdout never matches and every test times out.
-        .with_wait_for(WaitFor::message_on_stderr("server started at"))
-        // -backend memory keeps it disposable, and plain http avoids having to
-        // trust the emulator's self-signed certificate from a Rust client.
-        .with_cmd(["-scheme", "http", "-backend", "memory"])
-        .with_container_name(&name)
-        .with_labels(test_labels("fake-gcs"));
-
-    let started = match image.start().await {
-        Ok(c) => c,
-        Err(e) => {
-            require_container_in_ci("fake-gcs-server", &format!("container start failed: {e}"));
-            return None;
-        }
-    };
-    let host = match started.get_host().await {
-        Ok(h) => h,
-        Err(e) => {
-            require_container_in_ci("fake-gcs-server", &format!("get_host: {e}"));
-            return None;
-        }
-    };
-    let port = match started.get_host_port_ipv4(4443u16).await {
-        Ok(p) => p,
-        Err(e) => {
-            require_container_in_ci("fake-gcs-server", &format!("get_host_port: {e}"));
-            return None;
-        }
-    };
-    let base_url = format!("http://{host}:{port}");
-
-    if let Err(e) = wait_for_port(&format!("{host}:{port}"), 120).await {
-        require_container_in_ci("fake-gcs-server", &e);
+    if !containers_available("fake-gcs-server") {
         return None;
     }
-    if let Err(e) = fake_gcs_setup(&base_url, bucket).await {
-        require_container_in_ci("fake-gcs-server", &e);
-        return None;
-    }
+    let fake_gcs = shared(fake_gcs_spec()).await;
+    let base_url = format!("http://{}", fake_gcs.addr(4443));
+    let bucket = scoped(bucket, test);
+    fake_gcs_setup(&base_url, &bucket)
+        .await
+        .unwrap_or_else(|e| panic!("fake-gcs-server: {e}"));
 
     Some(GcsFixture {
         config: dfe_archiver::config::GcsConfig {
-            bucket: bucket.to_string(),
+            bucket,
             // object_store reads `gcs_base_url` and `disable_oauth` out of the
             // service-account JSON, and that is the ONLY way to redirect its GCS
             // client -- `GcsConfig` has no endpoint field and the builder's
@@ -1091,7 +1084,7 @@ pub async fn acquire_gcs(test: &str, bucket: &str) -> Option<GcsFixture> {
             )),
             credentials_path: None,
         },
-        container: Some(started),
+        emulated: true,
     })
 }
 
@@ -1105,9 +1098,10 @@ pub async fn acquire_gcs(test: &str, bucket: &str) -> Option<GcsFixture> {
 /// than "the emulator is not listening on that route". Verified by hand: 404
 /// before the call, 200 after it.
 ///
-/// It cannot be passed as a flag at start time because testcontainers only
-/// assigns the published port afterwards, hence the runtime config endpoint.
-/// `externalUrl` goes with it so any URL the emulator hands back is reachable.
+/// It cannot be passed as a flag at start time because Docker assigns the
+/// published port afterwards, hence the runtime config endpoint. `externalUrl`
+/// goes with it so any URL the emulator hands back is reachable. Every test on
+/// the shared server sends the same two values.
 ///
 /// No call here needs credentials: the emulator has no auth.
 async fn fake_gcs_setup(base_url: &str, bucket: &str) -> Result<(), String> {
@@ -1268,11 +1262,11 @@ fn claim_port(port: u16) -> Option<std::fs::File> {
 /// A host port below 10240, where this host's ephemeral range starts, that
 /// nothing listens on right now and no other test process on this host picked.
 ///
-/// Docker publishes a random mapping from the ephemeral range, so a container
-/// these tests start is mapped to a fixed port from here instead. The bind probe
-/// alone races a second process between the probe and Docker's bind, so the
+/// Docker publishes its random mappings from the ephemeral range, so a listener
+/// a test opens takes a fixed port from here instead. The bind probe alone
+/// races a second process between the probe and the listener's bind, so the
 /// port is locked first and the lock is held until this process exits. `taken`
-/// skips ports an earlier attempt found Docker could not bind.
+/// skips ports an earlier attempt could not bind.
 pub fn free_low_port(taken: &[u16]) -> u16 {
     let offset = u16::try_from(std::process::id() % u32::from(LOW_PORT_SPAN)).unwrap_or(0);
     let (port, lock) = (0..LOW_PORT_SPAN)
@@ -1292,35 +1286,29 @@ pub fn free_low_port(taken: &[u16]) -> u16 {
     port
 }
 
-/// How long a container these tests start may take to report it is up.
-const CONTAINER_STARTUP: Duration = Duration::from_secs(40);
-
-/// Whether a fresh container can clear a failed start: the fixed host port was
-/// taken between the probe and the bind, or the process exited before it
-/// reported ready, as the Kafka native image does when it segfaults on start.
-fn worth_a_retry(error: &str) -> bool {
-    error.contains("port is already allocated")
-        || error.contains("address already in use")
-        || error.contains("End of stream reached before finding message")
-}
-
-// -- S3-compatible store (LocalStack), owned per test --
+// -- S3-compatible store: the shared LocalStack --
 
 /// Credentials the store is addressed with. `LocalStack` accepts any pair.
 const S3_STORE_USER: &str = "test";
 const S3_STORE_PASSWORD: &str = "test";
 
-/// An S3-compatible store this test owns, `LocalStack` mapped to a port below
-/// 10240. The archiver reaches it through its `minio://` destination, the S3
-/// client for an endpoint of the operator's choosing. Dropping it stops and
-/// removes the container.
+/// This test's view of the run's shared `LocalStack`. The archiver reaches it
+/// through its `minio://` destination, the S3 client for an endpoint of the
+/// operator's choosing. Every method takes a bucket by its short name and uses
+/// this test's own bucket of that name.
 pub struct S3StoreFixture {
     /// `http://127.0.0.1:<port>`.
     pub endpoint: String,
-    _container: testcontainers::ContainerAsync<testcontainers::GenericImage>,
+    test: String,
 }
 
 impl S3StoreFixture {
+    /// This test's bucket called `bucket`, for a destination URL.
+    #[must_use]
+    pub fn name(&self, bucket: &str) -> String {
+        scoped(bucket, &self.test)
+    }
+
     /// The archiver's `minio` section for `bucket` on this store.
     #[must_use]
     pub fn config(&self, bucket: &str) -> dfe_archiver::config::MinioConfig {
@@ -1330,7 +1318,7 @@ impl S3StoreFixture {
             secret_key: dfe_archiver::config::sensitive::SensitiveString::from(
                 S3_STORE_PASSWORD.to_string(),
             ),
-            bucket: bucket.to_string(),
+            bucket: self.name(bucket),
             use_ssl: false,
         }
     }
@@ -1357,6 +1345,7 @@ impl S3StoreFixture {
 
     /// Create `bucket`.
     pub async fn create_bucket(&self, bucket: &str) {
+        let bucket = &self.name(bucket);
         self.s3()
             .create_bucket()
             .bucket(bucket)
@@ -1367,6 +1356,7 @@ impl S3StoreFixture {
 
     /// Every object key in `bucket`.
     pub async fn keys(&self, bucket: &str) -> Vec<String> {
+        let bucket = &self.name(bucket);
         let listed = self
             .s3()
             .list_objects_v2()
@@ -1383,6 +1373,7 @@ impl S3StoreFixture {
 
     /// The bytes of `key` in `bucket`.
     pub async fn read(&self, bucket: &str, key: &str) -> Vec<u8> {
+        let bucket = &self.name(bucket);
         self.s3()
             .get_object()
             .bucket(bucket)
@@ -1415,6 +1406,7 @@ impl S3StoreFixture {
 
     /// Multipart uploads started in `bucket` and not yet completed.
     pub async fn open_uploads(&self, bucket: &str) -> usize {
+        let bucket = &self.name(bucket);
         self.s3()
             .list_multipart_uploads()
             .bucket(bucket)
@@ -1446,7 +1438,11 @@ impl S3StoreFixture {
                 connections.spawn(relay_requests(socket, upstream.clone(), refused.clone()));
             }
         });
-        RefusingProxy { endpoint, task }
+        RefusingProxy {
+            endpoint,
+            test: self.test.clone(),
+            task,
+        }
     }
 }
 
@@ -1458,6 +1454,7 @@ const KEY_REFUSAL: &str = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Error><C
 pub struct RefusingProxy {
     /// `http://127.0.0.1:<port>`.
     pub endpoint: String,
+    test: String,
     task: tokio::task::JoinHandle<()>,
 }
 
@@ -1471,7 +1468,7 @@ impl RefusingProxy {
             secret_key: dfe_archiver::config::sensitive::SensitiveString::from(
                 S3_STORE_PASSWORD.to_string(),
             ),
-            bucket: bucket.to_string(),
+            bucket: scoped(bucket, &self.test),
             use_ssl: false,
         }
     }
@@ -1616,71 +1613,37 @@ async fn forward(
     Ok(answer)
 }
 
-/// Start an S3-compatible store for `test` on a fixed port below 10240.
+/// `test`'s view of the shared `LocalStack`.
 ///
 /// Returns `None` only when Docker is absent, having failed the run in CI.
 pub async fn acquire_s3_store(test: &str) -> Option<S3StoreFixture> {
-    use testcontainers::ImageExt;
-    use testcontainers::core::{IntoContainerPort, WaitFor};
-    use testcontainers::runners::AsyncRunner;
-
-    let name = container_name(Some(test), "localstack");
-    let mut taken = Vec::new();
-    let mut last_error = String::new();
-    for _ in 0..3 {
-        reap_stale(&name);
-        let port = free_low_port(&taken);
-        let image = pinned_image("localstack/localstack", pin("LOCALSTACK_TAG"))
-            .with_exposed_port(4566u16.tcp())
-            .with_wait_for(WaitFor::message_on_stdout("Ready."))
-            .with_env_var("SERVICES", "s3")
-            .with_mapped_port(port, 4566u16.tcp())
-            .with_container_name(&name)
-            .with_labels(test_labels("localstack"))
-            .with_startup_timeout(CONTAINER_STARTUP);
-        match image.start().await {
-            Ok(container) => {
-                let endpoint = format!("http://127.0.0.1:{port}");
-                if let Err(e) = wait_for_port(&format!("127.0.0.1:{port}"), 120).await {
-                    require_container_in_ci("LocalStack", &e);
-                    return None;
-                }
-                if let Err(e) = wait_for_localstack_s3(&endpoint).await {
-                    require_container_in_ci("LocalStack", &e);
-                    return None;
-                }
-                return Some(S3StoreFixture {
-                    endpoint,
-                    _container: container,
-                });
-            }
-            Err(e) => {
-                last_error = format!("container start on port {port} failed: {e}");
-                if !worth_a_retry(&last_error) {
-                    break;
-                }
-                taken.push(port);
-            }
-        }
+    if !containers_available("LocalStack") {
+        return None;
     }
-    require_container_in_ci("LocalStack", &last_error);
-    None
+    Some(S3StoreFixture {
+        endpoint: localstack_endpoint().await,
+        test: test.to_string(),
+    })
 }
 
-// -- Kafka, owned per test --
+// -- Kafka: the shared broker --
 
-/// A JVM broker takes 5-12 s to become ready, longer on a busy runner, so 40 s is too tight.
-const KAFKA_STARTUP: Duration = Duration::from_secs(180);
-
-/// A single-node `KRaft` broker this test owns, advertised on a fixed port below
-/// 10240. Dropping it stops and removes the container.
+/// This test's view of the run's shared `KRaft` broker. Every method takes a
+/// topic or group by its short name and uses this test's own one of that name.
 pub struct KafkaFixture {
     /// `127.0.0.1:<port>`.
     pub bootstrap: String,
-    _container: testcontainers::ContainerAsync<testcontainers::GenericImage>,
+    test: String,
+    _broker: SharedContainer,
 }
 
 impl KafkaFixture {
+    /// This test's topic or group called `name`, for an archiver's config.
+    #[must_use]
+    pub fn name(&self, name: &str) -> String {
+        scoped(name, &self.test)
+    }
+
     fn client(&self) -> rdkafka::config::ClientConfig {
         let mut config = rdkafka::config::ClientConfig::new();
         config.set("bootstrap.servers", &self.bootstrap);
@@ -1692,6 +1655,7 @@ impl KafkaFixture {
         use rdkafka::admin::{AdminClient, AdminOptions, NewTopic, TopicReplication};
         use rdkafka::client::DefaultClientContext;
 
+        let topic = &self.name(topic);
         let admin: AdminClient<DefaultClientContext> =
             self.client().create().expect("kafka admin client");
         let mut spec = NewTopic::new(topic, 1, TopicReplication::Fixed(1));
@@ -1712,6 +1676,7 @@ impl KafkaFixture {
         use rdkafka::admin::{AdminClient, AdminOptions};
         use rdkafka::client::DefaultClientContext;
 
+        let topic = &self.name(topic);
         let admin: AdminClient<DefaultClientContext> =
             self.client().create().expect("kafka admin client");
         for result in admin
@@ -1727,6 +1692,7 @@ impl KafkaFixture {
     pub async fn produce(&self, topic: &str, payloads: &[Vec<u8>]) {
         use rdkafka::producer::{FutureProducer, FutureRecord};
 
+        let topic = &self.name(topic);
         let producer: FutureProducer = self
             .client()
             .set("message.timeout.ms", "30000")
@@ -1751,9 +1717,10 @@ impl KafkaFixture {
     pub fn records_in(&self, topic: &str) -> i64 {
         use rdkafka::consumer::{BaseConsumer, Consumer};
 
+        let topic = &self.name(topic);
         let consumer: BaseConsumer = self
             .client()
-            .set("group.id", "watermark-probe")
+            .set("group.id", self.name("watermark-probe"))
             .create()
             .expect("kafka consumer");
         let (_, high) = consumer
@@ -1769,9 +1736,10 @@ impl KafkaFixture {
         use rdkafka::topic_partition_list::{Offset, TopicPartitionList};
 
         let end = self.records_in(topic);
+        let topic = &self.name(topic);
         let consumer: BaseConsumer = self
             .client()
-            .set("group.id", "read-all-probe")
+            .set("group.id", self.name("read-all-probe"))
             .set("enable.auto.commit", "false")
             .set(
                 "fetch.message.max.bytes",
@@ -1806,6 +1774,7 @@ impl KafkaFixture {
         use rdkafka::topic_partition_list::{Offset, TopicPartitionList};
         use rdkafka::types::RDKafkaErrorCode;
 
+        let (group, topic) = (&self.name(group), &self.name(topic));
         let consumer: BaseConsumer = self
             .client()
             .set("group.id", group)
@@ -1849,83 +1818,19 @@ impl KafkaFixture {
     }
 }
 
-/// Start a single-node Kafka for `test` on a fixed port below 10240.
+/// `test`'s view of the shared Kafka broker.
 ///
 /// Returns `None` only when Docker is absent, having failed the run in CI.
 pub async fn acquire_kafka(test: &str) -> Option<KafkaFixture> {
-    use testcontainers::ImageExt;
-    use testcontainers::core::{IntoContainerPort, WaitFor};
-    use testcontainers::runners::AsyncRunner;
-
-    let name = container_name(Some(test), "kafka");
-    let image_tag = format!("{}@{}", pin("KAFKA_TAG"), pin("KAFKA_DIGEST"));
-    let mut taken = Vec::new();
-    let mut last_error = String::new();
-    for _ in 0..3 {
-        reap_stale(&name);
-        let port = free_low_port(&taken);
-        let image = pinned_image("apache/kafka", &image_tag)
-            .with_exposed_port(9092u16.tcp())
-            .with_wait_for(WaitFor::message_on_stdout("Kafka Server started"))
-            .with_env_var("KAFKA_NODE_ID", "1")
-            .with_env_var("KAFKA_PROCESS_ROLES", "broker,controller")
-            .with_env_var(
-                "KAFKA_LISTENERS",
-                "PLAINTEXT://0.0.0.0:9092,CONTROLLER://0.0.0.0:9093",
-            )
-            // The broker advertises the host mapping, so a client on the host
-            // reaches it by the address the metadata names.
-            .with_env_var(
-                "KAFKA_ADVERTISED_LISTENERS",
-                format!("PLAINTEXT://127.0.0.1:{port}"),
-            )
-            .with_env_var("KAFKA_CONTROLLER_LISTENER_NAMES", "CONTROLLER")
-            .with_env_var(
-                "KAFKA_LISTENER_SECURITY_PROTOCOL_MAP",
-                "CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT",
-            )
-            .with_env_var("KAFKA_CONTROLLER_QUORUM_VOTERS", "1@localhost:9093")
-            .with_env_var("KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR", "1")
-            .with_env_var("KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR", "1")
-            .with_env_var("KAFKA_TRANSACTION_STATE_LOG_MIN_ISR", "1")
-            .with_env_var(
-                "KAFKA_SHARE_COORDINATOR_STATE_TOPIC_REPLICATION_FACTOR",
-                "1",
-            )
-            .with_env_var("KAFKA_SHARE_COORDINATOR_STATE_TOPIC_MIN_ISR", "1")
-            .with_env_var("KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS", "0")
-            // The record ceiling broker, topic and producer agree on in a deployment.
-            .with_env_var(
-                "KAFKA_MESSAGE_MAX_BYTES",
-                scalo::transport::kafka::MESSAGE_MAX_BYTES.to_string(),
-            )
-            .with_mapped_port(port, 9092u16.tcp())
-            .with_container_name(&name)
-            .with_labels(test_labels("kafka"))
-            .with_startup_timeout(KAFKA_STARTUP);
-        match image.start().await {
-            Ok(container) => {
-                let bootstrap = format!("127.0.0.1:{port}");
-                if let Err(e) = wait_for_port(&bootstrap, 120).await {
-                    require_container_in_ci("Kafka", &e);
-                    return None;
-                }
-                return Some(KafkaFixture {
-                    bootstrap,
-                    _container: container,
-                });
-            }
-            Err(e) => {
-                last_error = format!("container start on port {port} failed: {e}");
-                if !worth_a_retry(&last_error) {
-                    break;
-                }
-                taken.push(port);
-            }
-        }
+    if !containers_available("Kafka") {
+        return None;
     }
-    require_container_in_ci("Kafka", &last_error);
-    None
+    let broker = shared(kafka_service_spec()).await;
+    Some(KafkaFixture {
+        bootstrap: broker.addr(KAFKA_PORT),
+        test: test.to_string(),
+        _broker: broker,
+    })
 }
 
 // -- Test data helpers ------------------------------------------------

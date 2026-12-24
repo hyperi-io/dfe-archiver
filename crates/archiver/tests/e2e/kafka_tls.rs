@@ -9,22 +9,16 @@
 //! A deployment that trusts a private Kafka CA through `SSL_CERT_FILE`, with
 //! no `kafka.tls.ca_paths`, reads from a TLS broker that CA signed.
 
+use crate::common::{self, SUITE};
 use dfe_archiver::config::KafkaConfig;
 use dfe_archiver::io::TransportAdapter;
 use rdkafka::ClientConfig;
 use rdkafka::producer::{FutureProducer, FutureRecord};
-use scalo::deployment::test_support::shared_service::Suite;
 use scalo::transport::DeliveryStatus;
 use scalo::transport::kafka::test_support::{TlsBroker, require_docker};
 use std::ffi::OsStr;
 use std::path::Path;
 use std::time::{Duration, Instant};
-
-const SUITE: Suite = Suite {
-    repo: "dfe-archiver",
-    manifest_dir: env!("CARGO_MANIFEST_DIR"),
-    tmp_dir: option_env!("CARGO_TARGET_TMPDIR"),
-};
 
 const TOPIC: &str = "tls-events";
 
@@ -100,6 +94,10 @@ async fn consume(
 /// not sign it does not.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_consumer_trusts_the_broker_ca_named_by_ssl_cert_file() {
+    // OpenSSL reads its floor file once a process, so this test needs its own.
+    if common::in_own_process(module_path!(), scalo::test_name!()).await {
+        return;
+    }
     if !require_docker() {
         return;
     }
