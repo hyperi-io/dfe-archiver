@@ -603,6 +603,10 @@ pub struct Archiver {
     held_records: Arc<AtomicU64>,
     /// When `held_records` was last counted.
     held_refreshed: parking_lot::Mutex<Instant>,
+    /// The held records that pause intake.
+    held_record_cap: u64,
+    /// The staged bytes that pause intake.
+    staged_bytes_cap: u64,
     /// When the gauges were last refreshed.
     gauges_refreshed: parking_lot::Mutex<Instant>,
     /// Records released `Errored`: written nowhere, and read again only after
@@ -615,7 +619,8 @@ pub struct Archiver {
     /// `scaling_pressure` gauge once a second. The components are registered via
     /// `ServiceApp::scaling_components` and the archiver's loops drive their
     /// values directly (`kafka_lag` from the consumer's position lag,
-    /// `buffer_depth` from hot-buffer count, `memory` from the cgroup guard)
+    /// `buffer_depth` from [`intake_depth`](Self::intake_depth), `memory` from
+    /// the cgroup guard)
     /// plus the circuit gate. The runtime's engine, or a standalone one for a
     /// caller with no runtime.
     scaling: Arc<ScalingPressure>,
@@ -1138,6 +1143,8 @@ impl Archiver {
             uploader,
             held_records,
             held_refreshed: parking_lot::Mutex::new(Instant::now()),
+            held_record_cap: held_record_cap(memory_guard.limit_bytes()),
+            staged_bytes_cap: spool_limits.staged_bytes_cap,
             gauges_refreshed: parking_lot::Mutex::new(Instant::now()),
             withheld: AtomicU64::new(0),
             cancel,
@@ -1731,6 +1738,22 @@ impl Archiver {
         self.sink.set(open);
     }
 
+    /// What the inbound brake counts over its caps, as the `buffer_depth`
+    /// scaling term reads it: the larger of held records and staged bytes,
+    /// because either one pauses intake. A pod holding no offsets counts no
+    /// held records.
+    fn intake_depth(&self) -> f64 {
+        let over = |counted: u64, cap: u64| counted as f64 / cap.max(1) as f64;
+        over(
+            self.held_records.load(Ordering::Relaxed),
+            self.held_record_cap,
+        )
+        .max(over(
+            self.staging.bytes().load(Ordering::Relaxed),
+            self.staged_bytes_cap,
+        ))
+    }
+
     /// Refresh the gauges when no batch has for [`GAUGE_REFRESH`].
     fn refresh_stale_gauges(&self) {
         if self.gauges_refreshed.lock().elapsed() >= GAUGE_REFRESH {
@@ -1754,7 +1777,7 @@ impl Archiver {
         self.metrics.set_unique_destinations(self.writers.len());
 
         self.scaling
-            .set_component("buffer_depth", stats.current_hot_buffers as f64);
+            .set_component("buffer_depth", self.intake_depth());
         self.scaling
             .set_component("memory", self.memory_guard.pressure_ratio());
         self.metrics
@@ -2535,6 +2558,7 @@ impl Archiver {
 #[cfg(test)]
 #[allow(clippy::expect_used)]
 mod tests {
+    use super::Archiver;
     use super::{
         Backoff, RefusedFile, Screened, SinkCircuit, UPLOAD_RETRY_FIRST, UPLOAD_RETRY_MAX,
         Uploader, WRITE_RETRY_FIRST, WRITE_RETRY_MAX, buffer_config, buffer_message,
@@ -2543,7 +2567,7 @@ mod tests {
         sampled_reason, screen_dead_letters, sink_confirmation, spawn_dlq, upload_retry_delay,
         upload_slots, upload_until_settled,
     };
-    use crate::config::validate_config;
+    use crate::config::{SharedConfig, validate_config};
     use crate::metrics::ArchiverMetrics;
     use bytes::Bytes;
     use dfe_archiver_core::Error;
@@ -2552,13 +2576,16 @@ mod tests {
     use dfe_archiver_core::archive::{ArchiveWriter, PendingFile, RollingPolicy};
     use dfe_archiver_core::buffer::DEFAULT_SPOOL_DIR;
     use dfe_archiver_core::compression::{Codec, Compression, compress_block};
-    use dfe_archiver_core::config::{ArchiveConfig, Config, RoutingConfig};
+    use dfe_archiver_core::config::{
+        ArchiveConfig, Config, RoutingConfig, TRANSPORT_GRPC, TRANSPORT_KAFKA,
+    };
     use dfe_archiver_core::routing::Router;
     use dfe_archiver_core::storage::PendingUpload;
     use dfe_archiver_core::types::KafkaMessage;
     use dfe_archiver_io::Staging;
     use dfe_archiver_io::storage::create_backend;
     use scalo::dlq::{Dlq, DlqConfig, DlqEntry, DlqMode, FileDlqConfig, KafkaDlqConfig};
+    use scalo::memory::{MemoryGuard, MemoryGuardConfig, UsageSource};
     use scalo::scaling::{ScalingPressure, ScalingPressureConfig};
     use scalo::transport::{DeadLetterReason, SinkConfirmation};
     use std::future::Future;
@@ -3705,5 +3732,81 @@ mod tests {
             Some(50_000.0),
             "the direct transport leaves the term alone"
         );
+    }
+
+    /// The `buffer_depth` term is the larger of held records and staged bytes
+    /// over their caps, full where the inbound brake pauses intake.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn the_buffer_depth_term_reads_what_the_inbound_brake_counts() {
+        let manager = scalo::metrics::MetricsManager::with_config(
+            scalo::metrics::MetricsConfig::offline("archiver"),
+        );
+        let metrics = Arc::new(ArchiverMetrics::register(&manager, "test"));
+
+        for transport in [TRANSPORT_KAFKA, TRANSPORT_GRPC] {
+            let dir = tempfile::TempDir::new().expect("temp dir");
+            let mut config = Config {
+                transport: transport.to_string(),
+                ..Config::default()
+            };
+            // Neither a broker nor a sender is needed to build the archiver.
+            config.kafka.brokers = vec!["127.0.0.1:1".to_string()];
+            config.kafka.topics = vec!["events".to_string()];
+            config.grpc.listen = Some("127.0.0.1:0".to_string());
+            config.archive.destination = format!("file://{}", dir.path().display());
+            config.buffer.spool_dir = dir.path().join("spool").display().to_string();
+            config.dlq.enabled = false;
+            // Reservations only, so the host's memory use adds nothing to the composite.
+            let guard = Arc::new(MemoryGuard::with_usage_source(
+                MemoryGuardConfig::default(),
+                UsageSource::Reservations,
+            ));
+            let scaling = Arc::new(ScalingPressure::new(
+                ScalingPressureConfig::default(),
+                crate::scaling_components(),
+            ));
+            let archiver = Archiver::new(
+                SharedConfig::new(config),
+                Arc::clone(&metrics),
+                guard,
+                None,
+                Some(Arc::clone(&scaling)),
+            )
+            .await
+            .expect("archiver");
+            let pause_above = scalo::SelfRegulationConfig::default().pause_above;
+            #[expect(
+                clippy::cast_possible_truncation,
+                clippy::cast_sign_loss,
+                reason = "a fraction of a cap is a count between zero and the cap"
+            )]
+            let paused_at = |cap: u64| (cap as f64 * pause_above) as u64;
+            let records = paused_at(archiver.held_record_cap);
+            let bytes = paused_at(archiver.staged_bytes_cap);
+            // A direct listener holds no offsets, so it never counts held records.
+            let rows = if transport == TRANSPORT_KAFKA {
+                vec![
+                    (0, bytes, 30.0),
+                    (records / 2, 0, 15.0),
+                    (records, 0, 30.0),
+                    (records / 2, bytes, 30.0),
+                ]
+            } else {
+                vec![(0, bytes / 2, 15.0), (0, bytes, 30.0)]
+            };
+
+            let staged = archiver.staging.bytes();
+            for (held, staged_bytes, points) in rows {
+                archiver.held_records.store(held, Ordering::Relaxed);
+                staged.store(staged_bytes, Ordering::Relaxed);
+                archiver.refresh_gauges();
+                let composite = scaling.calculate();
+                assert!(
+                    (composite - points).abs() < 0.5,
+                    "{transport} holding {held} records and {staged_bytes} bytes: \
+                     the composite reads {composite}"
+                );
+            }
+        }
     }
 }
