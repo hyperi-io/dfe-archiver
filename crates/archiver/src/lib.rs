@@ -63,14 +63,21 @@ pub fn version_check_defaults() -> scalo::version_check::VersionCheckConfig {
 /// `ServiceApp::scaling_components`, and on the standalone engine `Archiver`
 /// builds for a caller with no runtime: `kafka_lag` (records past the
 /// consumer's read position, which the commit an open archive file holds does
-/// not inflate), `buffer_depth` (what the inbound brake counts, over its cap),
-/// and `memory` (cgroup guard pressure ratio).
+/// not inflate), `buffer_depth` (what the inbound brake counts over its cap,
+/// full at `self_regulation.pause_above`), and `memory` (cgroup guard pressure
+/// ratio).
 #[must_use]
 pub fn scaling_components() -> Vec<scalo::scaling::ScalingComponent> {
     use scalo::scaling::ScalingComponent;
+    // The runtime refuses to start on a `self_regulation` section that does not
+    // parse, so the default here covers only a caller with no cascade.
+    let pause_above = scalo::SelfRegulationConfig::from_cascade()
+        .unwrap_or_default()
+        .hysteresis()
+        .pause_above;
     vec![
         ScalingComponent::new("kafka_lag", 0.40, 100_000.0),
-        ScalingComponent::new("buffer_depth", 0.30, 1.0),
+        ScalingComponent::new("buffer_depth", 0.30, pause_above),
         ScalingComponent::new("memory", 0.30, 1.0),
     ]
 }

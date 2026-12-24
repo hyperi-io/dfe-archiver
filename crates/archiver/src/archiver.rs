@@ -1738,22 +1738,20 @@ impl Archiver {
         self.sink.set(open);
     }
 
-    /// What the inbound brake counts over the cap that pauses intake, as the
-    /// `buffer_depth` scaling term reads it: held records where this pod holds
-    /// offsets, staged bytes on the direct listener, which holds none.
+    /// What the inbound brake counts over its caps, as the `buffer_depth`
+    /// scaling term reads it: the larger of held records and staged bytes,
+    /// because either one pauses intake. A pod holding no offsets counts no
+    /// held records.
     fn intake_depth(&self) -> f64 {
-        let (counted, cap) = if self.transport.holds_offsets() {
-            (
-                self.held_records.load(Ordering::Relaxed),
-                self.held_record_cap,
-            )
-        } else {
-            (
-                self.staging.bytes().load(Ordering::Relaxed),
-                self.staged_bytes_cap,
-            )
-        };
-        counted as f64 / cap.max(1) as f64
+        let over = |counted: u64, cap: u64| counted as f64 / cap.max(1) as f64;
+        over(
+            self.held_records.load(Ordering::Relaxed),
+            self.held_record_cap,
+        )
+        .max(over(
+            self.staging.bytes().load(Ordering::Relaxed),
+            self.staged_bytes_cap,
+        ))
     }
 
     /// Refresh the gauges when no batch has for [`GAUGE_REFRESH`].
@@ -3736,8 +3734,8 @@ mod tests {
         );
     }
 
-    /// The `buffer_depth` term is what the inbound brake counts over its cap:
-    /// held records on the bus, staged bytes on the direct listener.
+    /// The `buffer_depth` term is the larger of held records and staged bytes
+    /// over their caps, full where the inbound brake pauses intake.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn the_buffer_depth_term_reads_what_the_inbound_brake_counts() {
         let manager = scalo::metrics::MetricsManager::with_config(
@@ -3776,19 +3774,37 @@ mod tests {
             )
             .await
             .expect("archiver");
-            let (counted, cap) = if transport == TRANSPORT_KAFKA {
-                (Arc::clone(&archiver.held_records), archiver.held_record_cap)
+            let pause_above = scalo::SelfRegulationConfig::default().pause_above;
+            #[expect(
+                clippy::cast_possible_truncation,
+                clippy::cast_sign_loss,
+                reason = "a fraction of a cap is a count between zero and the cap"
+            )]
+            let paused_at = |cap: u64| (cap as f64 * pause_above) as u64;
+            let records = paused_at(archiver.held_record_cap);
+            let bytes = paused_at(archiver.staged_bytes_cap);
+            // A direct listener holds no offsets, so it never counts held records.
+            let rows = if transport == TRANSPORT_KAFKA {
+                vec![
+                    (0, bytes, 30.0),
+                    (records / 2, 0, 15.0),
+                    (records, 0, 30.0),
+                    (records / 2, bytes, 30.0),
+                ]
             } else {
-                (archiver.staging.bytes(), archiver.staged_bytes_cap)
+                vec![(0, bytes / 2, 15.0), (0, bytes, 30.0)]
             };
 
-            for (at, points) in [(cap / 2, 15.0), (cap, 30.0)] {
-                counted.store(at, Ordering::Relaxed);
+            let staged = archiver.staging.bytes();
+            for (held, staged_bytes, points) in rows {
+                archiver.held_records.store(held, Ordering::Relaxed);
+                staged.store(staged_bytes, Ordering::Relaxed);
                 archiver.refresh_gauges();
                 let composite = scaling.calculate();
                 assert!(
                     (composite - points).abs() < 0.5,
-                    "{transport} at {at} of {cap}: the composite reads {composite}"
+                    "{transport} holding {held} records and {staged_bytes} bytes: \
+                     the composite reads {composite}"
                 );
             }
         }

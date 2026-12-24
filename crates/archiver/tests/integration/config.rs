@@ -109,6 +109,39 @@ fn deployment_env_surface_reaches_the_settings_it_names() {
     });
 }
 
+/// The `buffer_depth` scaling term is full where the configured brake pauses
+/// intake.
+#[tokio::test]
+async fn the_buffer_depth_term_is_full_at_the_configured_pause() {
+    // The cascade is set once a process, so this test needs its own.
+    if crate::common::in_own_process(module_path!(), scalo::test_name!()).await {
+        return;
+    }
+    let dir = tempfile::TempDir::new().expect("temp dir");
+    std::fs::write(
+        dir.path().join("settings.yaml"),
+        "self_regulation:\n  pause_above: 0.5\n  resume_below: 0.3\n",
+    )
+    .expect("write settings");
+    scalo::config::setup(scalo::config::ConfigOptions {
+        config_paths: vec![dir.path().to_path_buf()],
+        ..Default::default()
+    })
+    .expect("set up the cascade");
+
+    let pressure = scalo::scaling::ScalingPressure::new(
+        scalo::scaling::ScalingPressureConfig::default(),
+        dfe_archiver::scaling_components(),
+    );
+    pressure.set_component("buffer_depth", 0.5);
+
+    let composite = pressure.calculate();
+    assert!(
+        (composite - 30.0).abs() < 0.5,
+        "at the configured pause the composite reads {composite}"
+    );
+}
+
 /// `.env.example` must not name a memory-guard variable the guard cannot read.
 ///
 /// `MemoryGuardConfig::from_env` is handed the app's env prefix, so the guard's
