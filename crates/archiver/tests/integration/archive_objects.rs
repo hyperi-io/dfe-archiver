@@ -47,13 +47,11 @@ fn every_block_an_old_archive_holds_reads_back_to_its_flush() {
 }
 
 /// The blocks appended end to end are the object the store holds. scalo's
-/// stream decoder reads every flush of it, the way the codec's own tools do,
-/// for each codec but LZ4, whose decoder stops after the first frame until a
-/// scalo release that reads every frame.
+/// stream decoder reads every flush of it, the way the codec's own tools do.
 #[test]
 fn an_old_object_reads_whole_through_scalos_decoder() {
     let records: Vec<u8> = FLUSHES.concat();
-    for codec in CODECS.into_iter().filter(|c| *c != Codec::Lz4) {
+    for codec in CODECS {
         let object: Vec<u8> = (0..FLUSHES.len())
             .flat_map(|index| block(codec, index))
             .collect();
