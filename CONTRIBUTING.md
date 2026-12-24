@@ -121,7 +121,7 @@ Change propagation follows the arrows: a `core` edit rebuilds all three, an `io`
 | Command | What it covers |
 |---------|----------------|
 | `hyperi-ci check` | The pre-push gate. `make check` is the same. |
-| `cargo nextest run` | Unit, integration and container e2e. Those are not `#[ignore]`d, so it starts Kafka, LocalStack, Azurite and fake-gcs-server via testcontainers and needs a Docker daemon. |
+| `cargo nextest run` | Unit, integration and container e2e. Those are not `#[ignore]`d, so it starts Kafka, LocalStack, Azurite and fake-gcs-server with the docker CLI and needs a Docker daemon. |
 | `TEST_MODE=docker cargo nextest run --run-ignored all` | Adds the Kafka and `minio://` tests, against the Redpanda and S3 store `docker compose -f docker-compose.dev.yaml up -d` starts. Without `TEST_MODE=docker` the Kafka tests read `DFE_ARCHIVER_KAFKA_BROKERS` and its SASL settings from the environment or `.env`. The GCS write tests need a real bucket: `GCS_BUCKET` with `GCS_SERVICE_ACCOUNT_KEY` or `GOOGLE_APPLICATION_CREDENTIALS`. |
 | `cargo deny check advisories` | Advisories and yanked crates. `quality.rust.audit` and `quality.rust.deny` are `blocking`, so a red advisory fails `hyperi-ci check` and CI too. |
 

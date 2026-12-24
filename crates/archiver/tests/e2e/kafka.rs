@@ -143,6 +143,9 @@ fn gauge(manager: &MetricsManager, name: &str, labels: &[&str]) -> Option<f64> {
 /// is involved in either.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_consuming_transport_reports_its_own_backlog() {
+    if common::in_own_process(module_path!(), scalo::test_name!()).await {
+        return;
+    }
     let Some(kafka) = common::acquire_kafka("own_backlog").await else {
         return;
     };
@@ -164,8 +167,8 @@ async fn the_consuming_transport_reports_its_own_backlog() {
 
     let config = KafkaConfig {
         brokers: vec![kafka.bootstrap.clone()],
-        group_id: "own-backlog".to_string(),
-        topics: vec!["events".to_string()],
+        group_id: kafka.name("own-backlog"),
+        topics: vec![kafka.name("events")],
         ..KafkaConfig::default()
     };
     let transport = TransportAdapter::new(&config, Some(&governor))
@@ -181,12 +184,13 @@ async fn the_consuming_transport_reports_its_own_backlog() {
     brake.store(1, Ordering::Release);
     assert_eq!(receive(&transport).await, 0);
     kafka.produce("events", &records(10..40)).await;
+    let topic = format!(r#"topic="{}""#, kafka.name("events"));
     let read = receive_until(&transport, "the 30 unread records are the lag", |t, _| {
         t.position_lag() == 30
             && gauge(
                 &manager,
                 "rdkafka_topic_partition_consumer_lag",
-                &[r#"topic="events""#, r#"partition="0""#],
+                &[&topic, r#"partition="0""#],
             ) == Some(30.0)
     })
     .await;
