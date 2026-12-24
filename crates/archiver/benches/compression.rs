@@ -9,7 +9,7 @@
 #![allow(clippy::expect_used)]
 
 use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
-use dfe_archiver::compression::create_compressor;
+use dfe_archiver::compression::{Codec, Compression, compress_block, decompress_block};
 use std::hint::black_box;
 
 /// Generate realistic JSON log data
@@ -26,9 +26,11 @@ fn generate_log_data(size_kb: usize) -> Vec<u8> {
     data
 }
 
+/// The codecs benched, each at its default level.
+const CODECS: [Codec; 4] = [Codec::Zstd, Codec::Lz4, Codec::Snappy, Codec::Gzip];
+
 fn bench_compression_ratios(c: &mut Criterion) {
     let sizes = [64, 256, 1024, 4096]; // KB
-    let codecs = ["zstd", "lz4", "snappy", "gzip"];
 
     for size in sizes {
         let data = generate_log_data(size);
@@ -36,11 +38,11 @@ fn bench_compression_ratios(c: &mut Criterion) {
         let mut group = c.benchmark_group(format!("compress_{size}kb"));
         group.throughput(Throughput::Bytes(data.len() as u64));
 
-        for codec in codecs {
-            let compressor = create_compressor(codec, 3).expect(codec);
+        for codec in CODECS {
+            let compression = Compression::new(codec);
 
-            group.bench_with_input(BenchmarkId::new(codec, size), &data, |b, data| {
-                b.iter(|| compressor.compress(black_box(data)));
+            group.bench_with_input(BenchmarkId::new(codec.name(), size), &data, |b, data| {
+                b.iter(|| compress_block(compression, black_box(data)));
             });
         }
 
@@ -50,14 +52,12 @@ fn bench_compression_ratios(c: &mut Criterion) {
 
 fn bench_decompression(c: &mut Criterion) {
     let data = generate_log_data(1024); // 1MB
-    let codecs = ["zstd", "lz4", "snappy", "gzip"];
 
     // Pre-compress data
-    let compressed: Vec<(&str, Vec<u8>)> = codecs
+    let compressed: Vec<(Codec, Vec<u8>)> = CODECS
         .iter()
         .map(|&codec| {
-            let compressor = create_compressor(codec, 3).expect(codec);
-            let compressed = compressor.compress(&data).expect("compress");
+            let compressed = compress_block(Compression::new(codec), &data).expect("compress");
             (codec, compressed)
         })
         .collect();
@@ -65,13 +65,15 @@ fn bench_decompression(c: &mut Criterion) {
     let mut group = c.benchmark_group("decompress_1mb");
 
     for (codec, compressed_data) in &compressed {
-        let compressor = create_compressor(codec, 3).expect(codec);
+        let compression = Compression::new(*codec);
 
         group.throughput(Throughput::Bytes(data.len() as u64));
         group.bench_with_input(
-            BenchmarkId::new(*codec, "1mb"),
+            BenchmarkId::new(codec.name(), "1mb"),
             compressed_data,
-            |b, compressed| b.iter(|| compressor.decompress(black_box(compressed), data.len())),
+            |b, compressed| {
+                b.iter(|| decompress_block(compression, black_box(compressed), data.len()));
+            },
         );
     }
 

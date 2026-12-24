@@ -8,7 +8,7 @@
 
 use crate::common;
 use dfe_archiver::archive::{ArchiveWriter, RollingPolicy};
-use dfe_archiver::compression::create_compressor;
+use dfe_archiver::compression::{Codec, Compression};
 use dfe_archiver::config::ArchiveConfig;
 use dfe_archiver::io::create_backend;
 use tempfile::TempDir;
@@ -32,7 +32,7 @@ async fn test_file_archive_roundtrip() {
         max_age_secs: 3600,
     };
 
-    let compressor = create_compressor("zstd", 3).expect("create compressor");
+    let compressor = Compression::new(Codec::Zstd);
     let storage = create_backend(&config, &staging).expect("create storage");
 
     let mut writer = ArchiveWriter::new(config, policy, compressor, storage);
@@ -113,7 +113,7 @@ async fn test_rolling_by_size() {
     };
 
     // No compression so sizes are predictable
-    let compressor = create_compressor("none", 0).expect("create compressor");
+    let compressor = Compression::NONE;
     let storage = create_backend(&config, &staging).expect("create storage");
 
     let mut writer = ArchiveWriter::new(config, policy, compressor, storage);
@@ -167,7 +167,7 @@ async fn test_rolling_by_time() {
         max_age_secs: 1,                   // 1 second
     };
 
-    let compressor = create_compressor("none", 0).expect("create compressor");
+    let compressor = Compression::NONE;
     let storage = create_backend(&config, &staging).expect("create storage");
 
     let mut writer = ArchiveWriter::new(config, policy, compressor, storage);

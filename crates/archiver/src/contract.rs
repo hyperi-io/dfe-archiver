@@ -8,11 +8,21 @@
 
 use dfe_archiver_core::buffer::DEFAULT_SPOOL_DIR;
 use dfe_archiver_core::config::{ENV_PREFIX, TRANSPORT_GRPC};
+use scalo::compression::Codec;
 use scalo::deployment::{
     DeploymentContract, HealthContract, ImageProfile, KafkaLagTrigger, KedaContract,
     NativeDepsContract, OciLabels, PortContract, ResourceList, ResourcesContract,
     SecretEnvContract, SecretGroupContract, WritablePath, base_image_from_cascade,
 };
+
+/// The `compression.codec` values the catalogue lists, in the order it lists them.
+const CATALOGUE_CODECS: [Codec; 5] = [
+    Codec::None,
+    Codec::Zstd,
+    Codec::Lz4,
+    Codec::Snappy,
+    Codec::Gzip,
+];
 
 /// Build the deployment contract for dfe-archiver.
 ///
@@ -163,7 +173,7 @@ fn capabilities() -> Vec<scalo::deployment::Capability> {
             .maturity("stable")
             .field(FieldSpec::string("destination").required().description("Destination URL; the scheme selects the backend (file:// | s3:// | gs:// | az:// | minio://)."))
             .field(FieldSpec::string("path_template").description("Path template under the routed destination; supported placeholders are {year}, {month}, {day}, {hour}, {minute}, {timestamp} and {seq}."))
-            .field(FieldSpec::enumeration("compression", dfe_archiver_core::config::COMPRESSION_CODECS).schema_path("compression.codec").description("Rolled-file compression codec."))
+            .field(FieldSpec::enumeration("compression", CATALOGUE_CODECS.map(Codec::name)).schema_path("compression.codec").description("Rolled-file compression codec."))
             .children(vec![
                 Capability::service("file").description("Local filesystem (file://)."),
                 Capability::service("s3").description("Amazon S3 (s3://)."),

@@ -16,7 +16,7 @@
 use crate::common::{self, KafkaFixture, S3StoreFixture};
 use dfe_archiver::Archiver;
 use dfe_archiver::archive::{ArchiveWriter, RollingPolicy};
-use dfe_archiver::compression::create_compressor;
+use dfe_archiver::compression::{Codec, Compression};
 use dfe_archiver::config::{ArchiveConfig, Config, SharedConfig, TRANSPORT_GRPC};
 use dfe_archiver::io::create_backend;
 use dfe_archiver::metrics::ArchiverMetrics;
@@ -187,7 +187,7 @@ fn archive_to(store: &S3StoreFixture, spool: &Path) -> Config {
     let mut config = Config::default();
     config.archive.destination = format!("minio://{BUCKET}/archive");
     config.archive.minio = Some(store.config(BUCKET));
-    config.compression.enabled = false;
+    config.compression = Compression::NONE;
     config.routing.mode = "topic".to_string();
     config.buffer.flush_age_secs = 1;
     config.buffer.spool_dir = spool.display().to_string();
@@ -250,7 +250,7 @@ async fn two_writers_on_one_destination_and_window_write_two_objects() {
         ArchiveWriter::new(
             archive.clone(),
             RollingPolicy::default(),
-            create_compressor("none", 0).expect("compressor"),
+            Compression::NONE,
             create_backend(&archive, &staging).expect("backend"),
         )
     };
@@ -857,7 +857,7 @@ fn direct_to_file(dir: &Path) -> Config {
     config.grpc.listen = Some(format!("127.0.0.1:{}", common::free_low_port(&[])));
     config.archive.destination = format!("file://{}", dir.join("archive").display());
     config.archive.roll_interval_secs = Some(1);
-    config.compression.enabled = false;
+    config.compression = Compression::NONE;
     config.routing.mode = "topic".to_string();
     config.buffer.flush_age_secs = 1;
     config.buffer.spool_dir = dir.join("spool").display().to_string();
@@ -1074,7 +1074,7 @@ async fn a_keyless_pushed_record_lands_under_its_source_and_org_by_default() {
     config.grpc.listen = Some(format!("127.0.0.1:{}", common::free_low_port(&[])));
     config.archive.destination = format!("file://{}", dir.path().join("archive").display());
     config.archive.roll_interval_secs = Some(1);
-    config.compression.enabled = false;
+    config.compression = Compression::NONE;
     config.buffer.flush_age_secs = 1;
     config.buffer.spool_dir = dir.path().join("spool").display().to_string();
     config.dlq.enabled = false;
@@ -1153,7 +1153,7 @@ async fn a_file_the_store_refuses_at_upload_dead_letters_every_record() {
     config.archive.minio = Some(refusing.config(BUCKET));
     config.archive.path_template = format!("{REFUSED_SEGMENT}/{{year}}");
     // The file is read back through the codec it was written with.
-    config.compression.enabled = true;
+    config.compression = Compression::new(Codec::Zstd);
     dead_letter_to(&mut config, "dlq");
     let (manager, metrics) = metrics();
 
@@ -1238,7 +1238,7 @@ async fn a_file_refused_at_upload_drops_only_the_record_no_dlq_can_hold() {
     let refusing = store.refusing_uploads(REFUSED_SEGMENT).await;
     config.archive.minio = Some(refusing.config(BUCKET));
     config.archive.path_template = format!("{REFUSED_SEGMENT}/{{year}}");
-    config.compression.enabled = true;
+    config.compression = Compression::new(Codec::Zstd);
     dead_letter_to(&mut config, "dlq");
     // No payload cap, which would cut the oversize record down to one the DLQ holds.
     config.dlq.max_payload_bytes = None;

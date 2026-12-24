@@ -6,6 +6,7 @@
 // License:      BUSL-1.1
 // Copyright:    (c) 2026 HYPERI PTY LIMITED
 
+use dfe_archiver::compression::Codec;
 use dfe_archiver::config::{Config, load_config, validate_config};
 use dfe_archiver::contract::deployment_contract;
 
@@ -145,7 +146,7 @@ fn test_fixture_config_loads_and_validates() {
 
     assert_eq!(config.kafka.brokers, vec!["localhost:9092"]);
     assert_eq!(config.kafka.group_id, "dfe-archiver");
-    assert_eq!(config.compression.codec, "zstd");
+    assert_eq!(config.compression.codec, Codec::Zstd);
     assert_eq!(config.archive.destination, "file:///var/data/archive");
 }
 

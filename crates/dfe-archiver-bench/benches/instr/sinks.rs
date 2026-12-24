@@ -24,7 +24,7 @@ use bench_harness::{Arm, BatchIteration, select_all};
 use bytes::Bytes;
 use dfe_archiver_core::KafkaMessage;
 use dfe_archiver_core::buffer::{TieredBufferConfig, TieredBufferManager};
-use dfe_archiver_core::compression::{Compressor, create_compressor};
+use dfe_archiver_core::compression::{Codec, Compression, compress_block, decompress_block};
 use dfe_archiver_core::config::RoutingConfig;
 use dfe_archiver_core::routing::Router;
 
@@ -180,7 +180,7 @@ pub fn buffer_step(intake: &mut Intake) -> (u64, u64) {
 /// The staged block of W2 and the codec an arm compresses it with.
 pub struct Block {
     block: Bytes,
-    compressor: Box<dyn Compressor + Send + Sync>,
+    compression: Compression,
 }
 
 impl Block {
@@ -198,21 +198,18 @@ impl Block {
             block.push(b'\n');
         }
         let (codec, level) = match arm {
-            "zstd3_block_b1000" => ("zstd", 3),
-            "lz4_block_b1000" => ("lz4", 0),
-            "snappy_block_b1000" => ("snappy", 0),
-            "gzip6_block_b1000" => ("gzip", 6),
-            _ => ("none", 0),
+            "zstd3_block_b1000" => (Codec::Zstd, Some(3)),
+            "lz4_block_b1000" => (Codec::Lz4, None),
+            "snappy_block_b1000" => (Codec::Snappy, None),
+            "gzip6_block_b1000" => (Codec::Gzip, Some(6)),
+            _ => (Codec::None, None),
         };
-        let compressor = match create_compressor(codec, level) {
-            Ok(compressor) => compressor,
-            Err(e) => panic!("{arm}: {e}"),
-        };
-        let packed = match compressor.compress(&block) {
+        let compression = Compression { codec, level };
+        let packed = match compress_block(compression, &block) {
             Ok(packed) => packed,
             Err(e) => panic!("{arm}: compress: {e}"),
         };
-        let unpacked = match compressor.decompress(&packed, block.len() + 1) {
+        let unpacked = match decompress_block(compression, &packed, block.len()) {
             Ok(unpacked) => unpacked,
             Err(e) => panic!("{arm}: decompress: {e}"),
         };
@@ -222,7 +219,7 @@ impl Block {
         );
         Self {
             block: Bytes::from(block),
-            compressor,
+            compression,
         }
     }
 }
@@ -235,7 +232,7 @@ pub fn block_copy_step(state: &mut Block) -> (u64, u64) {
 
 /// The block compressed by the arm's codec.
 pub fn compress_step(state: &mut Block) -> (u64, u64) {
-    let packed = match state.compressor.compress(&state.block) {
+    let packed = match compress_block(state.compression, &state.block) {
         Ok(packed) => packed,
         Err(e) => panic!("compress: {e}"),
     };

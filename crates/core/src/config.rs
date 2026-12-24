@@ -9,6 +9,7 @@
 use std::collections::HashMap;
 
 use crate::buffer::DEFAULT_SPOOL_DIR;
+use scalo::compression::{Codec, Compression};
 use scalo::config::flat_env::{self, ApplyFlatEnv, Normalize};
 use scalo::config::sensitive::SensitiveString;
 use scalo::transport::AcknowledgementsConfig;
@@ -62,8 +63,12 @@ pub struct Config {
     /// Routing configuration
     pub routing: RoutingConfig,
 
-    /// Compression configuration
-    pub compression: CompressionConfig,
+    /// Rolled-file compression. `codec` is `none`, `zstd` (`.zst`), `lz4` (LZ4
+    /// frame format, `.lz4`), `snappy` (snappy framing format, `.sz`) or `gzip`
+    /// (`.gz`). `level` is unset for the codec's default, zstd 3 and gzip 6, or a
+    /// level in the codec's range, and `none`, `lz4` and `snappy` take none.
+    /// Each flush appends one frame or gzip member.
+    pub compression: Compression,
 
     /// Dead letter queue configuration. A field a `dlq:` block leaves out
     /// keeps the archiver's default.
@@ -80,7 +85,7 @@ impl Default for Config {
             archive: ArchiveConfig::default(),
             buffer: BufferConfig::default(),
             routing: RoutingConfig::default(),
-            compression: CompressionConfig::default(),
+            compression: Compression::new(Codec::Zstd),
             dlq: archiver_dlq_defaults(),
         }
     }
@@ -664,36 +669,6 @@ pub const KAFKA_EXPRESSION_FIELDS: [&str; 1] = ["_org_id"];
 /// no topic, so its `_source` is the first folder.
 pub const GRPC_EXPRESSION_FIELDS: [&str; 2] = ["_source", "_org_id"];
 
-/// The `compression.codec` values the config accepts, in the schema, the catalogue and validation.
-pub const COMPRESSION_CODECS: [&str; 5] = ["none", "zstd", "lz4", "snappy", "gzip"];
-
-/// Compression configuration
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
-#[serde(default)]
-pub struct CompressionConfig {
-    /// Compression codec: none, zstd (`.zst`), lz4 (LZ4 frame format, `.lz4`),
-    /// snappy (snappy framing format, `.sz`), gzip (`.gz`). Each flush appends
-    /// one frame or gzip member.
-    #[schemars(extend("enum" = COMPRESSION_CODECS))]
-    pub codec: String,
-
-    /// Compression level (codec-specific)
-    pub level: i32,
-
-    /// Enable compression
-    pub enabled: bool,
-}
-
-impl Default for CompressionConfig {
-    fn default() -> Self {
-        Self {
-            codec: "zstd".to_string(),
-            level: 3, // zstd default
-            enabled: true,
-        }
-    }
-}
-
 /// The env prefix of every variable the archiver reads, and of the scalo
 /// cascade. Must equal the deployment contract's `env_prefix`, which the
 /// charts build their `<PREFIX>_SECTION__KEY` variables from.
@@ -816,7 +791,7 @@ impl Config {
         if let Some(v) = flat_env::flat_env_string(prefix, "PATH_TEMPLATE") {
             self.archive.path_template = v;
         }
-        if let Some(v) = flat_env::flat_env_string(prefix, "COMPRESSION_CODEC") {
+        if let Some(v) = flat_env::flat_env_parsed::<Codec>(prefix, "COMPRESSION_CODEC") {
             self.compression.codec = v;
         }
         if let Some(v) = flat_env::flat_env_parsed::<usize>(prefix, "FLUSH_BYTES") {

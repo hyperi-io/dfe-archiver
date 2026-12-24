@@ -46,7 +46,7 @@ Each flush appends one complete frame, framed stream or gzip member, so a file o
 | `gzip` | `.gz` | gzip members |
 | `none` | - | the lines as written |
 
-`compression.level` (3) sets the zstd level, clamped to 1 through 22, and the gzip level, capped at 9. LZ4 and Snappy take no level. `compression.enabled: false` writes uncompressed files whatever `codec` says.
+`compression.level` is unset for the codec's default, 3 for zstd and 6 for gzip. It sets the zstd level, 1 through 22, or the gzip level, 1 through 9, and a level outside the range fails at startup. `lz4`, `snappy` and `none` take no level, and one set beside them fails at startup. The block takes `codec` and `level` and no other key, so a `compression.enabled` fails the load. `codec: none` writes uncompressed files.
 
 ## Storage backends
 
