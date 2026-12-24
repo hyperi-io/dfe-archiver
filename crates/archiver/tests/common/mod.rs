@@ -427,6 +427,26 @@ fn pin(name: &str) -> &'static str {
         .unwrap_or_else(|| panic!("scripts/pull-test-images.sh assigns no {name}"))
 }
 
+/// Every image the pull script pulls, its variables filled in.
+pub fn pulled_images() -> Vec<String> {
+    let listed = PULL_SCRIPT
+        .split_once("IMAGES=(\n")
+        .and_then(|(_, rest)| rest.split_once("\n)"))
+        .expect("scripts/pull-test-images.sh lists its images in IMAGES")
+        .0;
+    listed
+        .lines()
+        .map(|line| {
+            let mut image = line.trim().trim_matches('"').to_string();
+            while let Some((head, rest)) = image.split_once("${") {
+                let (name, tail) = rest.split_once('}').expect("a closed ${...}");
+                image = format!("{head}{}{tail}", pin(name));
+            }
+            image
+        })
+        .collect()
+}
+
 /// Fail in CI on an image the run did not pull first: a pull inside a test
 /// spends its timeout.
 fn require_pulled(image: &str) {

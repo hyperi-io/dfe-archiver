@@ -210,6 +210,11 @@ impl Staging {
             }
             let size = std::fs::metadata(&local).map_or(0, |meta| meta.len());
             match manifest {
+                // A file no block reached holds no record, so it goes as it would at close.
+                Some(Ok(manifest)) if size == 0 && blocks_fill(&manifest.blocks, size) => {
+                    remove_quietly(&local);
+                    remove_quietly(&with_suffix(&local, MANIFEST_SUFFIX));
+                }
                 Some(Ok(manifest)) if blocks_fill(&manifest.blocks, size) => {
                     self.bytes.fetch_add(size, Ordering::Relaxed);
                     recovery.complete.push(RecoveredFile {
@@ -1468,11 +1473,8 @@ impl StagedUpload {
     /// Stream the local copy into one multipart upload, aborting the upload on
     /// any failure so no part is left behind in the store.
     async fn upload(&self) -> Result<()> {
+        // An empty file holds no record, so it puts no object.
         if self.size == 0 {
-            self.store
-                .put(&self.object_path, PutPayload::default())
-                .await
-                .map_err(|e| store_error(self.backend_name, "put", &self.path, e))?;
             return Ok(());
         }
         let file = tokio::fs::File::open(&self.local)
@@ -1583,13 +1585,15 @@ impl PendingUpload for StagedUpload {
     async fn attempt(&self) -> Result<()> {
         let start = std::time::Instant::now();
         self.upload().await?;
-        info!(
-            path = %self.path,
-            backend = self.backend_name,
-            bytes = self.size,
-            duration_ms = start.elapsed().as_millis(),
-            "Uploaded archive file"
-        );
+        if self.size > 0 {
+            info!(
+                path = %self.path,
+                backend = self.backend_name,
+                bytes = self.size,
+                duration_ms = start.elapsed().as_millis(),
+                "Uploaded archive file"
+            );
+        }
         self.remove_local().await;
         Ok(())
     }
@@ -2814,6 +2818,55 @@ mod tests {
         assert!(
             left.is_empty(),
             "the copy and its manifest are removed: {left:?}"
+        );
+    }
+
+    /// Close a file no block reached, as a writer whose first append failed
+    /// would leave it.
+    async fn close_unreached(backend: &ObjectStoreBackend, path: &str) -> Box<dyn PendingUpload> {
+        backend.create(path).await.expect("create");
+        let Closed::Pending(upload) = backend.close(path).await.expect("close") else {
+            unreachable!("an object-store file is staged");
+        };
+        upload
+    }
+
+    /// An empty file holds no record, so recovery removes it and its manifest.
+    #[tokio::test]
+    async fn recovery_removes_a_file_no_block_reached() {
+        let dir = TempDir::new().expect("create temp dir");
+        let first = Staging::open(dir.path().join("uploads"), u64::MAX).expect("staging");
+        let (_store, backend) = in_memory(&first);
+        drop(close_unreached(&backend, "events/empty.jsonl").await);
+
+        let staging = Staging::open(dir.path().join("uploads"), u64::MAX).expect("staging");
+        let recovery = staging.recover(false).expect("recover");
+
+        assert_eq!(recovery.complete, Vec::<RecoveredFile>::new());
+        assert_eq!(recovery.corrupt + recovery.incomplete, 0, "{recovery:?}");
+        assert_eq!(std::fs::read_dir(staging.dir()).expect("dir").count(), 0);
+    }
+
+    #[tokio::test]
+    async fn an_empty_staged_file_puts_no_object() {
+        let (_dir, staging) = staging();
+        let (store, backend) = in_memory(&staging);
+        let upload = close_unreached(&backend, "events/empty.jsonl").await;
+
+        upload.attempt().await.expect("nothing to upload");
+
+        let found = store
+            .head(&ObjectPath::from("archive/events/empty.jsonl"))
+            .await;
+        assert!(
+            matches!(found, Err(object_store::Error::NotFound { .. })),
+            "{found:?}"
+        );
+        assert!(
+            std::fs::read_dir(staging.dir())
+                .expect("dir")
+                .all(|entry| entry.expect("entry").path().is_dir()),
+            "the copy and its manifest are removed"
         );
     }
 
