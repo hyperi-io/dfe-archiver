@@ -379,9 +379,18 @@ impl ArchiverMetrics {
         counter!("staged_files_removed_total", "reason" => reason.as_str()).increment(count);
     }
 
-    /// Publish the files waiting for their upload and the bytes they stage.
-    pub fn set_uploads(&self, pending: usize, staged_bytes: u64) {
-        gauge!("uploads_pending").set(pending as f64);
+    /// Count one staged file waiting for its upload.
+    pub fn upload_started(&self) {
+        gauge!("uploads_pending").increment(1.0);
+    }
+
+    /// Count one upload as ended.
+    pub fn upload_ended(&self) {
+        gauge!("uploads_pending").decrement(1.0);
+    }
+
+    /// Publish the bytes of staged files not yet uploaded.
+    pub fn set_staged_bytes(&self, staged_bytes: u64) {
         gauge!("staged_bytes").set(staged_bytes as f64);
     }
 
@@ -488,12 +497,12 @@ impl ArchiverMetrics {
         }
     }
 
-    /// Update hot buffer stats
-    pub fn set_hot_buffer_stats(&self, count: usize, bytes: usize) {
-        gauge!("hot_buffers_active").set(count as f64);
+    /// Publish the hot buffers: how many, and the bytes and records they hold.
+    pub fn set_hot_buffer_stats(&self, buffers: usize, bytes: usize, records: usize) {
+        gauge!("hot_buffers_active").set(buffers as f64);
         gauge!("hot_buffers_bytes").set(bytes as f64);
         if let Some(ref buffer) = self.buffer {
-            buffer.set_buffer(bytes, count);
+            buffer.set_buffer(bytes, records);
         }
     }
 
@@ -843,7 +852,7 @@ mod tests {
         m.record_error();
         m.record_sink_error("file");
         m.record_sink_duration("file", 0.005);
-        m.set_hot_buffer_stats(10, 8192);
+        m.set_hot_buffer_stats(10, 8192, 100);
         m.record_batch_size(1024);
         m.record_recv_duration(0.05);
         m.record_commit(1);
@@ -865,7 +874,7 @@ mod tests {
         let m = ArchiverMetrics::default();
         m.record_received(0);
         m.record_bytes_compressed(0, 0);
-        m.set_hot_buffer_stats(0, 0);
+        m.set_hot_buffer_stats(0, 0, 0);
         m.set_memory_usage(0, 0);
     }
 
