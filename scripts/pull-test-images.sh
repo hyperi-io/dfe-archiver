@@ -34,17 +34,25 @@ KAFKA_DIGEST="sha256:852a0d49fc4e656b022e7f23785411802c9a088c78a7c5e39f33969de9c
 # renovate: datasource=docker depName=localstack/localstack versioning=semver
 LOCALSTACK_TAG="4.14"
 
-# scalo's TLS broker makes its certificates in this image. The same pin as scalo's transport::kafka::test_support.
+# scalo's TLS broker makes its certificates and runs Kafka in images it pulls through this mirror.
+MIRROR="ghcr.io/hyperi-io/mirror"
+
+# The certificate image. The same pin as scalo's transport::kafka::test_support.
 # renovate: datasource=docker depName=alpine/openssl
 OPENSSL_TAG="3.5.10"
 OPENSSL_DIGEST="sha256:397a274428e17bcddd5c4b3a9d8d7ae8c37fe478ccba90456c4e2354153f86b0"
+
+# The broker image. It moves with scalo's pin, and a test fails when they differ.
+TLS_KAFKA_TAG="4.4.0"
+TLS_KAFKA_DIGEST="sha256:833b867a9585a141da455dc2b57431c65cbccb27f11c91f694444cca9f777e0f"
 
 IMAGES=(
     "mcr.microsoft.com/azure-storage/azurite:${AZURITE_TAG}"
     "fsouza/fake-gcs-server:${FAKE_GCS_TAG}"
     "apache/kafka:${KAFKA_TAG}@${KAFKA_DIGEST}"
     "localstack/localstack:${LOCALSTACK_TAG}"
-    "alpine/openssl:${OPENSSL_TAG}@${OPENSSL_DIGEST}"
+    "${MIRROR}/alpine/openssl:${OPENSSL_TAG}@${OPENSSL_DIGEST}"
+    "${MIRROR}/apache/kafka:${TLS_KAFKA_TAG}@${TLS_KAFKA_DIGEST}"
 )
 
 main() {

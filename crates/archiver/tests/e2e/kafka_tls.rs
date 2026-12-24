@@ -14,8 +14,11 @@ use dfe_archiver::config::KafkaConfig;
 use dfe_archiver::io::TransportAdapter;
 use rdkafka::ClientConfig;
 use rdkafka::producer::{FutureProducer, FutureRecord};
+use scalo::deployment::test_support::DEFAULT_TEST_IMAGE_MIRROR;
 use scalo::transport::DeliveryStatus;
-use scalo::transport::kafka::test_support::{TlsBroker, require_docker};
+use scalo::transport::kafka::test_support::{
+    KAFKA_IMAGE, OPENSSL_IMAGE, TlsBroker, require_docker,
+};
 use std::ffi::OsStr;
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -88,6 +91,16 @@ async fn consume(
     }
     transport.close().await.expect("close");
     read
+}
+
+/// The setup script pulls what `TlsBroker` starts, by the name it starts it under.
+#[test]
+fn the_pull_script_names_the_tls_broker_images() {
+    let pulled = common::pulled_images();
+    for image in [OPENSSL_IMAGE, KAFKA_IMAGE] {
+        let name = format!("{DEFAULT_TEST_IMAGE_MIRROR}/{image}");
+        assert!(pulled.contains(&name), "{name} is not in {pulled:?}");
+    }
 }
 
 /// The CA named by `SSL_CERT_FILE` verifies the broker, and a CA that did
