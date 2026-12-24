@@ -38,6 +38,7 @@ use dfe_archiver_core::storage::{PendingUpload, RecoveredFile, probe_sink};
 use dfe_archiver_core::types::{KafkaMessage, KafkaOffset, OffsetSet};
 use dfe_archiver_core::{Error, Result};
 use dfe_archiver_io::{BackendFactory, ReceivedBatch, SourceTransport, Staging};
+use futures::StreamExt as _;
 use rayon::prelude::*;
 use scalo::backoff::Backoff;
 use scalo::dlq::{Dlq, DlqEntry, DlqSource};
@@ -60,6 +61,9 @@ use tracing::{debug, error, info, instrument, trace, warn};
 /// How long the shutdown drain waits on a closed source that returns nothing
 /// and never reports it is empty.
 const DRAIN_IDLE_LIMIT: Duration = Duration::from_secs(5);
+
+/// How many archive writers one write or close round drives at once.
+const WRITERS_AT_ONCE: usize = 64;
 
 /// How long the shutdown drain waits for staged files to upload. What is still
 /// uploading then is read again after the restart.
@@ -1484,14 +1488,12 @@ impl Archiver {
     /// for good is dead-lettered, and one still failing at shutdown withheld.
     /// Returns what the writes settled.
     async fn write_staged(&self, staged: Vec<StagedBatch>) -> Settled {
-        // futures::future::join_all runs writes concurrently on this task --
-        // maximises I/O overlap without spawning new tasks.
-        let written = futures::future::join_all(
-            staged
-                .into_iter()
-                .map(|batch| async move { self.write_batch(batch).await }),
-        )
-        .await;
+        // Writes overlap on this task, without spawning new ones.
+        let written: Vec<_> = futures::stream::iter(staged)
+            .map(|batch| async move { self.write_batch(batch).await })
+            .buffer_unordered(WRITERS_AT_ONCE)
+            .collect()
+            .await;
 
         let mut settled = Settled::default();
         let (mut cycle_ok, mut cycle_err) = (0usize, 0usize);
@@ -2237,32 +2239,35 @@ impl Archiver {
         let writers = self.writers.take_all();
         debug!(writer_count = writers.len(), "Closing archive writers");
 
-        let closed = futures::future::join_all(writers.into_iter().map(|(dest, writer_arc)| {
-            let metrics = &self.metrics;
-            async move {
-                let mut writer = writer_arc.lock().await;
-                // A write that errored after rolling left its stats undrained.
-                record_rolls(metrics, &mut writer, &dest);
-                match writer.close().await {
-                    Ok(Some(close_stats)) => {
-                        debug!(
-                            destination = %dest,
-                            compressed_bytes = close_stats.compressed_bytes,
-                            "Closed archive writer"
-                        );
-                        metrics.record_file_closed(close_stats.compressed_bytes);
+        let closed: Vec<_> =
+            futures::stream::iter(writers.into_iter().map(|(dest, writer_arc)| {
+                let metrics = &self.metrics;
+                async move {
+                    let mut writer = writer_arc.lock().await;
+                    // A write that errored after rolling left its stats undrained.
+                    record_rolls(metrics, &mut writer, &dest);
+                    match writer.close().await {
+                        Ok(Some(close_stats)) => {
+                            debug!(
+                                destination = %dest,
+                                compressed_bytes = close_stats.compressed_bytes,
+                                "Closed archive writer"
+                            );
+                            metrics.record_file_closed(close_stats.compressed_bytes);
+                        }
+                        Ok(None) => {
+                            debug!(destination = %dest, "Closed empty archive writer");
+                        }
+                        Err(e) => {
+                            error!(error = %e, destination = %dest, "Failed to close writer");
+                        }
                     }
-                    Ok(None) => {
-                        debug!(destination = %dest, "Closed empty archive writer");
-                    }
-                    Err(e) => {
-                        error!(error = %e, destination = %dest, "Failed to close writer");
-                    }
+                    writer.take_settled()
                 }
-                writer.take_settled()
-            }
-        }))
-        .await;
+            }))
+            .buffer_unordered(WRITERS_AT_ONCE)
+            .collect()
+            .await;
 
         let mut settled = Settled::default();
         for one in closed {

@@ -9,7 +9,7 @@
 ignore = [
     { id = "RUSTSEC-2026-0543", reason = "chrono is unmaintained, not vulnerable, and no patched release exists. It arrives through object_store and through cel under scalo. Drop when the lock no longer resolves chrono." },
     { id = "RUSTSEC-2026-0555", reason = "chrono-tz is unmaintained, not vulnerable, and no patched release exists. cel 0.16's chrono feature pulls it, and CEL's timestamp() and duration() need it. Drop when cel moves off it." },
-    { id = "RUSTSEC-2026-0542", reason = "humantime is unmaintained, not vulnerable, and no patched release exists. It arrives only through object_store. Drop when the lock no longer resolves humantime." },
+    { id = "RUSTSEC-2026-0542", reason = "humantime is unmaintained, not vulnerable, and no patched release exists. dfe-archiver-io reads object_store's duration options with it, which take days, and jiff's SignedDuration refuses days. Drop when the lock no longer resolves humantime." },
 ]
 
 [licenses]
