@@ -11,7 +11,7 @@
 //! Several runs share a developer machine, so a container has to say what it is,
 //! which suite started it, and whose run owns it -- otherwise `docker ps` shows a
 //! wall of random hex and nobody can tell what is safe to remove. These tests
-//! pin the scheme so it cannot drift back to testcontainers' defaults.
+//! pin the scheme so it cannot drift back to Docker's random names.
 //!
 //! Note what is deliberately NOT in scope: the dev-stack containers in
 //! `docker-compose.dev.yaml` (`archiver-redpanda`, `archiver-s3`). Those
@@ -41,10 +41,8 @@ fn binary_scoped_container_name_omits_the_test() {
 
 /// Two tests asking for the same service must get DIFFERENT names.
 ///
-/// nextest runs each test in its own process, so two tests calling the same
-/// `acquire_*` start two containers -- they do not share one. On a single name
-/// the first create wins and the rest fail with "name is already in use", and
-/// those tests then take their `else` branch and SKIP. Green, testing nothing.
+/// A test that holds a container alone starts its own. On a single name the
+/// first create wins and the rest fail with "name is already in use".
 #[test]
 fn two_tests_wanting_one_service_do_not_collide() {
     assert_ne!(
@@ -145,8 +143,8 @@ async fn a_started_container_carries_the_name_and_label_then_goes_away() {
     };
 
     {
-        let Some(azure) = common::acquire_azure(TEST, "hygiene-test").await else {
-            return; // no Docker; acquire_azure said so and failed the run in CI
+        let Some(azure) = common::acquire_azure_alone(TEST, "hygiene-test").await else {
+            return; // no Docker; acquire_azure_alone said so and failed the run in CI
         };
         if !azure.manages_container() {
             eprintln!("skipping: a live Azure account is configured, so no container was started");
