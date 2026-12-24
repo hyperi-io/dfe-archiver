@@ -95,6 +95,9 @@ const HOT_BUFFER_MEMORY_SHARE: u64 = 4;
 /// How often the held-record count is taken for the inbound brake.
 const HELD_REFRESH: Duration = Duration::from_millis(250);
 
+/// How often the gauges are refreshed when no batch refreshes them.
+const GAUGE_REFRESH: Duration = Duration::from_secs(1);
+
 /// Held records past which intake pauses: a quarter of `memory_limit_bytes`
 /// at [`HELD_OFFSET_BYTES`] a record.
 fn held_record_cap(memory_limit_bytes: u64) -> u64 {
@@ -194,6 +197,31 @@ struct Uploader {
     compression: Compression,
     /// The most a refused file's block may decompress to: `Config::max_block_bytes`.
     block_limit: usize,
+}
+
+/// One upload task in `uploads_pending`, from its dispatch until it ends or is
+/// stopped. Its end publishes `staged_bytes`, which the upload has just moved.
+struct UploadInFlight {
+    metrics: Arc<ArchiverMetrics>,
+    staged_bytes: Arc<AtomicU64>,
+}
+
+impl UploadInFlight {
+    fn new(metrics: &Arc<ArchiverMetrics>, staged_bytes: Arc<AtomicU64>) -> Self {
+        metrics.upload_started();
+        Self {
+            metrics: Arc::clone(metrics),
+            staged_bytes,
+        }
+    }
+}
+
+impl Drop for UploadInFlight {
+    fn drop(&mut self) {
+        self.metrics.upload_ended();
+        self.metrics
+            .set_staged_bytes(self.staged_bytes.load(Ordering::Relaxed));
+    }
 }
 
 /// Upload one staged file until the store takes it or refuses it for good,
@@ -575,6 +603,8 @@ pub struct Archiver {
     held_records: Arc<AtomicU64>,
     /// When `held_records` was last counted.
     held_refreshed: parking_lot::Mutex<Instant>,
+    /// When the gauges were last refreshed.
+    gauges_refreshed: parking_lot::Mutex<Instant>,
     /// Records released `Errored`: written nowhere, and read again only after
     /// a restart or rebalance, so the loop ends once any are counted.
     withheld: AtomicU64,
@@ -1108,6 +1138,7 @@ impl Archiver {
             uploader,
             held_records,
             held_refreshed: parking_lot::Mutex::new(Instant::now()),
+            gauges_refreshed: parking_lot::Mutex::new(Instant::now()),
             withheld: AtomicU64::new(0),
             cancel,
             scaling,
@@ -1201,6 +1232,8 @@ impl Archiver {
                 return Err(Error::Withheld { records: withheld });
             }
             self.refresh_held_records();
+            // No batch arrives while intake is paused or idle, and the uploads and buffers still move.
+            self.refresh_stale_gauges();
             tokio::select! {
                 biased; // Prioritise shutdown over data processing
 
@@ -1228,8 +1261,6 @@ impl Archiver {
                     settled.absorb(self.collect_uploads());
                     self.release_settled(settled).await;
                     self.staging.retry_removals().await;
-                    // No batch arrives while intake is paused or idle, and the uploads and buffers still move.
-                    self.refresh_gauges();
                 }
 
                 result = async {
@@ -1616,7 +1647,12 @@ impl Archiver {
         }
         let mut uploads = self.uploads.lock();
         for file in files {
-            uploads.spawn(upload_until_settled(file, Arc::clone(&self.uploader)));
+            let in_flight = UploadInFlight::new(&self.metrics, self.staging.bytes());
+            let uploader = Arc::clone(&self.uploader);
+            uploads.spawn(async move {
+                let _in_flight = in_flight;
+                upload_until_settled(file, uploader).await
+            });
         }
         settled
     }
@@ -1695,16 +1731,25 @@ impl Archiver {
         self.sink.set(open);
     }
 
+    /// Refresh the gauges when no batch has for [`GAUGE_REFRESH`].
+    fn refresh_stale_gauges(&self) {
+        if self.gauges_refreshed.lock().elapsed() >= GAUGE_REFRESH {
+            self.refresh_gauges();
+        }
+    }
+
     /// Refresh the buffer, upload, rate and scaling gauges.
     fn refresh_gauges(&self) {
+        *self.gauges_refreshed.lock() = Instant::now();
         self.metrics.update_eps();
         let stats = self.buffer.stats();
-        self.metrics
-            .set_hot_buffer_stats(stats.current_hot_buffers, stats.current_hot_bytes);
-        self.metrics.set_uploads(
-            self.uploads.lock().len(),
-            self.staging.bytes().load(Ordering::Relaxed),
+        self.metrics.set_hot_buffer_stats(
+            stats.current_hot_buffers,
+            stats.current_hot_bytes,
+            self.buffer.held_records(),
         );
+        self.metrics
+            .set_staged_bytes(self.staging.bytes().load(Ordering::Relaxed));
 
         self.metrics.set_unique_destinations(self.writers.len());
 
@@ -1796,6 +1841,8 @@ impl Archiver {
         }
         let closed = self.close_aged_writers(Busy::Skip).await;
         settled.absorb(self.dispatch_uploads(closed));
+        // The loop is inside this write, so its own refresh waits until the write lands.
+        self.refresh_stale_gauges();
         let wake_on_shutdown = retry.shutdown_seen.is_none();
         tokio::select! {
             () = tokio::time::sleep(delay) => {}

@@ -52,7 +52,7 @@ The `reason` labels:
 
 ## Gauges
 
-`kafka_lag` isn't inflated by the commit an open file holds.
+`kafka_lag` isn't inflated by the commit an open file holds. The buffer, upload, scaling and rate gauges are set after each batch and about once a second without one. While a failed local write is retried, the retry loop sets them, at most about 5 s apart. With `grpc.recv_timeout_ms` at 0, an idle listener sets them on the `buffer.flush_age_secs` timer instead.
 
 | Metric | What it holds |
 |---|---|
@@ -61,7 +61,7 @@ The `reason` labels:
 | `hot_buffers_active` | Hot buffers, at most 64, empty ones included |
 | `hot_buffers_bytes` | Bytes in the hot buffers |
 | `buffer_bytes` | The same value as `hot_buffers_bytes` |
-| `buffer_records` | The hot-buffer count, not a record count |
+| `buffer_records` | Records in the hot buffers |
 | `unique_destinations` | Archive writers open, one per destination |
 | `uploads_pending` | Staged files the store hasn't confirmed |
 | `staged_bytes` | Bytes staged and not yet uploaded |
