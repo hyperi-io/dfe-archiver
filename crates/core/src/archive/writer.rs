@@ -504,9 +504,22 @@ impl ArchiveWriter {
         None
     }
 
+    /// Give up a file no block reached: it holds no record, so it is neither
+    /// completed nor uploaded. Records are held only once their block is in the
+    /// file, and any held all the same are read again.
+    async fn discard_empty(&mut self, path: &str) {
+        self.storage.abort(path).await;
+        self.settled.errored.append(&mut self.held);
+        self.settled.errored_records += std::mem::take(&mut self.held_records);
+    }
+
     /// Roll to a new file, recording the closed file in `rolls`.
     async fn roll(&mut self, trigger: &'static str) -> Result<()> {
         if let Some(state) = self.state.take() {
+            if state.compressed_bytes == 0 {
+                self.discard_empty(&state.path).await;
+                return self.open_new_file().await;
+            }
             let compressed_bytes = state.compressed_bytes;
             let records = self.held_records;
             self.finish(&state.path).await?;
@@ -597,33 +610,35 @@ impl ArchiveWriter {
         }
     }
 
-    /// Close the writer. Returns stats for the closed file (if any was open).
+    /// Close the writer. Returns stats for the closed file, or `None` when no
+    /// file was open or the open one held nothing.
     ///
     /// # Errors
     ///
     /// Returns an error when the finishing of the file fails.
     pub async fn close(&mut self) -> Result<Option<CloseStats>> {
-        let close_stats = if let Some(state) = self.state.take() {
-            let compressed_bytes = state.compressed_bytes;
-            let records = self.held_records;
-            self.finish(&state.path).await?;
-            info!(
-                path = %state.path,
-                file_size = compressed_bytes,
-                uncompressed = state.uncompressed_bytes,
-                records,
-                "Closed archive writer"
-            );
-            Some(CloseStats {
-                compressed_bytes,
-                records,
-                trigger: None,
-            })
-        } else {
-            None
+        let Some(state) = self.state.take() else {
+            return Ok(None);
         };
-
-        Ok(close_stats)
+        let compressed_bytes = state.compressed_bytes;
+        if compressed_bytes == 0 {
+            self.discard_empty(&state.path).await;
+            return Ok(None);
+        }
+        let records = self.held_records;
+        self.finish(&state.path).await?;
+        info!(
+            path = %state.path,
+            file_size = compressed_bytes,
+            uncompressed = state.uncompressed_bytes,
+            records,
+            "Closed archive writer"
+        );
+        Ok(Some(CloseStats {
+            compressed_bytes,
+            records,
+            trigger: None,
+        }))
     }
 
     /// Close the open file if the rolling policy has expired, leaving no new
@@ -1445,6 +1460,41 @@ mod tests {
         let settled = writer.take_settled();
         assert_eq!(settled_offsets(&settled.delivered), vec![0, 1]);
         assert!(settled.errored.is_empty());
+    }
+
+    /// An append that fails on a file's first block leaves the file open with
+    /// nothing in it. However that file then ends, it is dropped: no upload,
+    /// no roll counted.
+    #[tokio::test]
+    async fn a_file_no_block_reached_is_dropped_however_it_ends() {
+        for ending in ["the next append rolls it", "close", "close_if_aged"] {
+            let backend = MockBackend::new()
+                .on_append(OnAppend::TearsAt(0))
+                .on_close(OnClose::Staged);
+            let mut writer = test_writer_on(&backend, policy(1024 * 1024, 0), "none");
+            writer
+                .append_block(block(b"first\n"))
+                .await
+                .expect_err("the first append tears");
+            let empty = writer.test_current_path().expect("kept open").to_string();
+
+            match ending {
+                "close" => assert!(writer.close().await.expect("close").is_none()),
+                "close_if_aged" => {
+                    assert!(writer.close_if_aged().await.expect("close").is_none());
+                }
+                _ => {
+                    writer
+                        .append_block(block(b"first\n"))
+                        .await
+                        .expect("the retry lands");
+                }
+            }
+
+            assert_eq!(backend.aborted(), vec![empty], "{ending}");
+            assert!(writer.take_settled().is_empty(), "{ending}");
+            assert!(writer.take_rolls().is_empty(), "{ending}");
+        }
     }
 
     /// A roll completes the old file, so its offsets settle then and the new
