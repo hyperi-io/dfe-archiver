@@ -565,9 +565,7 @@ fn live_azure(container: &str) -> Option<AzureFixture> {
     let account_name = env::var("AZURE_STORAGE_ACCOUNT").ok()?;
     let host_port = format!("{account_name}.blob.core.windows.net:443");
     if !tcp_reachable(&host_port, Duration::from_secs(3)) {
-        eprintln!(
-            "AZURE_STORAGE_ACCOUNT names {host_port}, which does not answer -- using Azurite"
-        );
+        eprintln!("the account AZURE_STORAGE_ACCOUNT names does not answer -- using Azurite");
         return None;
     }
     Some(AzureFixture {
