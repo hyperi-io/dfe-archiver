@@ -589,7 +589,9 @@ $defs:
         minimum: 0
         default: 10000
       recv_timeout_ms:
-        description: Receive timeout in milliseconds (0 = non-blocking).
+        description: |-
+          Milliseconds a receive waits for a first record. Must be above 0,
+          because an idle listener that never waits uses a whole core.
         type: integer
         format: uint64
         minimum: 0
@@ -783,9 +785,9 @@ $defs:
         default: 1024
       max_concurrent_writes:
         description: |-
-          Archive files written or closed at once, across destinations. Each
-          write compresses one flush in memory, so a small memory limit or a high
-          `compression.level` wants fewer. Must be above 0.
+          Batches written at once across destinations, and files closed at once
+          on shutdown. Each write compresses one flush in memory, so a small
+          memory limit or a high `compression.level` wants fewer. Must be above 0.
         type: integer
         format: uint
         minimum: 0

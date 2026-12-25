@@ -276,7 +276,8 @@ pub struct GrpcConfig {
     /// Records buffered from incoming RPCs before the sender is held.
     pub recv_buffer_size: usize,
 
-    /// Receive timeout in milliseconds (0 = non-blocking).
+    /// Milliseconds a receive waits for a first record. Must be above 0,
+    /// because an idle listener that never waits uses a whole core.
     pub recv_timeout_ms: u64,
 
     /// Maximum message size in bytes.
@@ -464,9 +465,9 @@ pub struct ArchiveConfig {
     /// high-cardinality keys such as per-org routing.
     pub max_writers: usize,
 
-    /// Archive files written or closed at once, across destinations. Each
-    /// write compresses one flush in memory, so a small memory limit or a high
-    /// `compression.level` wants fewer. Must be above 0.
+    /// Batches written at once across destinations, and files closed at once
+    /// on shutdown. Each write compresses one flush in memory, so a small
+    /// memory limit or a high `compression.level` wants fewer. Must be above 0.
     pub max_concurrent_writes: usize,
 
     /// S3-specific configuration

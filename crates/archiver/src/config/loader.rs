@@ -114,6 +114,13 @@ pub fn validate_config(config: &Config) -> Result<()> {
                 "grpc.listen is required when transport is 'grpc'".to_string(),
             ));
         }
+        if config.grpc.recv_timeout_ms == 0 {
+            return Err(Error::Config(
+                "grpc.recv_timeout_ms must be at least 1: at 0 a receive returns at once, \
+                 and an idle listener uses a whole core"
+                    .to_string(),
+            ));
+        }
     } else {
         if config.kafka.brokers.is_empty() {
             return Err(Error::Config("kafka.brokers cannot be empty".to_string()));
@@ -236,7 +243,7 @@ fn require_counts(config: &Config) -> Result<()> {
         (
             config.archive.max_concurrent_writes,
             "archive.max_concurrent_writes",
-            "how many archive files are written or closed at once",
+            "how many batches are written at once, and files closed at once on shutdown",
         ),
     ] {
         if value == 0 {
@@ -792,6 +799,34 @@ mod tests {
                 }
                 let err = validate_config(&config).expect_err(key);
                 assert!(err.to_string().contains(key), "{transport}: {err}");
+            }
+        }
+    }
+
+    /// A zero wait makes every receive return at once, so an idle listener's
+    /// loop never sleeps. `kafka` doesn't read the key.
+    #[test]
+    fn a_zero_receive_wait_fails_on_grpc() {
+        for (transport, recv_timeout_ms, valid) in [
+            (TRANSPORT_GRPC, 0, false),
+            (TRANSPORT_GRPC, 1, true),
+            (TRANSPORT_KAFKA, 0, true),
+        ] {
+            let mut config = Config {
+                transport: transport.to_string(),
+                ..Config::default()
+            };
+            config.grpc.recv_timeout_ms = recv_timeout_ms;
+            let checked = validate_config(&config);
+            assert_eq!(
+                checked.is_ok(),
+                valid,
+                "{transport} {recv_timeout_ms}: {checked:?}"
+            );
+            if let Err(e) = checked {
+                let message = e.to_string();
+                assert!(message.contains("grpc.recv_timeout_ms"), "{message}");
+                assert!(message.contains("at least 1"), "{message}");
             }
         }
     }
