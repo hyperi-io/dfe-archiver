@@ -12,11 +12,16 @@
 
 Delivery makes a closed file durable and only then releases its records, and is one part of [dfe-archiver](architecture.md).
 
-- Code: `crates/archiver/src/archiver.rs` and `crates/io/src/storage.rs` in `hyperi-io/dfe-archiver`
-- Image and chart: `ghcr.io/hyperi-io/dfe-archiver`, and the thin Helm chart each release assembles from the deployment contract
-- Config: `kafka.acknowledgements.enabled`, `archive.roll_interval_secs` and the `buffer.*` spool caps ([configuration.md](configuration.md))
-- Endpoints: `/livez`, `/readyz`, `/metrics` and `/scaling/pressure` on port 9090
-- Metrics: `messages_archived_total`, `uploads_pending`, `staged_bytes` and `messages_dropped_total{reason}` ([metrics.md](metrics.md))
+| Fact | Value |
+|---|---|
+| Repo | `hyperi-io/dfe-archiver` |
+| Code | `crates/archiver/src/archiver.rs` |
+| Store code | `crates/io/src/storage.rs` |
+| Image | `ghcr.io/hyperi-io/dfe-archiver` |
+| Chart | Thin Helm chart, built from the deployment contract |
+| Config | `buffer.*`, `archive.*` ([reference](configuration.md)) |
+| Endpoints | `/readyz`, `/metrics` on port 9090 |
+| Metrics | `uploads_pending`, `staged_bytes` ([all](metrics.md)) |
 
 A record's offset is released only after its file is synced or uploaded.
 
@@ -147,7 +152,7 @@ Every dropped record is counted in `messages_dropped_total` under one `reason`: 
 
 A local write that fails in a way that can clear, a full or failing disk or staging that can't be created, is never dead-lettered. The failed append is cut back to the file's last whole block, and the batch and its offsets are held as the write is retried, the waits doubling from 0.1 s to a 5 s ceiling. The loop receives nothing until the write lands, so nothing later is read or committed past it, and a disk that stays broken shows as lag and one warning.
 
-As it waits, a file the write rolled uploads at once, and another destination's file closes at its roll interval and uploads, because nothing but the store taking files frees a full staging disk. Once shutdown begins, a write still failing gets 10 s more, then its batch is released `Errored`. A file that can't be cut back, or can't complete because its sync or staging failed, is given up, with its offsets `Errored`.
+As it waits, a file the write rolled uploads at once, and another destination's file closes at its roll interval and uploads, because nothing but the store taking files frees a full staging disk. [Shutdown](#shutdown-and-restart) puts a deadline on the retries. A file that can't be cut back, or can't complete because its sync or staging failed, is given up, with its offsets `Errored`.
 
 Nothing reads an `Errored` span again short of a restart or rebalance, and scalo's consumer can't seek back to the commit floor, so the loop ends with `Error::Withheld`. The process drains, exits non-zero, and the restart reads again from the committed offset. A source that can't deliver the records again, `grpc` or `kafka` with acknowledgements off, let them go at receipt, so they are counted in `messages_dropped_total{reason="unreplayable"}` instead.
 
@@ -155,27 +160,27 @@ Nothing reads an `Errored` span again short of a restart or rebalance, and scalo
 
 What each failure does on `kafka`, and what happens to its records:
 
-<!-- doclint-disable-start DOC-TABLE-1 -->
-
 | Failure | Outcome | Records |
 |---|---|---|
-| Kill before the file is durable | The restart reads every record the file held again, and removes the staged files it left | Duplicates, up to one roll interval plus pending uploads |
-| Upload fails | File and offsets kept, upload aborted and retried, intake paused near the caps | Delayed, never lost |
-| Staged copy can't be read back | File quarantined, offsets released `Errored`, the process exits and restarts | Duplicates |
-| Store rejects the object for good, DLQ confirms | Records read back into the DLQ, offsets released | In the DLQ |
-| Store rejects the object for good, DLQ off | Offsets released `Dropped`, counted, reason logged | Dropped |
-| Local write fails in a way that can clear | Append cut back, batch and offsets held, write retried, intake held | Delayed, never lost |
-| Local write still failing 10 s into shutdown | Offsets released `Errored`, the restart reads them again | Duplicates |
-| Local file can't complete or be cut back | Offsets released `Errored`, the process exits and restarts | Duplicates |
-| Codec rejects a batch, DLQ confirms | Offsets released `Rejected` | In the DLQ |
-| Rejected for good, no DLQ backend can hold one record | That record's offset released `Dropped`, counted, reason logged, the rest to the DLQ | That record dropped |
-| Rejected for good, DLQ write fails | Offsets released `Errored`, the process exits and restarts | Duplicates |
+| Kill before the file is durable | Restart rereads the records, removes staged files | Duplicates |
+| Upload fails | File and offsets kept, upload retried | Delayed |
+| Staged copy can't be read back | Quarantined, released `Errored`, process restarts | Duplicates |
+| Store rejects the object, DLQ confirms | Records read back into the DLQ | In the DLQ |
+| Store rejects the object, DLQ off | Released `Dropped`, counted | Dropped |
+| Local write fails in a way that can clear | Batch and offsets held, write retried | Delayed |
+| Local write failing past the shutdown deadline | Released `Errored`, restart rereads them | Duplicates |
+| Local file can't complete or be cut back | Released `Errored`, process restarts | Duplicates |
+| Codec rejects a batch, DLQ confirms | Released `Rejected` | In the DLQ |
+| Rejected, no DLQ backend can hold the record | Released `Dropped`, counted, the rest go to the DLQ | Dropped |
+| Rejected, DLQ write fails | Released `Errored`, process restarts | Duplicates |
 
-<!-- doclint-disable-end -->
+Duplicates run to one roll interval plus the pending uploads.
 
 ## Shutdown and restart
 
-The run loop stops first. The drain then closes the source, so the Push listener stops answering and the Kafka consumer stops fetching but can still commit, and receives until the source reports it is empty, so every push answered before the drain is written. A source that returns nothing for 5 s without reporting empty ends the drain. Buffers flush into their files, evicted writers finish closing, every open file completes, and the uploads get 20 s. A failing write is retried until 10 s after the drain's first failure, one deadline for every destination, and then its offsets stay unreleased. A file still uploading then keeps its offsets unreleased and its staged copy on disk.
+The run loop stops first. The drain then closes the source, so the Push listener stops answering and the Kafka consumer stops fetching but can still commit, and receives until the source reports it is empty, so every push answered before the drain is written. A source that returns nothing for 5 s without reporting empty ends the drain.
+
+Buffers flush into their files. Failing writes share one deadline, 10 s after the first failure since shutdown began. A batch still failing then is released `Errored`, or counted as `unreplayable` where the source can't deliver it again. Evicted writers finish closing, every open file completes and the uploads get 20 s. A file still uploading after that keeps its offsets unreleased and its staged copy on disk.
 
 A completed staged file has a manifest beside it, `<name>.part.json`, with its object path and the length of each block. At startup the staging directory is settled before anything further is staged:
 

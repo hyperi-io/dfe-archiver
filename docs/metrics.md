@@ -14,10 +14,7 @@ The metrics listener, `0.0.0.0:9090` by default, serves `/metrics`, `/livez`, `/
 
 ## Counters
 
-Each counter only rises while the process runs:
-
-<details>
-<summary>The archiver's counters and what each counts</summary>
+Every counter starts at 0 with the process. `archive_errors_total` leaves out the closes that end a shutdown, which are logged.
 
 | Metric | What it counts |
 |---|---|
@@ -34,17 +31,15 @@ Each counter only rises while the process runs:
 | `writer_evictions_total` | Writers closed because `archive.max_writers` was reached |
 | `hot_buffer_evictions_total` | Hot buffers flushed early to free a slot for a new one |
 | `flush_operations_total` | Batches written into archive files |
-| `archive_errors_total` | Failed write, close and upload attempts while running |
+| `archive_errors_total` | Failed write, close and upload attempts |
 | `kafka_commit_errors_total` | Offset releases the transport failed |
 | `routing_errors_total` | Records routing could not read, archived under their topic |
 | `routing_fallback_total{field}` | Expression-routing fields a record lacked, by field path |
-| `staged_files_recovered_total` | Staged files a previous process left, uploaded by this one |
+| `staged_files_recovered_total` | Complete staged files from a previous process, at startup |
 | `staged_files_quarantined_total{reason}` | Staged files moved to quarantine, by reason |
 | `staged_files_removed_total{reason}` | Staged files removed at startup, by reason |
 
-</details>
-
-The `reason` labels:
+## Reason labels
 
 - `messages_dropped_total`: `refused` (the store or the codec, with the DLQ off), `dlq_too_large`, `too_deep` (with the DLQ off) or `unreplayable` (written nowhere, on `grpc` or with acknowledgements off).
 - `staged_files_quarantined_total`: `unreadable`, `incomplete`, `corrupt` or `no_store`.
@@ -52,7 +47,7 @@ The `reason` labels:
 
 ## Gauges
 
-`kafka_lag` isn't inflated by the commit an open file holds. The buffer, upload, scaling and rate gauges are set after each batch and about once a second without one. While a failed local write is retried, the retry loop sets them, at most about 5 s apart. With `grpc.recv_timeout_ms` at 0, an idle listener sets them on the `buffer.flush_age_secs` timer instead.
+`kafka_lag` isn't inflated by the commit an open file holds. The buffer, upload, scaling and rate gauges are set after each batch and about once a second without one. While a failed local write is retried, the retry loop sets them, at most about 5 s apart. A `grpc.recv_timeout_ms` above 1000 slows an idle listener to the shorter of that timeout and `buffer.flush_age_secs`.
 
 | Metric | What it holds |
 |---|---|
@@ -71,7 +66,7 @@ The `reason` labels:
 
 ## Histograms
 
-What each histogram observes:
+A batch is one buffer flush. A file holds many.
 
 | Metric | What it measures |
 |---|---|
@@ -82,10 +77,12 @@ What each histogram observes:
 
 ## Shared scalo series
 
-The archiver also feeds these series from scalo's metric groups:
+The archiver also feeds these series, which other scalo services share:
 
 - Records: `records_received_total`, `records_delivered_total`, `records_processed_total`, `records_dlq_total` and `records_error_total`.
 - Sink, by `backend`: `sink_duration_seconds` and `sink_errors_total`.
-- Buffer: `buffer_flush_total`, `buffer_flush_duration_seconds` and `buffer_flush_trigger_total`.
+- Buffer: `buffer_flush_total`, `buffer_flush_duration_seconds` and `buffer_flush_trigger_total{trigger}`.
 - Consumer: `consumer_poll_duration_seconds` and `offsets_committed_total`.
 - Memory: `memory_used_bytes` and `memory_limit_bytes`.
+- Transport, by `transport`: `transport_send_duration_seconds` (`storage`) and `transport_send_errors_total` (`http`), both on writes to the archive.
+- State: `pipeline_ready`, `scaling_circuit_open` and `scaling_memory_pressure`.

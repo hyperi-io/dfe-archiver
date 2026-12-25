@@ -204,24 +204,16 @@ A record rejected for good, by the store, the codec or the nesting check, goes t
 
 ## Components
 
-The two boxes in Figure 1, then the parts inside each:
+The steps before delivery each have a section: [receive](internals.md#two-transports-one-pipeline), [route](storage.md#routing), [buffer](internals.md#buffers-and-writers) and [write](internals.md#files-roll-by-compressed-size-or-age).
 
 | Part | Role | Page |
 |---|---|---|
 | Intake | Receive, route and buffer | [internals.md](internals.md) |
 | Output | Write and deliver | [delivery.md](delivery.md) |
 
-- Intake
-  - Receive: the Kafka consumer or the Push listener, picked by `transport` ([Two transports, one pipeline](internals.md#two-transports-one-pipeline))
-  - Route: topic, then routing fields, each segment encoded so it never names another directory ([Routing](storage.md#routing))
-  - Buffer: at most 64 hot buffers, a quarter of the memory limit between them ([Buffers and writers](internals.md#buffers-and-writers))
-- Output
-  - Write: one open file per destination, compressed frames, rolled by size or age ([Files roll by compressed size or age](internals.md#files-roll-by-compressed-size-or-age))
-  - Delivery: sync or upload, then release, with the DLQ, shutdown and disk limits ([delivery.md](delivery.md))
-
 ## External dependencies
 
-What the archiver needs beside itself, and what can stand in for each:
+On `grpc` with a `file://` destination the archiver needs neither a broker nor an object store.
 
 | Dependency | Needed for | Swappable |
 |---|---|---|
@@ -242,7 +234,7 @@ The image is the same everywhere. What changes is the transport and the destinat
 ## Design considerations
 
 - Security: every path segment is encoded, so a field value never names another directory, and every backend rejects an absolute path or a `..` segment. Store credentials come from each SDK's own chain or from a Secret as environment variables.
-- Reliability: on `kafka` with acknowledgements on, the default, no record is lost while the topic holds it. A kill or store outage costs duplicates or lag. A failed upload keeps its file and offsets and retries with backoff.
+- Reliability: on `kafka` with acknowledgements on (the default) no record is lost while the topic holds it. A kill or store outage costs duplicates or lag. A failed upload keeps its file and offsets and retries with backoff.
 - Operations: `/livez`, `/readyz`, `/metrics` and `/scaling/pressure` are on port 9090. A config change or SIGHUP reloads `kafka.batch_size` and starts an idle archiver, and any other change to the archiver's sections logs that it needs a restart.
 - Performance: upload memory stays near 64 MiB whatever the file size. Held offsets cost about 32 bytes each, which is why the roll interval drops to 300 s when they are held.
 

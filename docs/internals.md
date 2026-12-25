@@ -43,7 +43,7 @@ The binary compiles in scalo's `transport-kafka` and `transport-grpc` alone, and
 
 An archiver with no `archive.destination` starts anyway. It stays Ready, serves `/livez`, `/readyz` and `/metrics`, opens no broker connection, binds no listener, logs the reason once, reports the `work_config` health component `Degraded` and holds `pipeline_idle` at 1. A change to the `--config` file, or a SIGHUP, reloads the config, and one that names a destination starts the pipeline with no restart. The gate is scalo's (`scalo::lifecycle`), and the predicate is `Config::idle_reason`.
 
-Structural faults still refuse at startup: an unknown transport, `grpc` with no listen address, `kafka` with no brokers, and a codec or routing mode that doesn't exist.
+Startup rejects a structural fault, destination or not: an unknown transport, `grpc` with no listen address, `kafka` with no brokers, or a codec or routing mode that doesn't exist.
 
 ## Buffers and writers
 
@@ -68,9 +68,9 @@ Each destination gets a hot buffer in memory and an archive writer with one open
 | `buffer.min_free_spool_bytes` | 1/9 of the spool budget | Free bytes needed at startup |
 | `buffer.quarantine_bytes_cap` | 1/9 of the spool budget | Bytes the quarantine directory may hold |
 | `archive.max_writers` | 1024 | Archive writers open at once, closing ones included |
-| `archive.max_concurrent_writes` | 64 | Archive files written or closed at once. Each write compresses one flush in memory, so a small memory limit wants fewer |
+| `archive.max_concurrent_writes` | 64 | Batches written at once and files closed at once on shutdown |
 
-Each upload part is `archive.multipart_chunk_size`. `buffer.min_free_spool_bytes` is checked when staging holds nothing to upload. The 64-buffer count and the quarter share are fixed, not configured.
+Each write compresses one flush in memory, so lower `archive.max_concurrent_writes` under a small memory limit. Each upload part is `archive.multipart_chunk_size`. `buffer.min_free_spool_bytes` is checked when staging holds nothing to upload. The 64-buffer count and the quarter share are fixed, not configured.
 
 The spool budget is 90% of the size limit declared for the spool volume, which the chart passes in `SCALO_WRITABLE_PATH_LIMITS` for each `emptyDir` with a `sizeLimit`. So the three caps are 80%, 10% and 10% of that limit, 8, 1 and 1 GiB on the contract's 10Gi volume, and a larger volume raises all three. With no limit declared, as in docker or on a bare host, they are 8, 1 and 1 GiB. A key that is set wins.
 
@@ -101,6 +101,6 @@ The deployment contract's ScaledObject scales on CPU alone and declares no raw K
 
 `scaling_pressure` is scalo's weighted composite of the three terms `scaling_components()` registers in `crates/archiver/src/lib.rs`, served at `/scaling/pressure`. `kafka_lag` is the consumer's position lag, records past its read position, because the committed-offset lag grows by up to a roll interval of intake as long as open files hold their commit. On `grpc` nothing sets it, so it stays at zero.
 
-`buffer_depth` is the larger of the records whose offsets this pod holds over their cap and the staged bytes over theirs, because either one pauses intake. It gives all 30 points at `self_regulation.pause_above` of a cap, 0.8 by default. On direct gRPC the pod holds no offsets, so the term reads staged bytes, which stay at zero for a `file://` destination. With `kafka.acknowledgements.enabled: false` Kafka holds no offsets either, so the term reads staged bytes.
+`buffer_depth` is the larger of the records whose offsets this pod holds over their cap and the staged bytes over theirs, because either one pauses intake. It gives all 30 points at `self_regulation.pause_above` of a cap, 0.8 by default. On `grpc`, or with `kafka.acknowledgements.enabled: false`, the pod holds no offsets and the term reads staged bytes alone. Those stay at zero for a `file://` destination.
 
 `memory` is the guard's pressure ratio. An open sink circuit zeroes the composite. scalo's memory gate (`scaling.memory_gate_threshold`) sets the composite to 100, and reads the memory guard only with `scaling.runtime_feed: true`, which is off by default.

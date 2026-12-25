@@ -110,25 +110,28 @@ The rules between the crates, which nothing may break:
 - Releasing an offset and uploading a file are never `core`'s. The writer settles the offsets held on a file as it closes, or hands them to the file's pending upload, and the caller drains both with `ArchiveWriter::take_settled`, uploads, and releases through the transport.
 - `io` depends on `core` and never on `archiver`.
 - No crate but `archiver` has a binary or reads the deployment contract, so the Dockerfile and the chart have one source.
-- No crate is publishable: every one sets `publish = false`, and their version is inherited from `[workspace.package]` so the release stamp reaches every one of them.
+- No crate is publishable: every one sets `publish = false`. Each inherits its version from `[workspace.package]`, where the release stamps it.
 
 The cold build is spent on dependencies: `object_store` with its aws, gcp and azure features, `aws-lc-sys`, which compiles C, and `rdkafka-sys` through scalo, which on Linux finds librdkafka through pkg-config (its `dynamic-linking` feature). The release build points pkg-config at a static-only prefix, so the shipped binary links librdkafka statically and needs libc, libm, libgcc_s and the dynamic loader alone at run time.
 
-Change propagation follows the arrows: a `core` edit rebuilds all three, an `io` edit rebuilds `io` and `archiver`, and an `archiver` edit rebuilds itself alone. A fourth member, `dfe-archiver-bench`, depends on `core` alone and isn't in `default-members`, so a plain `cargo` command skips it and a `core` edit needs `cargo nextest run -p dfe-archiver-bench` as well.
+Change propagation follows the arrows: a `core` edit rebuilds all three, an `io` edit rebuilds `io` and `archiver`, and an `archiver` edit rebuilds itself alone. A fourth member, `dfe-archiver-bench`, depends on `core` alone and isn't in `default-members`. A plain `cargo` command skips it and a `core` edit needs `cargo nextest run -p dfe-archiver-bench` as well.
 
 ### Commands that prove a change
 
 | Command | What it covers |
 |---------|----------------|
-| `hyperi-ci check` | The pre-push gate. `make check` is the same. |
-| `cargo nextest run` | Unit, integration and container e2e. Those are not `#[ignore]`d, so it starts Kafka, LocalStack, Azurite and fake-gcs-server with the docker CLI and needs a Docker daemon. |
-| `TEST_MODE=docker cargo nextest run --run-ignored all` | Adds the Kafka and `minio://` tests, against the Redpanda and S3 store `docker compose -f docker-compose.dev.yaml up -d` starts. Without `TEST_MODE=docker` the Kafka tests read `DFE_ARCHIVER_KAFKA_BROKERS` and its SASL settings from the environment or `.env`. The GCS write tests need a real bucket: `GCS_BUCKET` with `GCS_SERVICE_ACCOUNT_KEY` or `GOOGLE_APPLICATION_CREDENTIALS`. |
-| `cargo deny check advisories` | Advisories and yanked crates. `quality.rust.audit` and `quality.rust.deny` are `blocking`, so a red advisory fails `hyperi-ci check` and CI too. |
+| `hyperi-ci check` | The pre-push gate, the same as `make check` |
+| `cargo nextest run` | Unit, integration and container e2e, on Docker |
+| `TEST_MODE=docker cargo nextest run --run-ignored all` | Adds the Kafka, `minio://` and GCS write tests |
+| `cargo deny check advisories` | Advisories and yanked crates |
+
+- The ignored tests need the compose stack, a broker or a live bucket ([what each needs](docs/testing.md#what-full-leaves-out)).
+- `quality.rust.audit` and `quality.rust.deny` are `blocking`, so an advisory fails `hyperi-ci check` and CI too.
 
 Green says less than it looks, two ways:
 
 - the `default` nextest profile sets `retries = 0` deliberately, because hyperi-ci never selects `--profile ci`. A retry there hides a real intermittent. A test pins it.
-- the `push` trigger ignores `docs/**` and `**.md`, so a docs-only push runs nothing. `pull_request` has no such filter.
+- the `push` trigger ignores `docs/**` and `**.md`, so a docs-only push starts no workflow. A docs-only pull request does start one, and its plan job skips quality and test.
 
 ### What tends to bite
 

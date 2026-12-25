@@ -46,7 +46,9 @@ Each flush appends one complete frame, framed stream or gzip member, so a file o
 | `gzip` | `.gz` | gzip members |
 | `none` | - | the lines as written |
 
-`compression.level` is unset for the codec's default, 3 for zstd and 6 for gzip. It sets the zstd level, 1 through 22, or the gzip level, 1 through 9, and a level outside the range fails at startup. `lz4`, `snappy` and `none` take no level, and one set beside them fails at startup. A `compression` block, or a `DFE_ARCHIVER_COMPRESSION__LEVEL` with no block, must name `codec` too, so a level on its own fails the load. The block takes no other key, so a `compression.enabled` fails it as well. `codec: none` writes uncompressed files.
+`compression.level` is unset for the codec's default (3 for zstd, 6 for gzip). It takes 1 through 22 for zstd and 1 through 9 for gzip. Startup rejects a level outside the range or beside `lz4`, `snappy` or `none`. `codec: none` writes uncompressed files.
+
+A `compression` block must name `codec`, so a block with `level` alone fails the load. With no block and no config file named, `DFE_ARCHIVER_COMPRESSION__LEVEL` needs `DFE_ARCHIVER_COMPRESSION__CODEC` beside it, and the flat `DFE_ARCHIVER_COMPRESSION_CODEC` won't do. The block takes no other key, so a `compression.enabled` fails the load.
 
 ## Storage backends
 
@@ -54,7 +56,7 @@ Each flush appends one complete frame, framed stream or gzip member, so a file o
 
 `s3://`, `minio://`, `gs://` (or `gcs://`) and `az://` (or `azure://`) go through the `object_store` crate. A file is staged under `buffer.spool_dir/uploads` and uploaded whole once it closes, as one multipart upload read from the staged copy. Parts are `archive.multipart_chunk_size`, 8 MiB by default and at least 5 MiB, S3's smallest part. Four are in flight per upload and `buffer.writer_parallelism` uploads run at once, so upload memory stays near 64 MiB by default whatever the file size. A failed attempt aborts its upload, and an abort that fails leaves its parts until the bucket's lifecycle rule for incomplete uploads removes them.
 
-A store's block (`archive.s3`, `archive.minio`, `archive.gcs`, `archive.azure`) that names no bucket or container takes the destination URL's. A bucket or container set in the block wins over the URL's. The S3, GCS and Azure clients start from their SDK's environment and the block's keys apply over it, an empty key leaving the environment's value alone, and MinIO reads nothing but its block.
+A store's block (`archive.s3`, `archive.minio`, `archive.gcs`, `archive.azure`) that names no bucket or container takes the destination URL's. A bucket or container set in the block wins over the URL's. The S3, GCS and Azure clients start from their SDK's environment and the block's keys apply over it (an empty key leaves the environment's value alone). MinIO reads its block alone.
 
 ## Credentials
 
@@ -77,6 +79,6 @@ An S3 endpoint over plain `http://` needs `archive.s3.allow_http: true`, and wit
 |---|---|---|
 | S3 | `aws-s3` | no endpoint, or a host under `amazonaws.com` |
 | GCS | `gcs` | every client |
-| Azure | `azure-blob` | no endpoint or emulator, or under `core.windows.net` |
+| Azure | `azure-blob` | no endpoint or one under `core.windows.net`, no emulator |
 
 MinIO and any other endpoint run `archive.tls` as written. An `archive.tls.exception` replaces the default on every store, and `cnsa2-strict` takes none. scalo logs the exception in use when the client is built at startup. The exception's keys are scalo's: [TLS exceptions](https://github.com/hyperi-io/scalo-rs/blob/main/docs/tls-exceptions.md).

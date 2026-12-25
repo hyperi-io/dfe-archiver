@@ -17,7 +17,7 @@ Which of dfe-archiver's tests run where, what they need, and the containers they
 - core is `cargo nextest run`. It runs locally, and on a pull request or a push to `main` that changes a file outside the docs.
 - full is `cargo nextest run --run-ignored all`. It runs nightly (`schedule` in `.github/workflows/ci.yml`) and before every release (`test.full.required_for_release: true`).
 
-CI runs the suite under nextest (`test.rust.nextest: true`). The metric tests read a process-global recorder, so under `cargo test`, where every test in a binary shares one process, each one runs itself again in a child process.
+CI runs the suite under nextest (`test.rust.nextest: true`). The metric tests read a process-global recorder, and `cargo test` runs every test of a binary in one process. Under it the metric tests in `crates/archiver/tests` run themselves again in a child process. The unit tests in `crates/archiver/src` don't, so run those under nextest.
 
 Core is everything not `#[ignore]`d in the three shipped crates: their unit tests, and in `crates/archiver/tests/` the smoke tests (`smoke.rs`), the integration tests (`integration/`) and the e2e tests (`e2e/`) against containers the run shares. The bench crate's tests run with `cargo nextest run -p dfe-archiver-bench`.
 
@@ -47,6 +47,6 @@ Two tests hold a container alone: the Kafka TLS test, whose broker has a private
 | GCS | `fsouza/fake-gcs-server` |
 | Kafka over TLS | the Kafka image, certificates from `alpine/openssl` |
 
-scalo's `TlsBroker` runs the TLS one. scalo picks the Kafka and OpenSSL images, and `scripts/pull-test-images.sh` names the same ones beside the other tags. nextest runs it as a setup script before the e2e binary, so no test spends its timeout on a pull, and in CI a fixture fails when its image was not pulled first.
+scalo's `TlsBroker` runs the TLS one. scalo picks the Kafka and OpenSSL images. `scripts/pull-test-images.sh` names the same ones beside the other tags. nextest runs it as a setup script before the e2e binary so no test spends its timeout on a pull. In CI a fixture fails when its image was not pulled first.
 
 The pull script and the harness start containers with the docker CLI, which follows `DOCKER_HOST` or the current docker context.

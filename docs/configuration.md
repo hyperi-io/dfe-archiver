@@ -10,7 +10,7 @@
 
 # Configuration reference
 
-The archiver reads two sets of settings from two cascades: the archiver's sections from its config file and the flat `DFE_ARCHIVER_*` variables, and scalo's runtime sections from scalo's cascade. Every key of the archiver's sections, with its type and default, is in [config-schema.yaml](config-schema.yaml), generated from `Config`.
+The archiver's sections and scalo's runtime sections read the same config files and `DFE_ARCHIVER_<SECTION>__<KEY>` variables. The archiver's sections also take flat `DFE_ARCHIVER_*` names, which beat both. Every key of the archiver's sections, with its type and default, is in [config-schema.yaml](config-schema.yaml), generated from `Config`.
 
 ## The archiver's sections
 
@@ -18,9 +18,10 @@ The archiver reads two sets of settings from two cascades: the archiver's sectio
 
 1. The flat `DFE_ARCHIVER_*` variables below. An empty value reads as unset.
 2. `DFE_ARCHIVER_<SECTION>__<KEY>`, so `DFE_ARCHIVER_GRPC__LISTEN` sets `grpc.listen`. A list takes brackets, as in `DFE_ARCHIVER_KAFKA__BROKERS=[a:9092,b:9092]`, and a plain string there fails the load.
-3. `.env` in the working directory, when no config file is named. It loads into the environment without replacing a variable set before it.
-4. The config file: `--config`, else `DFE_ARCHIVER_CONFIG`. With neither, the archiver reads the files listed under [scalo's sections](#scalos-sections).
-5. The defaults.
+3. The config file: `--config`, else `DFE_ARCHIVER_CONFIG`. With neither, the archiver reads the files listed under [scalo's sections](#scalos-sections).
+4. The defaults.
+
+With no config file named, `.env` in the working directory fills in each variable the environment doesn't set. Its values rank as items 1 and 2 do, so a flat name in `.env` beats a nested name in the environment.
 
 An unprefixed `KAFKA_BROKERS` or `ARCHIVER_DESTINATION` reaches nothing, with no warning. The file is read as written, so `${VAR}` in it stays a literal string.
 
@@ -28,7 +29,7 @@ The running pipeline reads its config once, at startup. The reloader watches the
 
 ## scalo's sections
 
-`version_check`, `metrics`, `logger`, `otel_tracing`, `health`, `self_regulation`, `scaling` and `memory` belong to scalo's runtime, which reads them from scalo's cascade, highest first:
+`version_check`, `metrics`, `logger`, `otel_tracing`, `health`, `shutdown`, `self_regulation`, `scaling` and `memory` belong to scalo's runtime, which reads them from scalo's cascade, highest first:
 
 1. The CLI flags.
 2. `DFE_ARCHIVER_<SECTION>__<KEY>`, so `DFE_ARCHIVER_SCALING__ENABLED` sets `scaling.enabled`. The flat `DFE_ARCHIVER_MEMORY_*` names below set the memory guard.
@@ -36,6 +37,8 @@ The running pipeline reads its config once, at startup. The reloader watches the
 4. The defaults.
 
 scalo resolves the config file (`--config`, else `DFE_ARCHIVER_CONFIG`) before it sets this cascade up, so the one file feeds both the archiver's sections and scalo's, however it was given.
+
+`shutdown.drain_deadline_secs` bounds the [drain](delivery.md#shutdown-and-restart), counted from the first SIGTERM or SIGINT. Unset, it is the pod's termination grace less 10 s. `0` sets no deadline.
 
 ## What the runtime sends out
 
@@ -62,7 +65,7 @@ A boolean variable takes `true`, `1`, `yes`, `false`, `0` or `no`, and anything 
 | `DFE_ARCHIVER_KAFKA_TOPIC_EXCLUDE` | `kafka.topic_exclude`, regexes that drop a discovered topic | scalo's list: Kafka's internal and `_dlq` topics |
 | `DFE_ARCHIVER_KAFKA_TOPIC_REFRESH_SECS` | `kafka.topic_refresh_secs` | `60` |
 | `DFE_ARCHIVER_KAFKA_SECURITY_PROTOCOL` | `kafka.security_protocol` | `PLAINTEXT` |
-| `DFE_ARCHIVER_KAFKA_SASL_MECHANISM` | `kafka.sasl_mechanism` | -, `PLAIN` when a user and password are set |
+| `DFE_ARCHIVER_KAFKA_SASL_MECHANISM` | `kafka.sasl_mechanism` | unset, or `PLAIN` when a user and password are set |
 | `DFE_ARCHIVER_KAFKA_SASL_USER` | `kafka.sasl_username` | - |
 | `DFE_ARCHIVER_KAFKA_SASL_PASSWORD` | `kafka.sasl_password` | - |
 | `DFE_ARCHIVER_KAFKA_TLS_CA_PATHS` | `kafka.tls.ca_paths` with `trust: bundle`, comma-separated | - |
@@ -70,7 +73,7 @@ A boolean variable takes `true`, `1`, `yes`, `false`, `0` or `no`, and anything 
 | `DFE_ARCHIVER_DLQ_ENABLED` | `dlq.enabled`. Always off on `grpc` | `true` |
 | `DFE_ARCHIVER_DLQ_MODE` | `dlq.mode` | `cascade` |
 | `DFE_ARCHIVER_DLQ_TOPIC` | `dlq.kafka.common_topic`, one topic for every entry | `dfe_archiver_dlq` |
-| `DFE_ARCHIVER_DESTINATION` | `archive.destination` | -, so the archiver idles |
+| `DFE_ARCHIVER_DESTINATION` | `archive.destination` | unset, so the archiver idles |
 | `DFE_ARCHIVER_PATH_TEMPLATE` | `archive.path_template` | `{year}/{month}/{day}/{hour}` |
 | `DFE_ARCHIVER_COMPRESSION_CODEC` | `compression.codec`: `none`, `zstd`, `lz4`, `snappy` or `gzip`, in any case. Any other value stops startup | `zstd` |
 | `DFE_ARCHIVER_FLUSH_BYTES` | `buffer.flush_bytes` | `1048576` |

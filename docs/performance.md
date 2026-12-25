@@ -21,17 +21,17 @@ The `instr` bench counts the instructions an operation of the archiver's intake 
 
 ## Running the instruction counts
 
-The bench is the `instr` target of `crates/dfe-archiver-bench`, a member the shipped build never builds. On the quiet bench mule, in this order:
+The bench is the `instr` target of `crates/dfe-archiver-bench`, a member the shipped build never builds. On a quiet bare-metal host, in this order:
 
-1. Take the lease, `hyperi-ai coord lease take bench-<mule> --mode exclusive`, and read `hyperi-ai coord lease show`.
+1. Reserve the host, so nothing else runs on it until the counts are in.
 2. Check the 1-minute load average is under 0.1.
 3. Build unpinned: `cargo bench -p dfe-archiver-bench --bench instr --no-run`.
 4. Pick one logical CPU on each of two physical performance cores (`/sys/devices/cpu_core/cpus`, cores from the `lscpu -e` CORE column) and leave their SMT siblings idle.
 5. Warm both together for 45 s, one `taskset -c <cpu> timeout 45 sh -c 'while :; do :; done'` on each.
 6. Run pinned to both, with `perf` on `PATH` and the `gungraun-runner` `Cargo.lock` resolves (`hyperi-ci bench install-runner`).
-7. Read `hyperi-ai herd top <mule>` each minute of the run and `coord lease show` after it, then release the lease.
+7. Watch the host's load through the run, and count again if anything else ran.
 
-Steps 2 to 6 can go as one `hyperi-ai remote run --bench --host <mule> -- <cmd>` job. The `bench:` block in `.hyperi-ci.yaml` names the target for the `hyperi-ci bench` verbs. `hyperi-ci bench table --before <rev> --after <rev> --build-only --out <dir>` builds both revisions into one bundle, `--wait-load <dir> --cpus <a>,<b>` waits for a quiet host and warms the CPUs, and `--reuse <dir> --cpus <a>,<b>` reads both sides in three ABBA blocks and writes `table.tsv`. A repo with no baseline adds `--first-baseline` to the build and the read. Without the verbs:
+The `bench:` block in `.hyperi-ci.yaml` names the target for the `hyperi-ci bench` verbs. `hyperi-ci bench table --before <rev> --after <rev> --build-only --out <dir>` builds both revisions into one bundle, `--wait-load <dir> --cpus <a>,<b>` waits for a quiet host and warms the CPUs, and `--reuse <dir> --cpus <a>,<b>` reads both sides in three ABBA blocks and writes `table.tsv`. A repo with no baseline adds `--first-baseline` to the build and the read. Without the verbs:
 
 ```bash
 taskset -c <a>,<b> cargo bench -p dfe-archiver-bench --bench instr -- --default-tool=perf --nocapture
@@ -61,6 +61,7 @@ None yet.
 
 W1 is one poll of B = 100 JSON audit messages on the topic `events`, cycled from 8 events (`benches/instr/fixtures/w1/events.ndjson`), taken one stage further by each arm in the order the archiver runs them. The router runs on expression mode over `_org_id` and `event_type`.
 
+<!-- One table a workload holds each count beside its provenance, in the same columns in every repo. -->
 <!-- doclint-disable-start DOC-TABLE-1 -->
 
 | Arm | Adds | Path | N | B | Unit | Instructions a batch | CPU time | Revision | Fixture fingerprint | Standing | Cold | Runs |
@@ -77,6 +78,7 @@ W1 path files: `crates/core/src/routing/mod.rs`, `crates/core/src/types.rs` and 
 
 W2 is one staged block of B = 1,000 newline-joined records from the same events, compressed as the writer compresses it. The codec arms don't nest, so they are A/B against one another.
 
+<!-- The same columns as W1's table, for the same reason. -->
 <!-- doclint-disable-start DOC-TABLE-1 -->
 
 | Arm | Adds | Path | N | B | Unit | Instructions a batch | CPU time | Revision | Fixture fingerprint | Standing | Cold | Runs |
