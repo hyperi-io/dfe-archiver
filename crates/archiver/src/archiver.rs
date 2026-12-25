@@ -50,8 +50,8 @@ use scalo::transport::filter::FilteredDlqEntry;
 use scalo::transport::{DeadLetterReason, DeliveryStatus, KafkaToken, SinkConfirmation};
 use scalo::{AckHeldSource, SelfRegulationGovernor};
 use std::path::Path;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
@@ -61,9 +61,6 @@ use tracing::{debug, error, info, instrument, trace, warn};
 /// How long the shutdown drain waits on a closed source that returns nothing
 /// and never reports it is empty.
 const DRAIN_IDLE_LIMIT: Duration = Duration::from_secs(5);
-
-/// How many archive writers one write or close round drives at once.
-const WRITERS_AT_ONCE: usize = 64;
 
 /// How long the shutdown drain waits for staged files to upload. What is still
 /// uploading then is read again after the restart.
@@ -85,8 +82,9 @@ const WRITE_RETRY_FIRST: Duration = Duration::from_millis(100);
 /// The longest wait between two attempts at one local write.
 const WRITE_RETRY_MAX: Duration = Duration::from_secs(5);
 
-/// How long a local write that keeps failing is retried once shutdown begins.
-/// A batch still failing then is withheld: read again after the restart.
+/// How long the shutdown retries failing local writes, all of them together,
+/// from the first failure. A batch still failing then is withheld: read again
+/// after the restart.
 const DRAIN_WRITE_RETRY_LIMIT: Duration = Duration::from_secs(10);
 
 /// The share of the memory limit held offsets may take before intake pauses.
@@ -247,6 +245,9 @@ async fn upload_until_settled(file: PendingFile, uploader: Arc<Uploader>) -> Set
             let _slot = uploader.slots.acquire().await.ok();
             upload.attempt().await
         };
+        if result.is_err() {
+            uploader.metrics.record_error();
+        }
         match result {
             Ok(()) => {
                 uploader.sink.set(false);
@@ -292,7 +293,6 @@ async fn upload_until_settled(file: PendingFile, uploader: Arc<Uploader>) -> Set
                 return Settled::errored(offsets, records);
             }
             Err(e) => {
-                uploader.metrics.record_error();
                 uploader.metrics.record_sink_error(uploader.backend);
                 uploader.sink.set(true);
                 let delay = upload_retry_delay(attempt);
@@ -559,16 +559,8 @@ enum Busy {
 enum WriteStop {
     /// Refused for good: retrying the same records gets the same answer.
     Refused(Error),
-    /// Still failing once shutdown had waited `DRAIN_WRITE_RETRY_LIMIT`.
+    /// Still failing at the shutdown's `write_deadline`.
     GaveUp(Error),
-}
-
-/// The retries of one batch's write.
-#[derive(Default)]
-struct WriteRetry {
-    failures: u32,
-    /// When shutdown was first seen while retrying.
-    shutdown_seen: Option<Instant>,
 }
 
 /// Main archiver pipeline
@@ -618,6 +610,9 @@ pub struct Archiver {
     withheld: AtomicU64,
     /// Cancellation token for graceful shutdown
     cancel: CancellationToken,
+    /// When every local write still failing gives up, set by the first to fail
+    /// after shutdown began, so batches that fail one after another share it.
+    write_deadline: OnceLock<tokio::time::Instant>,
     /// The unified KEDA `ScalingPressure` engine. The metrics listener serves it
     /// at `/scaling/pressure` and the scalo runtime copies it into the
     /// `scaling_pressure` gauge once a second. The components are registered via
@@ -1152,6 +1147,7 @@ impl Archiver {
             gauges_refreshed: parking_lot::Mutex::new(Instant::now()),
             withheld: AtomicU64::new(0),
             cancel,
+            write_deadline: OnceLock::new(),
             scaling,
             sink,
             memory_guard,
@@ -1491,7 +1487,7 @@ impl Archiver {
         // Writes overlap on this task, without spawning new ones.
         let written: Vec<_> = futures::stream::iter(staged)
             .map(|batch| async move { self.write_batch(batch).await })
-            .buffer_unordered(WRITERS_AT_ONCE)
+            .buffer_unordered(self.startup_config.archive.max_concurrent_writes)
             .collect()
             .await;
 
@@ -1815,15 +1811,15 @@ impl Archiver {
 
     /// Decide what a failed write of `destination`'s batch does next: `None` to
     /// write it again after a backoff, or why it stops. A failure no retry
-    /// changes stops at once. Any other is retried until shutdown has waited
-    /// `DRAIN_WRITE_RETRY_LIMIT` on it.
+    /// changes stops at once. Any other is retried until the `write_deadline`
+    /// of a shutdown, and `failures` counts them.
     ///
     /// While it waits, aged files of the writers no write holds close and
     /// upload into `settled`, because a full staging disk frees only as the
     /// store takes files.
     async fn after_write_failure(
         &self,
-        retry: &mut WriteRetry,
+        failures: &mut u32,
         destination: &str,
         error: Error,
         settled: &mut Settled,
@@ -1835,12 +1831,14 @@ impl Archiver {
         if error.is_permanent() {
             return Some(WriteStop::Refused(error));
         }
-        retry.failures = retry.failures.saturating_add(1);
-        if self.cancel.is_cancelled() {
-            let since = *retry.shutdown_seen.get_or_insert_with(Instant::now);
-            if since.elapsed() >= DRAIN_WRITE_RETRY_LIMIT {
-                return Some(WriteStop::GaveUp(error));
-            }
+        *failures = failures.saturating_add(1);
+        let deadline = self.cancel.is_cancelled().then(|| {
+            *self
+                .write_deadline
+                .get_or_init(|| tokio::time::Instant::now() + DRAIN_WRITE_RETRY_LIMIT)
+        });
+        if deadline.is_some_and(|deadline| tokio::time::Instant::now() >= deadline) {
+            return Some(WriteStop::GaveUp(error));
         }
         if matches!(
             sink_confirmation(&self.startup_config.archive),
@@ -1848,7 +1846,7 @@ impl Archiver {
         ) {
             self.sink.set(true);
         }
-        let delay = Backoff::new(WRITE_RETRY_FIRST, WRITE_RETRY_MAX).delay(retry.failures);
+        let delay = Backoff::new(WRITE_RETRY_FIRST, WRITE_RETRY_MAX).delay(*failures);
         if log_state_change(&self.log_guards.write_failing, true) {
             warn!(
                 destination,
@@ -1858,7 +1856,7 @@ impl Archiver {
         } else {
             debug!(
                 destination,
-                attempt = retry.failures,
+                attempt = *failures,
                 retry_in_ms = delay.as_millis(),
                 error = %error,
                 "A local archive write failed again"
@@ -1868,10 +1866,10 @@ impl Archiver {
         settled.absorb(self.dispatch_uploads(closed));
         // The loop is inside this write, so its own refresh waits until the write lands.
         self.refresh_stale_gauges();
-        let wake_on_shutdown = retry.shutdown_seen.is_none();
+        let retry_at = tokio::time::Instant::now() + delay;
         tokio::select! {
-            () = tokio::time::sleep(delay) => {}
-            () = self.cancel.cancelled(), if wake_on_shutdown => {}
+            () = tokio::time::sleep_until(deadline.map_or(retry_at, |last| last.min(retry_at))) => {}
+            () = self.cancel.cancelled(), if deadline.is_none() => {}
         }
         None
     }
@@ -1898,7 +1896,7 @@ impl Archiver {
             "Starting batch write"
         );
 
-        let mut retry = WriteRetry::default();
+        let mut failures: u32 = 0;
         let mut settled = Settled::default();
         let outcome = {
             let writer_arc = self.writer_for(batch.destination.as_str()).await;
@@ -1925,7 +1923,7 @@ impl Archiver {
                         settled.absorb(self.dispatch_uploads(writer.take_settled()));
                         if let Some(stop) = self
                             .after_write_failure(
-                                &mut retry,
+                                &mut failures,
                                 batch.destination.as_str(),
                                 e,
                                 &mut settled,
@@ -1946,10 +1944,10 @@ impl Archiver {
             Err(WriteStop::Refused(e)) => return (Written::Refused(batch, e), settled),
             Err(WriteStop::GaveUp(e)) => return (Written::Withheld(batch, e), settled),
         };
-        if retry.failures > 0 && log_state_change(&self.log_guards.write_failing, false) {
+        if failures > 0 && log_state_change(&self.log_guards.write_failing, false) {
             info!(
                 destination = %batch.destination,
-                attempts = retry.failures + 1,
+                attempts = failures + 1,
                 "Local archive writes recovered; the held batch is written"
             );
         }
@@ -2174,7 +2172,7 @@ impl Archiver {
     /// still uploading then keeps its records unreleased, to be read again.
     ///
     /// The drain cancels the loop's token itself, so after a loop that ended
-    /// on its own a write that keeps failing still gives up after
+    /// on its own the writes that keep failing still give up after
     /// `DRAIN_WRITE_RETRY_LIMIT` and the process can exit.
     #[instrument(skip(self))]
     pub async fn drain(&self) {
@@ -2265,7 +2263,7 @@ impl Archiver {
                     writer.take_settled()
                 }
             }))
-            .buffer_unordered(WRITERS_AT_ONCE)
+            .buffer_unordered(self.startup_config.archive.max_concurrent_writes)
             .collect()
             .await;
 
@@ -2565,12 +2563,12 @@ impl Archiver {
 mod tests {
     use super::Archiver;
     use super::{
-        Backoff, RefusedFile, Screened, SinkCircuit, UPLOAD_RETRY_FIRST, UPLOAD_RETRY_MAX,
-        Uploader, WRITE_RETRY_FIRST, WRITE_RETRY_MAX, buffer_config, buffer_message,
-        dead_letter_refused_file, held_record_cap, leased_bytes, publish_kafka_lag, received_bytes,
-        record_files_opened, record_rolls, record_routing_fallbacks, restart_required_changes,
-        sampled_reason, screen_dead_letters, sink_confirmation, spawn_dlq, upload_retry_delay,
-        upload_slots, upload_until_settled,
+        Backoff, DRAIN_WRITE_RETRY_LIMIT, RefusedFile, Screened, SinkCircuit, UPLOAD_RETRY_FIRST,
+        UPLOAD_RETRY_MAX, Uploader, WRITE_RETRY_FIRST, WRITE_RETRY_MAX, buffer_config,
+        buffer_message, dead_letter_refused_file, held_record_cap, leased_bytes, publish_kafka_lag,
+        received_bytes, record_files_opened, record_rolls, record_routing_fallbacks,
+        restart_required_changes, sampled_reason, screen_dead_letters, sink_confirmation,
+        spawn_dlq, upload_retry_delay, upload_slots, upload_until_settled,
     };
     use crate::config::{SharedConfig, validate_config};
     use crate::metrics::ArchiverMetrics;
@@ -2579,7 +2577,7 @@ mod tests {
     use dfe_archiver_core::OffsetSet;
     use dfe_archiver_core::archive::Settled;
     use dfe_archiver_core::archive::{ArchiveWriter, PendingFile, RollingPolicy};
-    use dfe_archiver_core::buffer::DEFAULT_SPOOL_DIR;
+    use dfe_archiver_core::buffer::{DEFAULT_SPOOL_DIR, StagedBatch};
     use dfe_archiver_core::compression::{Codec, Compression, compress_block};
     use dfe_archiver_core::config::{
         ArchiveConfig, Config, RoutingConfig, TRANSPORT_GRPC, TRANSPORT_KAFKA,
@@ -3055,15 +3053,16 @@ mod tests {
         );
         assert_eq!(settled.errored_records, 7, "the records are withheld");
         assert_eq!(settled.delivered_records + settled.dropped_records, 0);
-        assert!(
-            manager
-                .render()
-                .lines()
-                .any(|line| line
-                    == r#"archiver_staged_files_quarantined_total{reason="unreadable"} 1"#),
-            "{}",
-            manager.render()
-        );
+        let rendered = manager.render();
+        for expected in [
+            r#"archiver_staged_files_quarantined_total{reason="unreadable"} 1"#,
+            "archiver_archive_errors_total 1",
+        ] {
+            assert!(
+                rendered.lines().any(|line| line == expected),
+                "no {expected}:\n{rendered}"
+            );
+        }
     }
 
     /// The default spool directory is absolute, because the container working
@@ -3739,6 +3738,130 @@ mod tests {
         );
     }
 
+    /// An archiver on `transport` with no broker or sender behind it, archiving
+    /// to `dir/archive` with `at_once` writes at a time.
+    async fn unconnected(
+        dir: &Path,
+        transport: &str,
+        at_once: usize,
+        metrics: &Arc<ArchiverMetrics>,
+    ) -> Archiver {
+        let mut config = Config {
+            transport: transport.to_string(),
+            ..Config::default()
+        };
+        config.kafka.brokers = vec!["127.0.0.1:1".to_string()];
+        config.kafka.topics = vec!["events".to_string()];
+        config.grpc.listen = Some("127.0.0.1:0".to_string());
+        config.archive.destination = format!("file://{}", dir.join("archive").display());
+        config.archive.max_concurrent_writes = at_once;
+        config.buffer.spool_dir = dir.join("spool").display().to_string();
+        // A temporary directory can hold less than the default asks for.
+        config.buffer.min_free_spool_bytes = Some(0);
+        config.dlq.enabled = false;
+        // Reservations only, so the host's memory use adds nothing to the composite.
+        let guard = Arc::new(MemoryGuard::with_usage_source(
+            MemoryGuardConfig::default(),
+            UsageSource::Reservations,
+        ));
+        Archiver::new(
+            SharedConfig::new(config),
+            Arc::clone(metrics),
+            guard,
+            None,
+            None,
+        )
+        .await
+        .expect("archiver")
+    }
+
+    /// One record for each of `count` destinations, as a batch each.
+    fn a_batch_each(archiver: &Archiver, count: i64) -> Vec<StagedBatch> {
+        for offset in 0..count {
+            let record = KafkaMessage::for_test(b"{}".to_vec(), "events", 0, offset);
+            let flushed = archiver.buffer.push(&format!("dest-{offset}"), record);
+            assert!(flushed.is_empty(), "one record flushed its buffer");
+        }
+        archiver.buffer.flush_all()
+    }
+
+    /// Writes that fail one after another at shutdown share one deadline, and
+    /// every record they held is released uncommitted.
+    #[tokio::test]
+    async fn writes_still_failing_at_shutdown_give_up_at_one_deadline() {
+        let manager = scalo::metrics::MetricsManager::with_config(
+            scalo::metrics::MetricsConfig::offline("archiver"),
+        );
+        let metrics = Arc::new(ArchiverMetrics::register(&manager, "test"));
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let archiver = unconnected(dir.path(), TRANSPORT_KAFKA, 2, &metrics).await;
+        std::fs::write(dir.path().join("archive"), b"").expect("block the archive directory");
+        let batches = a_batch_each(&archiver, 7);
+
+        tokio::time::pause();
+        let started = tokio::time::Instant::now();
+        archiver.shutdown();
+        let settled = archiver.write_staged(batches).await;
+        let took = started.elapsed();
+        assert!(
+            took >= DRAIN_WRITE_RETRY_LIMIT
+                && took < DRAIN_WRITE_RETRY_LIMIT + Duration::from_secs(1),
+            "seven batches, two at a time, gave up after {took:?}"
+        );
+        assert_eq!(archiver.withheld.load(Ordering::Relaxed), 7);
+        assert_eq!(settled.delivered_records, 0);
+    }
+
+    /// `archive.max_concurrent_writes` bounds the writes of one round and the
+    /// closes of one round.
+    #[tokio::test]
+    async fn max_concurrent_writes_bounds_writes_and_closes() {
+        const LONG_ENOUGH: Duration = Duration::from_millis(500);
+        let manager = scalo::metrics::MetricsManager::with_config(
+            scalo::metrics::MetricsConfig::offline("archiver"),
+        );
+        let metrics = Arc::new(ArchiverMetrics::register(&manager, "test"));
+        let closed = || -> u64 {
+            manager
+                .render()
+                .lines()
+                .find_map(|line| line.strip_prefix("archiver_files_closed_total "))
+                .map_or(0, |count| count.parse().expect("a count"))
+        };
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let archiver = unconnected(dir.path(), TRANSPORT_KAFKA, 2, &metrics).await;
+
+        // A write opens its destination's writer, and a failing one keeps its
+        // place in the round.
+        let archive = dir.path().join("archive");
+        std::fs::write(&archive, b"").expect("block the archive directory");
+        let failing = archiver.write_staged(a_batch_each(&archiver, 5));
+        assert!(tokio::time::timeout(LONG_ENOUGH, failing).await.is_err());
+        assert_eq!(archiver.writers.len(), 2, "writes in progress at once");
+
+        std::fs::remove_file(&archive).expect("unblock the archive directory");
+        archiver.write_staged(a_batch_each(&archiver, 5)).await;
+        assert_eq!(archiver.writers.len(), 5);
+
+        // The two least recently used close first, and locked they keep their places.
+        let writers = archiver.writers.snapshot();
+        let mut locked = Vec::new();
+        for (_, writer) in writers.iter().rev().take(2) {
+            locked.push(writer.lock().await);
+        }
+        let closing = archiver.close_all_writers();
+        tokio::pin!(closing);
+        assert!(
+            tokio::time::timeout(LONG_ENOUGH, &mut closing)
+                .await
+                .is_err()
+        );
+        assert_eq!(closed(), 0, "a third close began beside two in progress");
+        drop(locked);
+        closing.await;
+        assert_eq!(closed(), 5);
+    }
+
     /// The `buffer_depth` term is the larger of held records and staged bytes
     /// over their caps, full where the inbound brake pauses intake.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -3750,35 +3873,7 @@ mod tests {
 
         for transport in [TRANSPORT_KAFKA, TRANSPORT_GRPC] {
             let dir = tempfile::TempDir::new().expect("temp dir");
-            let mut config = Config {
-                transport: transport.to_string(),
-                ..Config::default()
-            };
-            // Neither a broker nor a sender is needed to build the archiver.
-            config.kafka.brokers = vec!["127.0.0.1:1".to_string()];
-            config.kafka.topics = vec!["events".to_string()];
-            config.grpc.listen = Some("127.0.0.1:0".to_string());
-            config.archive.destination = format!("file://{}", dir.path().display());
-            config.buffer.spool_dir = dir.path().join("spool").display().to_string();
-            config.dlq.enabled = false;
-            // Reservations only, so the host's memory use adds nothing to the composite.
-            let guard = Arc::new(MemoryGuard::with_usage_source(
-                MemoryGuardConfig::default(),
-                UsageSource::Reservations,
-            ));
-            let scaling = Arc::new(ScalingPressure::new(
-                ScalingPressureConfig::default(),
-                crate::scaling_components(),
-            ));
-            let archiver = Archiver::new(
-                SharedConfig::new(config),
-                Arc::clone(&metrics),
-                guard,
-                None,
-                Some(Arc::clone(&scaling)),
-            )
-            .await
-            .expect("archiver");
+            let archiver = unconnected(dir.path(), transport, 64, &metrics).await;
             let pause_above = scalo::SelfRegulationConfig::default().pause_above;
             #[expect(
                 clippy::cast_possible_truncation,
@@ -3805,7 +3900,7 @@ mod tests {
                 archiver.held_records.store(held, Ordering::Relaxed);
                 staged.store(staged_bytes, Ordering::Relaxed);
                 archiver.refresh_gauges();
-                let composite = scaling.calculate();
+                let composite = archiver.scaling.calculate();
                 assert!(
                     (composite - points).abs() < 0.5,
                     "{transport} holding {held} records and {staged_bytes} bytes: \

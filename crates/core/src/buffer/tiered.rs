@@ -704,27 +704,44 @@ mod tests {
         assert_eq!(manager.stats().current_hot_bytes, manager.held_bytes());
     }
 
+    /// A buffer's age runs from the first record it holds, so an idle spell
+    /// before that record doesn't count and a later record doesn't restart it.
     #[test]
-    fn a_first_record_after_an_idle_spell_waits_for_its_batch() {
+    fn a_buffer_ages_from_its_first_record() {
         let mut config = config_with(10, 1024 * 1024);
         config.hot_buffer_age_secs = 30;
         let manager = TieredBufferManager::new(config);
+        let a_minute_passes = || {
+            manager
+                .hot_buffers
+                .get_mut("dest")
+                .expect("a drained buffer stays")
+                .first_record_at = Instant::now()
+                .checked_sub(Duration::from_secs(60))
+                .expect("the host has been up for a minute");
+        };
         let before = manager.push("dest", make_message(b"before", "t", 0));
         assert!(before.is_empty());
         manager.flush_all();
-        let minute_ago = Instant::now()
-            .checked_sub(Duration::from_secs(60))
-            .expect("the host has been up for a minute");
-        manager
-            .hot_buffers
-            .get_mut("dest")
-            .expect("a drained buffer stays")
-            .first_record_at = minute_ago;
+        a_minute_passes();
 
         let pushed = manager.push("dest", make_message(b"after", "t", 1));
         assert!(pushed.is_empty(), "the first record flushed on its own");
         assert!(manager.flush_aged().is_empty());
-        assert_eq!(manager.flush_all()[0].record_count, 1);
+
+        a_minute_passes();
+        let pushed = manager.push("dest", make_message(b"later", "t", 2));
+        assert_eq!(pushed.len(), 1, "the second record restarted the age");
+        assert_eq!(pushed[0].record_count, 2);
+        assert_eq!(pushed[0].trigger, FlushTrigger::Age);
+
+        let pushed = manager.push("dest", make_message(b"quiet", "t", 3));
+        assert!(pushed.is_empty());
+        a_minute_passes();
+        let aged = manager.flush_aged();
+        assert_eq!(aged.len(), 1, "no later record, so the timer flushes it");
+        assert_eq!(aged[0].record_count, 1);
+        assert_eq!(aged[0].trigger, FlushTrigger::Age);
     }
 
     /// No more than `max_hot_buffers` destinations buffer at once, and the

@@ -115,7 +115,6 @@ tempfile = ">=3.27, <4"
 # Scoped env-var set/restore without the workspace-forbidden `unsafe`.
 temp-env = ">=0.3.6, <0.4"
 criterion = { version = ">=0.8.2, <0.9", features = ["html_reports", "async_tokio"] }
-proptest = ">=1.12.0, <2"
 walkdir = ">=3.1.1, <4"
 reqwest = ">=0.13.5, <0.14"
 rcgen = { version = ">=0.14.12, <0.15", default-features = false, features = ["aws_lc_rs", "pem"] }

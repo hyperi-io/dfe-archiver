@@ -39,4 +39,3 @@ routing:
 compression:
   codec: "zstd"
   level: 3
-  enabled: true

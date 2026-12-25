@@ -101,7 +101,8 @@ fn counter(manager: &MetricsManager, name: &str) -> u64 {
         .sum()
 }
 
-/// The unlabelled archiver gauge `name`, or `None` before anything set it.
+/// The unlabelled archiver gauge `name`. A registered gauge reads 0 until
+/// something sets it, so a wait for 0 alone shows nothing was published.
 fn gauge(manager: &MetricsManager, name: &str) -> Option<f64> {
     let prefix = format!("archiver_{name} ");
     manager
@@ -548,10 +549,21 @@ async fn a_store_that_fails_until_it_recovers_loses_nothing() {
         0,
         "a record was counted archived before its file reached the store"
     );
+    let staged = || ["uploads_pending", "staged_bytes"].map(|name| gauge(&manager, name));
+    wait_until("the gauges show the file waiting for the store", || async {
+        staged()
+            .into_iter()
+            .all(|gauge| gauge.is_some_and(|value| value > 0.0))
+    })
+    .await;
 
     store.create_bucket(BUCKET).await;
     wait_until("every record landed once the store came back", || async {
         counter(&manager, "messages_archived_total") >= 20
+    })
+    .await;
+    wait_until("the gauges show nothing waiting for the store", || async {
+        staged() == [Some(0.0); 2]
     })
     .await;
     stop(&archiver, running).await;
@@ -799,7 +811,8 @@ async fn a_refused_batch_drops_only_the_record_no_dlq_can_hold() {
 /// A local write that fails in a way that can clear holds its batch and
 /// retries it: nothing is dead-lettered, dropped or committed, the loop keeps
 /// running, and once the disk recovers every record lands once and the commit
-/// follows -- a 13 MB record included.
+/// follows -- a 13 MB record included. A shutdown with the disk still failing
+/// gives its records up uncommitted.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_local_write_failure_holds_the_batch_until_the_disk_recovers() {
     if common::in_own_process(module_path!(), scalo::test_name!()).await {
@@ -867,6 +880,33 @@ async fn a_local_write_failure_holds_the_batch_until_the_disk_recovers() {
         Some(21),
         "the commit follows once the held records are archived"
     );
+    // Its consumer holds the partition until it drops.
+    drop(archiver);
+
+    let second = self::archiver(&config, &metrics).await;
+    block_staging(spool.path());
+    let failed = counter(&manager, "archive_errors_total");
+    kafka.produce("events", &records(21..41)).await;
+    let running = tokio::spawn({
+        let second = Arc::clone(&second);
+        async move { second.run().await }
+    });
+    wait_until("the second archiver's write failed", || async {
+        counter(&manager, "archive_errors_total") > failed
+    })
+    .await;
+    second.shutdown();
+    let ended = running.await.expect("loop task");
+    assert!(
+        matches!(ended, Err(dfe_archiver::Error::Withheld { records }) if records > 0),
+        "the loop must end with the withheld records, for main to exit non-zero: {ended:?}"
+    );
+    second.drain().await;
+    assert_eq!(
+        kafka.committed(GROUP, "events"),
+        Some(21),
+        "the commit passed records whose write never landed"
+    );
     assert_eq!(counter(&manager, "messages_dropped_total"), 0);
     assert_eq!(counter(&manager, "messages_dlq_total"), 0);
 }
@@ -915,17 +955,9 @@ async fn push_to(config: &Config, key: &str, ids: std::ops::Range<u64>) {
 /// The ids of every record archived under `dir`'s `file://` archive.
 fn archived_ids(dir: &Path) -> Vec<u64> {
     let mut lines = Vec::new();
-    let mut stack = vec![dir.join("archive")];
-    while let Some(dir) = stack.pop() {
-        for entry in std::fs::read_dir(&dir).expect("read archive dir") {
-            let path = entry.expect("dir entry").path();
-            if path.is_dir() {
-                stack.push(path);
-            } else {
-                let text = std::fs::read_to_string(&path).expect("read archive file");
-                lines.extend(text.lines().map(str::to_string));
-            }
-        }
+    for path in common::files_under(&dir.join("archive")) {
+        let text = std::fs::read_to_string(&path).expect("read archive file");
+        lines.extend(text.lines().map(str::to_string));
     }
     ids(&lines)
 }
@@ -1008,9 +1040,13 @@ async fn the_gauges_follow_between_batches() {
         async move { archiver.run().await }
     });
     push_all(&config, 0..3).await;
+    let rate = || gauge(&manager, "events_per_second");
+    wait_until("the rate counted the records", || async {
+        rate().is_some_and(|rate| rate > 0.0)
+    })
+    .await;
     wait_until("the gauges show three records waiting", || async {
-        gauge(&manager, "buffer_records") == Some(3.0)
-            && gauge(&manager, "events_per_second") == Some(0.0)
+        gauge(&manager, "buffer_records") == Some(3.0) && rate() == Some(0.0)
     })
     .await;
     stop(&archiver, running).await;
@@ -1112,24 +1148,6 @@ async fn push_keyless(config: &Config, ids: std::ops::Range<u64>) {
     }
 }
 
-/// Every file under `dir`'s `file://` archive, as its path below the archive root.
-fn archived_files(dir: &Path) -> Vec<std::path::PathBuf> {
-    let root = dir.join("archive");
-    let mut files = Vec::new();
-    let mut stack = vec![root.clone()];
-    while let Some(dir) = stack.pop() {
-        for entry in std::fs::read_dir(&dir).expect("read archive dir") {
-            let path = entry.expect("dir entry").path();
-            if path.is_dir() {
-                stack.push(path);
-            } else {
-                files.push(path.strip_prefix(&root).expect("below root").to_path_buf());
-            }
-        }
-    }
-    files
-}
-
 /// With no routing config, a record pushed with no routing key lands under its
 /// `_source` and then its `_org_id`, with no topic folder above them.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1162,10 +1180,8 @@ async fn a_keyless_pushed_record_lands_under_its_source_and_org_by_default() {
         counter(&manager, "messages_archived_total") >= 3
     })
     .await;
-    wait_until("the gauges fell to zero with no further batch", || async {
-        ["hot_buffers_bytes", "uploads_pending", "events_per_second"]
-            .iter()
-            .all(|name| gauge(&manager, name) == Some(0.0))
+    wait_until("the hot buffers emptied with no further batch", || async {
+        gauge(&manager, "hot_buffers_bytes") == Some(0.0)
     })
     .await;
     assert!(
@@ -1177,9 +1193,11 @@ async fn a_keyless_pushed_record_lands_under_its_source_and_org_by_default() {
     );
     stop(&archiver, running).await;
 
-    let files = archived_files(dir.path());
+    let root = dir.path().join("archive");
+    let files = common::files_under(&root);
     assert!(!files.is_empty(), "nothing was archived");
     for file in &files {
+        let file = file.strip_prefix(&root).expect("below root");
         let parts: Vec<String> = file
             .components()
             .map(|part| part.as_os_str().to_string_lossy().into_owned())
@@ -1252,6 +1270,10 @@ async fn a_file_the_store_refuses_at_upload_dead_letters_every_record() {
         counter(&manager, "messages_dropped_total"),
         0,
         "nothing is dropped"
+    );
+    assert!(
+        counter(&manager, "archive_errors_total") > 0,
+        "an upload the store refused is a failed attempt"
     );
     assert_eq!(counter(&manager, "messages_dlq_total"), 20);
     assert_eq!(counter(&manager, "messages_archived_total"), 0);

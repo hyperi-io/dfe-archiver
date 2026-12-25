@@ -17,24 +17,6 @@ use dfe_archiver::config::{ArchiveConfig, Config, TRANSPORT_GRPC};
 use dfe_archiver::io::{Staging, create_backend};
 use dfe_archiver::routing::Router;
 use dfe_archiver::types::KafkaMessage;
-use std::path::{Path, PathBuf};
-
-/// Every file under `dir`, recursively.
-fn files_under(dir: &Path) -> Vec<PathBuf> {
-    let mut files = Vec::new();
-    let mut stack = vec![dir.to_path_buf()];
-    while let Some(dir) = stack.pop() {
-        for entry in std::fs::read_dir(&dir).expect("read dir") {
-            let path = entry.expect("dir entry").path();
-            if path.is_dir() {
-                stack.push(path);
-            } else {
-                files.push(path);
-            }
-        }
-    }
-    files
-}
 
 /// Routes `payload` with the default routing of `config`, writes it the way the
 /// archiver writes a destination's file, and returns the path of the file,
@@ -64,7 +46,7 @@ async fn archive(config: &Config, topic: &str, payload: &str) -> String {
         .expect("write");
     writer.close().await.expect("close");
 
-    let files = files_under(&base);
+    let files = common::files_under(&base);
     assert_eq!(files.len(), 1, "one file expected: {files:?}");
     files[0]
         .strip_prefix(&base)

@@ -233,6 +233,11 @@ fn require_counts(config: &Config) -> Result<()> {
             "buffer.writer_parallelism",
             "how many object-store uploads run at once",
         ),
+        (
+            config.archive.max_concurrent_writes,
+            "archive.max_concurrent_writes",
+            "how many archive files are written or closed at once",
+        ),
     ] {
         if value == 0 {
             return Err(Error::Config(format!(
@@ -481,12 +486,14 @@ mod tests {
     /// naming the variable. A name in another case reads as that codec.
     #[test]
     fn an_unknown_codec_in_the_environment_is_refused() {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let path = dir.path().join("config.yaml");
+        std::fs::write(&path, "kafka:\n  brokers: [\"localhost:9092\"]\n").expect("write config");
+        let path = path.display().to_string();
         let name = format!("{ENV_PREFIX}_COMPRESSION_CODEC");
         for (value, valid) in [("gzip", true), ("GZIP", true), ("", true), ("gzp", false)] {
-            let result =
-                temp_env::with_var(&name, Some(value), || refuse_unknown_codec_env(ENV_PREFIX));
-            match result {
-                Ok(()) => assert!(valid, "{value:?} accepted"),
+            match temp_env::with_var(&name, Some(value), || load_config(Some(&path))) {
+                Ok(_) => assert!(valid, "{value:?} accepted"),
                 Err(e) => {
                     assert!(!valid, "{value:?}: {e}");
                     assert!(e.to_string().contains(&name), "{e}");
@@ -758,8 +765,9 @@ mod tests {
     }
 
     /// A zero size or record threshold would flush every record on its own,
-    /// zero upload slots would never upload, and a zero batch receives nothing
-    /// while the listener keeps answering pushes, on either transport.
+    /// zero upload slots would never upload, zero writes at once would never
+    /// write, and a zero batch receives nothing while the listener keeps
+    /// answering pushes, on either transport.
     #[test]
     fn a_zero_count_or_size_fails() {
         let keys = [
@@ -767,6 +775,7 @@ mod tests {
             "buffer.flush_bytes",
             "buffer.flush_records",
             "buffer.writer_parallelism",
+            "archive.max_concurrent_writes",
         ];
         for transport in [TRANSPORT_KAFKA, TRANSPORT_GRPC] {
             for key in keys {
@@ -778,7 +787,8 @@ mod tests {
                     "kafka.batch_size" => config.kafka.batch_size = 0,
                     "buffer.flush_bytes" => config.buffer.flush_bytes = 0,
                     "buffer.flush_records" => config.buffer.flush_records = 0,
-                    _ => config.buffer.writer_parallelism = 0,
+                    "buffer.writer_parallelism" => config.buffer.writer_parallelism = 0,
+                    _ => config.archive.max_concurrent_writes = 0,
                 }
                 let err = validate_config(&config).expect_err(key);
                 assert!(err.to_string().contains(key), "{transport}: {err}");

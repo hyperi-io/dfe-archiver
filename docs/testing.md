@@ -47,6 +47,6 @@ Two tests hold a container alone: the Kafka TLS test, whose broker has a private
 | GCS | `fsouza/fake-gcs-server` |
 | Kafka over TLS | the Kafka image, certificates from `alpine/openssl` |
 
-scalo's `TlsBroker` runs the TLS one. The tags, and the digests for Kafka and OpenSSL, live in `scripts/pull-test-images.sh`. nextest runs it as a setup script before the e2e binary, so no test spends its timeout on a pull, and in CI a fixture fails when its image was not pulled first.
+scalo's `TlsBroker` runs the TLS one. scalo picks the Kafka and OpenSSL images, and `scripts/pull-test-images.sh` names the same ones beside the other tags. nextest runs it as a setup script before the e2e binary, so no test spends its timeout on a pull, and in CI a fixture fails when its image was not pulled first.
 
 The pull script and the harness start containers with the docker CLI, which follows `DOCKER_HOST` or the current docker context.

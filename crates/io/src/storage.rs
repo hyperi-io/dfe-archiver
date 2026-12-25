@@ -230,6 +230,8 @@ impl Staging {
                         recovery.quarantine_full += 1;
                     }
                 }
+                // Quarantined even when empty: appends aren't synced, so a power loss can
+                // empty a file that held records.
                 None => {
                     recovery.incomplete += 1;
                     if self.quarantine(&local) == Quarantined::Full {
@@ -2899,13 +2901,18 @@ mod tests {
     /// nothing reliable about where the file belongs, so it is quarantined.
     #[tokio::test]
     async fn a_file_with_an_unreadable_manifest_is_quarantined() {
-        let cases: [(&str, &[u8]); 3] = [
-            ("not json", b"{not json"),
-            ("blocks short of the file", br#"{"path":"p","blocks":[3]}"#),
+        // `None` keeps the manifest and empties the file it describes.
+        let cases: [(&str, Option<&[u8]>); 4] = [
+            ("not json", Some(b"{not json")),
+            (
+                "blocks short of the file",
+                Some(br#"{"path":"p","blocks":[3]}"#),
+            ),
             (
                 "blocks that wrap to the file's 4 bytes",
-                br#"{"path":"p","blocks":[18446744073709551615,5]}"#,
+                Some(br#"{"path":"p","blocks":[18446744073709551615,5]}"#),
             ),
+            ("a file cut to nothing", None),
         ];
         for (case, body) in cases {
             let dir = TempDir::new().expect("create temp dir");
@@ -2916,7 +2923,13 @@ mod tests {
                 .map(|entry| entry.expect("entry").path())
                 .find(|path| path.to_string_lossy().ends_with(MANIFEST_SUFFIX))
                 .expect("a manifest");
-            std::fs::write(&manifest, body).expect("corrupt the manifest");
+            if let Some(body) = body {
+                std::fs::write(&manifest, body).expect("corrupt the manifest");
+            } else {
+                let name = manifest.to_string_lossy();
+                let local = name.strip_suffix(MANIFEST_SUFFIX).expect("a suffix");
+                std::fs::write(local, b"").expect("empty the staged file");
+            }
 
             let staging = Staging::open(dir.path().join("uploads"), u64::MAX).expect("staging");
             let recovery = staging.recover(false).expect("recover");

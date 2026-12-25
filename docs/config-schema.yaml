@@ -94,6 +94,7 @@ properties:
       roll_interval_secs: null
       multipart_chunk_size: 8388608
       max_writers: 1024
+      max_concurrent_writes: 64
       s3: null
       gcs: null
       azure: null
@@ -780,6 +781,15 @@ $defs:
         format: uint
         minimum: 0
         default: 1024
+      max_concurrent_writes:
+        description: |-
+          Archive files written or closed at once, across destinations. Each
+          write compresses one flush in memory, so a small memory limit or a high
+          `compression.level` wants fewer. Must be above 0.
+        type: integer
+        format: uint
+        minimum: 0
+        default: 64
       s3:
         description: S3-specific configuration
         anyOf:

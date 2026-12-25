@@ -464,6 +464,11 @@ pub struct ArchiveConfig {
     /// high-cardinality keys such as per-org routing.
     pub max_writers: usize,
 
+    /// Archive files written or closed at once, across destinations. Each
+    /// write compresses one flush in memory, so a small memory limit or a high
+    /// `compression.level` wants fewer. Must be above 0.
+    pub max_concurrent_writes: usize,
+
     /// S3-specific configuration
     pub s3: Option<S3Config>,
 
@@ -517,6 +522,7 @@ impl Default for ArchiveConfig {
             roll_interval_secs: None,
             multipart_chunk_size: 8 * 1024 * 1024, // 8MB
             max_writers: 1024,
+            max_concurrent_writes: 64,
             s3: None,
             gcs: None,
             azure: None,

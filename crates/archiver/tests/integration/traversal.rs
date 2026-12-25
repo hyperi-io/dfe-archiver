@@ -20,11 +20,11 @@ use dfe_archiver::io::{Staging, create_backend};
 use dfe_archiver::routing::Router;
 use dfe_archiver::types::KafkaMessage;
 use std::collections::BTreeSet;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 /// Field values that name something other than one directory when joined into
-/// a path as they arrive.
-const HOSTILE: [&str; 11] = [
+/// a path as they arrive, or that the path template would expand.
+const HOSTILE: [&str; 12] = [
     "..",
     ".",
     "",
@@ -36,6 +36,7 @@ const HOSTILE: [&str; 11] = [
     "nul\u{0}byte",
     "line\nbreak",
     "=3D",
+    "{year}",
 ];
 
 fn router() -> Router {
@@ -80,8 +81,8 @@ fn every_hostile_value_is_one_plain_segment_under_its_topic() {
         assert!(
             segment
                 .bytes()
-                .all(|b| b.is_ascii_graphic() && !matches!(b, b'/' | b'\\')),
-            "{value:?} routed to {segment:?}, which carries a separator, a control byte or a space"
+                .all(|b| b.is_ascii_graphic() && !matches!(b, b'/' | b'\\' | b'{' | b'}')),
+            "{value:?} routed to {segment:?}, which carries a separator, a brace, a control byte or a space"
         );
     }
 }
@@ -103,23 +104,6 @@ fn a_plain_value_keeps_its_name() {
     for value in ["acme", "cisco_ios.log", "tenant-01", "8.0.0", "A1_b-2.c"] {
         assert_eq!(destination(value), format!("events/{value}"));
     }
-}
-
-/// Every file under `dir`, recursively.
-fn files_under(dir: &Path) -> Vec<PathBuf> {
-    let mut files = Vec::new();
-    let mut stack = vec![dir.to_path_buf()];
-    while let Some(dir) = stack.pop() {
-        for entry in std::fs::read_dir(&dir).expect("read dir") {
-            let path = entry.expect("dir entry").path();
-            if path.is_dir() {
-                stack.push(path);
-            } else {
-                files.push(path);
-            }
-        }
-    }
-    files
 }
 
 /// Written the way the archiver writes a destination's file, a record carrying
@@ -157,7 +141,7 @@ async fn a_hostile_value_writes_under_the_archive_base() {
     }
 
     let canonical_base = base.canonicalize().expect("canonical base");
-    let written: Vec<PathBuf> = files_under(tmp.path())
+    let written: Vec<PathBuf> = common::files_under(tmp.path())
         .into_iter()
         .filter(|path| !path.starts_with(tmp.path().join("uploads")))
         .collect();

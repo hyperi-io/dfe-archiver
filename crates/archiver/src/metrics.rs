@@ -878,14 +878,43 @@ mod tests {
         m.set_memory_usage(0, 0);
     }
 
-    /// Verify EPS calculation doesn't panic and produces non-negative values
+    /// The gauge reads the records received since it was last set over the time
+    /// since then, and a call inside a second changes neither.
     #[test]
     fn test_eps_calculation() {
-        let m = ArchiverMetrics::default();
+        let manager =
+            MetricsManager::with_config(scalo::metrics::MetricsConfig::offline("archiver"));
+        let m = ArchiverMetrics::register(&manager, "abc");
+        let rate = || -> f64 {
+            let page = manager.render();
+            page.lines()
+                .find_map(|line| line.strip_prefix("archiver_events_per_second "))
+                .unwrap_or_else(|| panic!("no rate on the page:\n{page}"))
+                .parse()
+                .expect("a number")
+        };
+        let ten_seconds_on = || {
+            let mut last = m.eps_last_update.lock();
+            *last = last
+                .checked_sub(std::time::Duration::from_secs(10))
+                .expect("the host has been up for ten seconds");
+        };
+
         m.record_received(1000);
         m.update_eps();
-        // Counter should be reset after update
+        assert!(rate().abs() < f64::EPSILON, "set within a second");
+
         m.record_received(500);
+        ten_seconds_on();
         m.update_eps();
+        let busy = rate();
+        assert!(
+            (140.0..=150.0).contains(&busy),
+            "1500 over ten seconds: {busy}"
+        );
+
+        ten_seconds_on();
+        m.update_eps();
+        assert!(rate().abs() < f64::EPSILON, "nothing received since");
     }
 }

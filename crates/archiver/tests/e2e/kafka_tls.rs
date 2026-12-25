@@ -14,7 +14,7 @@ use dfe_archiver::config::KafkaConfig;
 use dfe_archiver::io::TransportAdapter;
 use rdkafka::ClientConfig;
 use rdkafka::producer::{FutureProducer, FutureRecord};
-use scalo::deployment::test_support::DEFAULT_TEST_IMAGE_MIRROR;
+use scalo::deployment::test_support::mirror_image;
 use scalo::transport::DeliveryStatus;
 use scalo::transport::kafka::test_support::{
     KAFKA_IMAGE, OPENSSL_IMAGE, TlsBroker, require_docker,
@@ -93,13 +93,21 @@ async fn consume(
     read
 }
 
-/// The setup script pulls what `TlsBroker` starts, by the name it starts it under.
+/// The setup script pulls the images scalo's brokers start, by the name scalo
+/// starts them under, whatever mirror the environment names.
 #[test]
-fn the_pull_script_names_the_tls_broker_images() {
-    let pulled = common::pulled_images();
-    for image in [OPENSSL_IMAGE, KAFKA_IMAGE] {
-        let name = format!("{DEFAULT_TEST_IMAGE_MIRROR}/{image}");
-        assert!(pulled.contains(&name), "{name} is not in {pulled:?}");
+fn the_pull_script_names_scalos_broker_images() {
+    for mirror in [None, Some("registry.example/mirror/"), Some("")] {
+        temp_env::with_var("DEPLOYMENT__TEST_IMAGE_MIRROR", mirror, || {
+            let pulled = common::pulled_images();
+            for image in [OPENSSL_IMAGE, KAFKA_IMAGE] {
+                let name = mirror_image(image);
+                assert!(
+                    pulled.contains(&name),
+                    "{mirror:?}: {name} is not in {pulled:?}"
+                );
+            }
+        });
     }
 }
 

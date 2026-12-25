@@ -18,6 +18,7 @@ use scalo::deployment::test_support::shared_service::{
 use scalo::transport::kafka::test_support::{KAFKA_PORT, kafka_spec};
 use std::env;
 use std::net::ToSocketAddrs;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 // -- Staged uploads ---------------------------------------------------
@@ -56,6 +57,16 @@ pub async fn upload_closed(writer: &mut ArchiveWriter) {
     for file in writer.take_settled().uploads {
         file.upload.attempt().await.expect("upload");
     }
+}
+
+/// Every file under `dir`, recursively.
+pub fn files_under(dir: &Path) -> Vec<PathBuf> {
+    walkdir::WalkDir::new(dir)
+        .into_iter()
+        .map(|entry| entry.expect("dir entry"))
+        .filter(|entry| entry.file_type().is_file())
+        .map(walkdir::DirEntry::into_path)
+        .collect()
 }
 
 // -- Reachability -----------------------------------------------------
@@ -268,7 +279,7 @@ pub fn ensure_minio() -> bool {
 // and buckets, named by `scoped`.
 //
 // A test that asserts what happens to its own container holds one alone, named
-// `dfe-archiver-test-integration-<test>-<service>`, removed when it drops.
+// `dfe-archiver-test-integration-<test>-<service>-p<pid>`, removed when it drops.
 //
 // The dev-stack containers (`archiver-s3` and friends in
 // docker-compose.dev.yaml) are deliberately NOT renamed to this scheme. They
@@ -278,9 +289,6 @@ pub fn ensure_minio() -> bool {
 // The labels go on every container, so a sweep can find them when the names are
 // not known:
 //   docker rm -f $(docker ps -aq --filter label=io.hyperi.test.suite=dfe-archiver-integration)
-
-/// Label marking every container this suite starts, for bulk cleanup.
-pub const TEST_SUITE_LABEL: (&str, &str) = ("io.hyperi.test.suite", "dfe-archiver-integration");
 
 /// What names and labels this suite's containers.
 pub const SUITE: Suite = Suite {
@@ -356,60 +364,6 @@ pub async fn in_own_process(module: &str, name: &str) -> bool {
     std::env::var_os("NEXTEST").is_none() && in_child_process(module, name).await
 }
 
-/// Container name for a container one test holds alone.
-///
-/// Pass `Some(test)` -- the owning test. `None` is the form for a container
-/// started once for a whole test binary; nothing does that.
-///
-/// Names are lowercased with non-alphanumerics collapsed to `-`, because Docker
-/// only accepts `[a-zA-Z0-9][a-zA-Z0-9_.-]*` and a Rust test path
-/// (`azure::test_azure_basic_operations`) has colons in it -- unnormalised it is
-/// rejected at create time as what reads like a Docker fault.
-#[must_use]
-pub fn container_name(test: Option<&str>, service: &str) -> String {
-    match test {
-        Some(t) => format!(
-            "dfe-archiver-test-integration-{}-{}",
-            slug(t),
-            slug(service)
-        ),
-        None => format!("dfe-archiver-test-integration-{}", slug(service)),
-    }
-}
-
-/// Remove a DEAD container holding `name`, so a leak from a killed run cannot
-/// block this one.
-///
-/// Only ever call this for a name that belongs to ONE test. On a shared name a
-/// peer may have created the container a moment ago and not started it yet, and
-/// removing that deletes the work of the run doing the right thing.
-///
-/// Never touches a RUNNING container even so. Two concurrent runs of this suite
-/// on one machine share these names, and force-removing a live one sabotages a
-/// process that did nothing wrong -- it surfaces over there as a baffling
-/// mid-test failure. Leaving it means the start here fails with "name is already
-/// in use", which says what actually happened.
-///
-/// Best-effort otherwise: no Docker, nothing to remove, or an already-gone
-/// container are all fine. A failure here must not fail the test; the start that
-/// follows reports the real problem.
-pub fn reap_stale(name: &str) {
-    let running = std::process::Command::new("docker")
-        .args(["ps", "--quiet", "--filter", &format!("name=^{name}$")])
-        .output();
-    // Non-empty stdout means a container by this name is up. Leave it alone.
-    if let Ok(out) = &running
-        && !out.stdout.is_empty()
-    {
-        return;
-    }
-    let _ = std::process::Command::new("docker")
-        .args(["rm", "--force", "--volumes", name])
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status();
-}
-
 // -- Container images ---------------------------------------------------
 
 /// The pull script nextest runs first, which holds the pins so it pulls what the fixtures start.
@@ -418,7 +372,7 @@ const PULL_SCRIPT: &str = include_str!(concat!(
     "/../../scripts/pull-test-images.sh"
 ));
 
-/// The value `scripts/pull-test-images.sh` assigns to `name`, as in `KAFKA_TAG="4.3.1"`.
+/// The value `scripts/pull-test-images.sh` assigns to `name`, as in `AZURITE_TAG="3.37.0"`.
 fn pin(name: &str) -> &'static str {
     let assignment = format!("{name}=\"");
     PULL_SCRIPT
@@ -427,23 +381,19 @@ fn pin(name: &str) -> &'static str {
         .unwrap_or_else(|| panic!("scripts/pull-test-images.sh assigns no {name}"))
 }
 
-/// Every image the pull script pulls, its variables filled in.
+/// Every image the pull script pulls under this process's environment.
 pub fn pulled_images() -> Vec<String> {
-    let listed = PULL_SCRIPT
-        .split_once("IMAGES=(\n")
-        .and_then(|(_, rest)| rest.split_once("\n)"))
-        .expect("scripts/pull-test-images.sh lists its images in IMAGES")
-        .0;
-    listed
+    let listed = std::process::Command::new(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../scripts/pull-test-images.sh"
+    ))
+    .arg("--list")
+    .output()
+    .expect("run scripts/pull-test-images.sh --list");
+    assert!(listed.status.success(), "{listed:?}");
+    String::from_utf8_lossy(&listed.stdout)
         .lines()
-        .map(|line| {
-            let mut image = line.trim().trim_matches('"').to_string();
-            while let Some((head, rest)) = image.split_once("${") {
-                let (name, tail) = rest.split_once('}').expect("a closed ${...}");
-                image = format!("{head}{}{tail}", pin(name));
-            }
-            image
-        })
+        .map(str::to_string)
         .collect()
 }
 
@@ -523,11 +473,10 @@ fn fake_gcs_spec() -> ServiceSpec {
     }
 }
 
-/// scalo's single-node broker on the image this repo pins, taking the record
-/// size broker, topic and producer agree on in a deployment.
+/// scalo's single-node broker, taking the record size broker, topic and
+/// producer agree on in a deployment.
 fn kafka_service_spec() -> ServiceSpec {
     let mut spec = kafka_spec(None);
-    spec.image = format!("apache/kafka:{}@{}", pin("KAFKA_TAG"), pin("KAFKA_DIGEST"));
     spec.env.extend(
         [
             (
@@ -634,10 +583,8 @@ pub async fn acquire_azure_alone(test: &str, container: &str) -> Option<AzureFix
     if !containers_available("Azurite") {
         return None;
     }
-    let name = container_name(Some(test), "azurite");
-    // This name belongs to this test alone, so anything holding it is a leak.
-    reap_stale(&name);
     let spec = azurite_spec();
+    let name = shared_service::container_name(&SUITE, Some(test), spec.service);
     require_pulled(&spec.image);
     let owned =
         tokio::task::spawn_blocking(move || shared_service::start_alone(&SUITE, &spec, &name))
