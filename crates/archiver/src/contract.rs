@@ -65,7 +65,6 @@ pub fn deployment_contract() -> DeploymentContract {
                 &["transport-kafka", "spool", "tiered-sink"],
                 &base_image,
             );
-            // The wait-for-engine init container probes /readyz with curl from this image.
             deps.apt_packages.push("curl".into());
             deps
         },
