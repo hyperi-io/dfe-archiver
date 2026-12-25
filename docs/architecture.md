@@ -242,7 +242,7 @@ The image is the same everywhere. What changes is the transport and the destinat
 ## Design considerations
 
 - Security: every path segment is encoded, so a field value never names another directory, and every backend rejects an absolute path or a `..` segment. Store credentials come from each SDK's own chain or from a Secret as environment variables.
-- Reliability: on `kafka` no record is lost while the topic holds it. A kill or store outage costs duplicates or lag. A failed upload keeps its file and offsets and retries with backoff.
+- Reliability: on `kafka` with acknowledgements on, the default, no record is lost while the topic holds it. A kill or store outage costs duplicates or lag. A failed upload keeps its file and offsets and retries with backoff.
 - Operations: `/livez`, `/readyz`, `/metrics` and `/scaling/pressure` are on port 9090. A config change or SIGHUP reloads `kafka.batch_size` and starts an idle archiver, and any other change to the archiver's sections logs that it needs a restart.
 - Performance: upload memory stays near 64 MiB whatever the file size. Held offsets cost about 32 bytes each, which is why the roll interval drops to 300 s when they are held.
 

@@ -89,9 +89,9 @@ W2 is one staged block of B = 1,000 newline-joined records from the same events,
 
 <!-- doclint-disable-end -->
 
-Each arm's count is the codec's `compress` call on the block, which the writer runs on a blocking thread. Outside every arm: that thread's hand-off, the append to storage and the upload.
+Each arm's count is one `compress_block` call on the block, which the writer runs on a blocking thread. Outside every arm: that thread's hand-off, the append to storage and the upload.
 
-W2 path files: `crates/core/src/compression/mod.rs`.
+W2 path files: `crates/core/src/compression.rs`.
 
 ## Criterion benches
 

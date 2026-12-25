@@ -19,7 +19,7 @@ Each step is a part in [architecture.md](architecture.md) Figure 2. Here is wher
 - Receive (`crates/io/src/transport.rs`) takes up to `kafka.batch_size` records a call, 10,000 by default.
 - Route (`crates/core/src/routing/`) picks each record's destination ([Routing](storage.md#routing)).
 - Buffer (`crates/core/src/buffer/`) holds records in memory per destination ([Buffers and writers](#buffers-and-writers)).
-- Write (`crates/core/src/archive/`, `crates/core/src/compression/`) compresses each flush into the open file and rolls it.
+- Write (`crates/core/src/archive/`, `crates/core/src/compression.rs`) compresses each flush into the open file and rolls it.
 - Delivery (`crates/archiver/src/archiver.rs`, `crates/io/src/storage.rs`) syncs a local file or uploads a staged one, then releases its records ([delivery.md](delivery.md)).
 
 ## Two transports, one pipeline
@@ -68,6 +68,7 @@ Each destination gets a hot buffer in memory and an archive writer with one open
 | `buffer.min_free_spool_bytes` | 1/9 of the spool budget | Free bytes needed at startup |
 | `buffer.quarantine_bytes_cap` | 1/9 of the spool budget | Bytes the quarantine directory may hold |
 | `archive.max_writers` | 1024 | Archive writers open at once, closing ones included |
+| `archive.max_concurrent_writes` | 64 | Archive files written or closed at once. Each write compresses one flush in memory, so a small memory limit wants fewer |
 
 Each upload part is `archive.multipart_chunk_size`. `buffer.min_free_spool_bytes` is checked when staging holds nothing to upload. The 64-buffer count and the quarter share are fixed, not configured.
 

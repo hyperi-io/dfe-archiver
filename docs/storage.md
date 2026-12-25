@@ -46,7 +46,7 @@ Each flush appends one complete frame, framed stream or gzip member, so a file o
 | `gzip` | `.gz` | gzip members |
 | `none` | - | the lines as written |
 
-`compression.level` is unset for the codec's default, 3 for zstd and 6 for gzip. It sets the zstd level, 1 through 22, or the gzip level, 1 through 9, and a level outside the range fails at startup. `lz4`, `snappy` and `none` take no level, and one set beside them fails at startup. The block takes `codec` and `level` and no other key, so a `compression.enabled` fails the load. `codec: none` writes uncompressed files.
+`compression.level` is unset for the codec's default, 3 for zstd and 6 for gzip. It sets the zstd level, 1 through 22, or the gzip level, 1 through 9, and a level outside the range fails at startup. `lz4`, `snappy` and `none` take no level, and one set beside them fails at startup. A `compression` block, or a `DFE_ARCHIVER_COMPRESSION__LEVEL` with no block, must name `codec` too, so a level on its own fails the load. The block takes no other key, so a `compression.enabled` fails it as well. `codec: none` writes uncompressed files.
 
 ## Storage backends
 
@@ -54,7 +54,7 @@ Each flush appends one complete frame, framed stream or gzip member, so a file o
 
 `s3://`, `minio://`, `gs://` (or `gcs://`) and `az://` (or `azure://`) go through the `object_store` crate. A file is staged under `buffer.spool_dir/uploads` and uploaded whole once it closes, as one multipart upload read from the staged copy. Parts are `archive.multipart_chunk_size`, 8 MiB by default and at least 5 MiB, S3's smallest part. Four are in flight per upload and `buffer.writer_parallelism` uploads run at once, so upload memory stays near 64 MiB by default whatever the file size. A failed attempt aborts its upload, and an abort that fails leaves its parts until the bucket's lifecycle rule for incomplete uploads removes them.
 
-A store's block (`archive.s3`, `archive.minio`, `archive.gcs`, `archive.azure`) that names no bucket or container takes the destination URL's. A bucket or container set in the block wins over the URL's. The S3, GCS and Azure clients start from their SDK's environment and the block's keys apply over it, an empty key leaving the environment's value alone, and MinIO reads nothing but its block:
+A store's block (`archive.s3`, `archive.minio`, `archive.gcs`, `archive.azure`) that names no bucket or container takes the destination URL's. A bucket or container set in the block wins over the URL's. The S3, GCS and Azure clients start from their SDK's environment and the block's keys apply over it, an empty key leaving the environment's value alone, and MinIO reads nothing but its block.
 
 ## Credentials
 

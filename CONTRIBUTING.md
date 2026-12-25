@@ -110,11 +110,11 @@ The rules between the crates, which nothing may break:
 - Releasing an offset and uploading a file are never `core`'s. The writer settles the offsets held on a file as it closes, or hands them to the file's pending upload, and the caller drains both with `ArchiveWriter::take_settled`, uploads, and releases through the transport.
 - `io` depends on `core` and never on `archiver`.
 - No crate but `archiver` has a binary or reads the deployment contract, so the Dockerfile and the chart have one source.
-- No crate is publishable: all three set `publish = false`, and their version is inherited from `[workspace.package]` so the release stamp reaches every one of them.
+- No crate is publishable: every one sets `publish = false`, and their version is inherited from `[workspace.package]` so the release stamp reaches every one of them.
 
 The cold build is spent on dependencies: `object_store` with its aws, gcp and azure features, `aws-lc-sys`, which compiles C, and `rdkafka-sys` through scalo, which on Linux finds librdkafka through pkg-config (its `dynamic-linking` feature). The release build points pkg-config at a static-only prefix, so the shipped binary links librdkafka statically and needs libc, libm, libgcc_s and the dynamic loader alone at run time.
 
-Change propagation follows the arrows: a `core` edit rebuilds all three, an `io` edit rebuilds `io` and `archiver`, and an `archiver` edit rebuilds itself alone.
+Change propagation follows the arrows: a `core` edit rebuilds all three, an `io` edit rebuilds `io` and `archiver`, and an `archiver` edit rebuilds itself alone. A fourth member, `dfe-archiver-bench`, depends on `core` alone and isn't in `default-members`, so a plain `cargo` command skips it and a `core` edit needs `cargo nextest run -p dfe-archiver-bench` as well.
 
 ### Commands that prove a change
 

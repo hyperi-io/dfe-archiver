@@ -208,7 +208,7 @@ flowchart LR
 
 *Figure 2. L4 Detail -- CI build and release. The gate checks plan, quality, test and build, and the commit check and release tail report separately.* Up: L4 Detail -- CI checks, above.
 
-The commit check runs on landing: a push to `main` or a pull request. A push or pull request that changes only docs skips quality and test, unless the push releases.
+The commit check runs on landing: a push to `main` or a pull request. A pull request that changes only docs skips quality and test. A push that changes only docs starts no workflow, so a release from one needs a dispatch.
 
 - Plan predicts the version and which jobs run.
 - Quality runs fmt, clippy, audit and deny.
