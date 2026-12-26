@@ -13,10 +13,12 @@
 //! The archiver is the server: it binds the listener and converts each pushed
 //! record into the `KafkaMessage` the rest of the pipeline already speaks.
 //!
-//! With `grpc.spool` on, one task owns the disk spool. It receives, writes and
-//! syncs each batch, answers its senders, hands the records on, and pops their
-//! blocks once the pipeline releases them. The run loop drops a receive half
-//! way on every flush, and a spool call dropped half way could lose its place.
+//! With `grpc.spool` on, one thread owns the disk spool. It receives, writes
+//! and syncs each batch, answers its senders, hands the records on, and pops
+//! their blocks once the pipeline releases them. The run loop drops a receive
+//! half way on every flush, and a spool call dropped half way could lose its
+//! place. Compressing and syncing a block takes milliseconds, which on a
+//! runtime worker would hold up every task queued behind it.
 
 use bytes::Bytes;
 use compact_str::CompactString;
@@ -33,9 +35,8 @@ use scalo::transport::{
     WorkBatch,
 };
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use tokio::sync::mpsc;
-use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
@@ -48,8 +49,9 @@ const HANDED_ON: usize = 1;
 /// How long popping released blocks may hold up the next receive.
 const SETTLE_SLICE: Duration = Duration::from_millis(50);
 
-/// How long replay waits after the front of the spool could not be read.
-const REPLAY_RETRY: Duration = Duration::from_secs(1);
+/// The longest an idle receive or a busy run loop keeps the spool from being
+/// looked after, so neither sets how late health shows that it recovered.
+const SPOOL_TICK_MS: u64 = 100;
 
 /// The spool behind a listener that answers once its records are on disk.
 pub struct PushSpool {
@@ -83,14 +85,14 @@ impl PushTransportAdapter {
     /// queued. With one it answers once they are on disk.
     ///
     /// # Errors
-    /// Returns an error when `config.listen` is unset, the bind fails or the
-    /// spool cannot be opened.
+    /// Returns an error when `config.listen` is unset, the bind fails, or the
+    /// spool cannot be opened or given a thread.
     pub async fn new(
         config: &GrpcConfig,
         governor: Option<&SelfRegulationGovernor>,
         spool: Option<PushSpool>,
     ) -> Result<Self> {
-        let transport_config = transport_config(config)?;
+        let transport_config = transport_config(config, spool.is_some())?;
         info!(
             listen = transport_config.listen.as_deref().unwrap_or_default(),
             tls = transport_config.listen_tls.is_some(),
@@ -123,10 +125,12 @@ impl PushTransportAdapter {
 
         let transport = Arc::new(transport);
         let no_topic: Arc<str> = Arc::from("");
-        let spooled = spool.map(|spool| {
-            let pressure = governor.map(SelfRegulationGovernor::pressure);
-            Spooled::start(config, &transport, &no_topic, spool, pressure)
-        });
+        let spooled = spool
+            .map(|spool| {
+                let pressure = governor.map(SelfRegulationGovernor::pressure);
+                Spooled::start(config, &transport, &no_topic, spool, pressure)
+            })
+            .transpose()?;
         Ok(Self {
             transport,
             no_topic,
@@ -143,12 +147,12 @@ impl PushTransportAdapter {
     /// unchanged.
     ///
     /// After [`close`](Self::close) this returns the records already answered,
-    /// then [`Error::Shutdown`]. With the spool on, the spool's task has
+    /// then [`Error::Shutdown`]. With the spool on, the spool's thread has
     /// already sized the batch and `max_messages` is not used.
     ///
     /// # Errors
     /// [`Error::Shutdown`] once the listener is closed and drained,
-    /// [`Error::IntakeStopped`] when the spool's task ended with nobody asking
+    /// [`Error::IntakeStopped`] when the spool's thread ended with nobody asking
     /// it to, or a transport error when the receive fails otherwise.
     pub async fn recv(&self, max_messages: usize) -> Result<ReceivedBatch> {
         if let Some(spooled) = &self.spooled {
@@ -245,7 +249,7 @@ impl PushTransportAdapter {
         (effective.guarantee, effective.reason)
     }
 
-    /// Whether the listener is serving, and the spool's task with it.
+    /// Whether the listener is serving, and the spool's thread with it.
     #[must_use]
     pub fn is_healthy(&self) -> bool {
         self.transport.is_healthy() && !self.spooled.as_ref().is_some_and(Spooled::has_ended)
@@ -268,22 +272,27 @@ impl PushTransportAdapter {
     }
 
     /// Pop what was released and close the spool, once nothing more will be
-    /// released. The next start replays what is left.
-    pub async fn finish(&self) {
+    /// released. The next start replays what is left. Past `limit` the spool's
+    /// thread is told to stop where it is.
+    pub async fn finish(&self, limit: Duration) {
         let Some(spooled) = &self.spooled else {
             return;
         };
         spooled.finish.cancel();
-        let task = spooled.task.lock().take();
-        if let Some(task) = task
-            && let Err(e) = task.await
+        if tokio::time::timeout(limit, spooled.ended.cancelled())
+            .await
+            .is_err()
         {
-            warn!(error = %e, "The intake spool's task did not end cleanly");
+            warn!(
+                ?limit,
+                "The intake spool did not close in time; the restart may archive released records again"
+            );
+            spooled.abandon.cancel();
         }
     }
 }
 
-/// What the run loop holds of the task that owns the spool.
+/// What the run loop holds of the thread that owns the spool.
 struct Spooled {
     shared: Arc<SpoolShared>,
     batches: tokio::sync::Mutex<mpsc::Receiver<Result<ReceivedBatch>>>,
@@ -295,18 +304,21 @@ struct Spooled {
     closing: CancellationToken,
     /// The pipeline will release nothing more: pop what it did, and close.
     finish: CancellationToken,
-    task: parking_lot::Mutex<Option<JoinHandle<()>>>,
+    /// Stop now, whatever is left to pop.
+    abandon: CancellationToken,
+    /// Cancelled when the thread ends, however it does.
+    ended: CancellationToken,
 }
 
 impl Spooled {
-    /// Start the task that owns `spool` and receives from `transport`.
+    /// Start the thread that owns `spool` and receives from `transport`.
     fn start(
         config: &GrpcConfig,
         transport: &Arc<GrpcTransport>,
         no_topic: &Arc<str>,
         spool: BlockSpool,
         pressure: Option<Arc<UnifiedPressure>>,
-    ) -> Self {
+    ) -> Result<Self> {
         let (out, batches) = mpsc::channel(HANDED_ON);
         let shared = spool.shared();
         let backlog = spool.replaying();
@@ -322,17 +334,29 @@ impl Spooled {
             batch: config.recv_buffer_size.max(1),
             closing: closing.clone(),
             finish: finish.clone(),
-            replay_after: None,
         };
-        Self {
+        let abandon = CancellationToken::new();
+        let ended = CancellationToken::new();
+        let (abandoned, ends) = (abandon.clone(), ended.clone().drop_guard());
+        let runtime = tokio::runtime::Handle::current();
+        std::thread::Builder::new()
+            .name("intake-spool".to_string())
+            .spawn(move || {
+                // Dropped after the spool is, so its lock is free once this says so.
+                let _ends = ends;
+                runtime.block_on(abandoned.run_until_cancelled_owned(intake.run()));
+            })
+            .map_err(|e| Error::storage_with("starting the intake spool's thread", e))?;
+        Ok(Self {
             shared,
             batches: tokio::sync::Mutex::new(batches),
             recv_timeout: Duration::from_millis(config.recv_timeout_ms),
             backlog,
             closing,
             finish,
-            task: parking_lot::Mutex::new(Some(tokio::spawn(intake.run()))),
-        }
+            abandon,
+            ended,
+        })
     }
 
     async fn recv(&self) -> Result<ReceivedBatch> {
@@ -345,27 +369,20 @@ impl Spooled {
         }
     }
 
-    /// Whether the task ended with nobody asking it to.
+    /// Whether the thread ended with nobody asking it to.
     fn has_ended(&self) -> bool {
-        let ended = self
-            .task
-            .lock()
-            .as_ref()
-            .is_none_or(JoinHandle::is_finished);
-        ended && !self.closing.is_cancelled()
+        self.ended.is_cancelled() && !self.closing.is_cancelled()
     }
 }
 
 impl Drop for Spooled {
     fn drop(&mut self) {
-        // Dropping the handle alone would leave the task running with the spool locked.
-        if let Some(task) = self.task.get_mut().take() {
-            task.abort();
-        }
+        // The thread would otherwise go on receiving with the spool locked.
+        self.abandon.cancel();
     }
 }
 
-/// The task that owns the spool.
+/// What the thread that owns the spool runs.
 struct Intake {
     transport: Arc<GrpcTransport>,
     no_topic: Arc<str>,
@@ -378,8 +395,6 @@ struct Intake {
     batch: usize,
     closing: CancellationToken,
     finish: CancellationToken,
-    /// When a replay that failed is tried again.
-    replay_after: Option<Instant>,
 }
 
 impl Intake {
@@ -441,19 +456,16 @@ impl Intake {
     async fn replay_one(&mut self) -> Option<bool> {
         let waits = !self.spool.replaying()
             || self.closing.is_cancelled()
-            || self.replay_after.is_some_and(|at| Instant::now() < at)
             || self.pressure.as_ref().is_some_and(|p| p.should_hold());
         if waits {
             return Some(false);
         }
-        let block = self.spool.replay().await;
-        // The spool logs a failure once, when it starts.
-        self.replay_after = block.is_err().then(|| Instant::now() + REPLAY_RETRY);
+        // The spool logs a failure once, when it starts, and backs off.
         let Ok(Some(Replayed {
             first,
             records,
             in_place,
-        })) = block
+        })) = self.spool.replay().await
         else {
             return Some(false);
         };
@@ -537,6 +549,7 @@ impl Intake {
                 }
                 () = self.finish.cancelled() => return false,
                 () = self.shared.released() => {}
+                () = tokio::time::sleep(Duration::from_millis(SPOOL_TICK_MS)) => {}
             }
             self.spool.settle(SETTLE_SLICE).await;
         }
@@ -565,11 +578,13 @@ fn message(
     )
 }
 
-/// scalo's receive-only transport config for the archiver's `grpc` section.
+/// scalo's receive-only transport config for the archiver's `grpc` section,
+/// received from by the spool's thread when `spooled`.
 ///
 /// # Errors
 /// Returns an error when `config.listen` is unset.
-fn transport_config(config: &GrpcConfig) -> Result<TransportGrpcConfig> {
+fn transport_config(config: &GrpcConfig, spooled: bool) -> Result<TransportGrpcConfig> {
+    let longest_recv_ms = if spooled { SPOOL_TICK_MS } else { u64::MAX };
     let listen = config
         .listen
         .as_ref()
@@ -581,7 +596,7 @@ fn transport_config(config: &GrpcConfig) -> Result<TransportGrpcConfig> {
         // Receive only: the archiver is a terminal stage, it sends nothing on.
         endpoint: None,
         recv_buffer_size: config.recv_buffer_size,
-        recv_timeout_ms: config.recv_timeout_ms,
+        recv_timeout_ms: config.recv_timeout_ms.min(longest_recv_ms),
         max_message_size: config.max_message_size,
         ..Default::default()
     })
@@ -632,13 +647,31 @@ mod tests {
             listen_tls: Some(tls.clone()),
             ..GrpcConfig::default()
         };
-        let transport = transport_config(&config).expect("listen is set");
+        let transport = transport_config(&config, false).expect("listen is set");
         assert_eq!(transport.listen.as_deref(), Some("0.0.0.0:6000"));
         assert_eq!(transport.listen_tls, Some(tls));
         assert_eq!(transport.endpoint, None);
 
-        let plaintext = transport_config(&GrpcConfig::default()).expect("listen is set");
+        let plaintext = transport_config(&GrpcConfig::default(), false).expect("listen is set");
         assert_eq!(plaintext.listen_tls, None);
+    }
+
+    /// A long `grpc.recv_timeout_ms` never keeps the spool's thread from
+    /// popping blocks and trying a failed write again.
+    #[test]
+    fn a_long_receive_timeout_is_cut_short_only_with_the_spool_on() {
+        for (recv_timeout_ms, spooled, expected) in [
+            (60_000, true, SPOOL_TICK_MS),
+            (60_000, false, 60_000),
+            (20, true, 20),
+        ] {
+            let config = GrpcConfig {
+                recv_timeout_ms,
+                ..GrpcConfig::default()
+            };
+            let transport = transport_config(&config, spooled).expect("listen is set");
+            assert_eq!(transport.recv_timeout_ms, expected, "spooled: {spooled}");
+        }
     }
 
     /// Production refuses a plaintext listener off loopback until
@@ -702,17 +735,17 @@ mod tests {
             .expect("bind a spooled listener")
     }
 
-    /// A push is answered only by the spool's task, so a listener left without
-    /// it has to fail its health check and end the run loop.
+    /// A push is answered only by the spool's thread, so a listener left
+    /// without it has to fail its health check and end the run loop.
     #[tokio::test]
-    async fn an_intake_task_that_ends_by_itself_is_unhealthy_and_ends_the_receive() {
+    async fn an_intake_thread_that_ends_by_itself_is_unhealthy_and_ends_the_receive() {
         let dir = tempfile::tempdir().expect("a spool directory");
         let adapter = spooled(dir.path()).await;
         assert!(adapter.is_healthy());
         assert!(adapter.recv(1).await.expect("an idle receive").is_empty());
 
         let spool = adapter.spooled.as_ref().expect("the spool is on");
-        spool.task.lock().as_ref().expect("running").abort();
+        spool.abandon.cancel();
         let ended = loop {
             match adapter.recv(1).await {
                 Ok(_) => {}
@@ -720,7 +753,22 @@ mod tests {
             }
         };
         assert!(matches!(ended, Error::IntakeStopped), "{ended}");
+        spool.ended.cancelled().await;
         assert!(!adapter.is_healthy());
+    }
+
+    /// A shutdown that runs out of time stops the spool's thread, so it does
+    /// not go on popping blocks behind a process that has moved on.
+    #[tokio::test]
+    async fn a_finish_out_of_time_stops_the_spool() {
+        let dir = tempfile::tempdir().expect("a spool directory");
+        let adapter = spooled(dir.path()).await;
+        // Not closed, so the thread is still receiving and cannot finish.
+        adapter.finish(Duration::ZERO).await;
+        let spool = adapter.spooled.as_ref().expect("the spool is on");
+        tokio::time::timeout(Duration::from_secs(5), spool.ended.cancelled())
+            .await
+            .expect("the thread went on after the limit");
     }
 
     /// Closed on request, the same receive reports a shutdown instead, and the
@@ -737,7 +785,7 @@ mod tests {
             }
         };
         assert!(matches!(ended, Error::Shutdown), "{ended}");
-        adapter.finish().await;
+        adapter.finish(Duration::from_secs(5)).await;
         spooled(dir.path()).await;
     }
 }

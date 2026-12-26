@@ -163,7 +163,7 @@ pub const DEFAULT_ROLL_INTERVAL_SECS: u64 = 3600;
 
 /// Where the intake spool lives under `buffer.spool_dir` when `grpc.spool.path`
 /// is unset.
-const INTAKE_SPOOL_DIR: &str = "intake";
+pub const INTAKE_SPOOL_DIR: &str = "intake";
 
 /// A roll interval above this, with offsets held, is warned about at startup.
 pub const HELD_OFFSETS_ROLL_WARN_SECS: u64 = 900;
@@ -195,16 +195,19 @@ impl Config {
         self.buffer.flush_bytes.saturating_add(record)
     }
 
+    /// Whether pushes are kept in the intake spool: only the direct transport
+    /// has one.
+    #[must_use]
+    pub fn spools_intake(&self) -> bool {
+        self.is_direct() && self.grpc.spool.enabled
+    }
+
     /// Whether each record is held at its source until the archive file
     /// holding it completes: the Kafka consumer keeps its offset, and the
     /// direct transport's spool keeps the record.
     #[must_use]
     pub fn holds_offsets(&self) -> bool {
-        if self.is_direct() {
-            self.grpc.spool.enabled
-        } else {
-            self.kafka.acknowledgements.enabled
-        }
+        self.spools_intake() || (!self.is_direct() && self.kafka.acknowledgements.enabled)
     }
 
     /// The intake spool's directory: `grpc.spool.path` when set, otherwise one
@@ -219,7 +222,8 @@ impl Config {
 
     /// The roll interval in force: `archive.roll_interval_secs` when set,
     /// otherwise a default short enough to bound held-offset memory and, on
-    /// the direct transport, the records a kill loses from open files.
+    /// the direct transport with its spool off, the records a kill loses from
+    /// open files.
     #[must_use]
     pub fn roll_interval_secs(&self) -> u64 {
         self.archive
@@ -333,12 +337,20 @@ pub struct GrpcSpoolConfig {
     /// The spool's directory. Unset, it is `intake` under `buffer.spool_dir`.
     pub path: Option<String>,
 
-    /// Bytes on disk past which pushes are refused as `Unavailable`, until
-    /// uploads free some. Unset, it is five ninths of the spool budget, and
-    /// `buffer.staged_bytes_cap` drops from eight ninths to three. With no
-    /// volume limit declared it is 5 GiB. Set it below the volume's size, with
-    /// room left for the staged and quarantined files beside it.
+    /// Bytes on disk, queued and set aside, past which pushes are refused as
+    /// `Unavailable`, until uploads free some. Unset, it is five ninths of the
+    /// spool budget, and `buffer.staged_bytes_cap` drops from eight ninths to
+    /// three. With no volume limit declared it is 5 GiB. Set it below the
+    /// volume's size, with room left for the staged and quarantined files
+    /// beside it.
     pub max_bytes: Option<u64>,
+
+    /// Free bytes the spool's volume keeps, and it must be above 0. Pushes are
+    /// refused while less is free, and a volume smaller than this fails the
+    /// start. Unset, it is `buffer.min_free_spool_bytes` beside the staged
+    /// files, and with `path` set one ninth of that volume's own budget (1 GiB
+    /// with no limit declared).
+    pub min_free_bytes: Option<u64>,
 }
 
 impl Default for GrpcConfig {
@@ -499,9 +511,10 @@ pub struct ArchiveConfig {
     /// consumer holds offsets (`transport: kafka` with
     /// `kafka.acknowledgements.enabled`, the default) or on `transport: grpc`,
     /// and 3600 otherwise. Every record in an open file keeps about 32 bytes
-    /// of held offset in memory until the file completes, and on `grpc` a kill
-    /// loses what the open files hold. A configured value always wins, and
-    /// one above 900 with offsets held logs a warning at startup.
+    /// of held offset in memory until the file completes, and on `grpc` with
+    /// `grpc.spool` off a kill loses what the open files hold. A configured
+    /// value always wins, and one above 900 with offsets held logs a warning
+    /// at startup.
     pub roll_interval_secs: Option<u64>,
 
     /// Multipart upload chunk size in bytes (min 5MB for S3 compatibility)
@@ -666,11 +679,12 @@ pub struct BufferConfig {
     /// the pod.
     pub staged_bytes_cap: Option<u64>,
 
-    /// Free bytes the spool volume needs at startup when staging holds
-    /// nothing to upload and the intake spool nothing to archive. With
-    /// `grpc.spool` on, pushes are refused while less is free. Unset, it is one
-    /// ninth of the spool budget (1 GiB on the 10Gi default), or 1 GiB with no
-    /// declared limit.
+    /// Free bytes the volume under `spool_dir` needs at startup when staging
+    /// holds nothing to upload and the intake spool nothing to archive. Unset,
+    /// it is one ninth of the spool budget (1 GiB on the 10Gi default), or
+    /// 1 GiB with no declared limit. With `grpc.spool` on it must be above 0,
+    /// and it is what `grpc.spool.min_free_bytes` takes when the spool shares
+    /// this volume.
     pub min_free_spool_bytes: Option<u64>,
 
     /// Bytes the quarantine directory under `uploads/` may hold before a file

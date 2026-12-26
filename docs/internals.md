@@ -43,7 +43,7 @@ The binary compiles in scalo's `transport-kafka` and `transport-grpc` alone, and
 
 An archiver with no `archive.destination` starts anyway. It stays Ready, serves `/livez`, `/readyz` and `/metrics`, opens no broker connection, binds no listener, logs the reason once, reports the `work_config` health component `Degraded` and holds `pipeline_idle` at 1. A change to the `--config` file, or a SIGHUP, reloads the config, and one that names a destination starts the pipeline with no restart. The gate is scalo's (`scalo::lifecycle`), and the predicate is `Config::idle_reason`.
 
-Startup rejects a structural fault, destination or not: an unknown transport, `grpc` with no listen address, `kafka` with no brokers, `grpc.spool` on with `grpc.acknowledgements` off, or a codec or routing mode that doesn't exist.
+Startup rejects a structural fault, destination or not: an unknown transport, `grpc` with no listen address, `kafka` with no brokers, `grpc.spool` on with `grpc.acknowledgements` off or no free space kept, or a codec or routing mode that doesn't exist.
 
 ## Buffers and writers
 
@@ -68,10 +68,11 @@ Each destination gets a hot buffer in memory and an archive writer with one open
 | `buffer.min_free_spool_bytes` | 1/9 of the spool budget | Free bytes needed at startup |
 | `buffer.quarantine_bytes_cap` | 1/9 of the spool budget | Bytes the quarantine directory may hold |
 | `grpc.spool.max_bytes` | 5/9 of the spool budget | Bytes the intake spool may hold, when it is on |
+| `grpc.spool.min_free_bytes` | As `buffer`'s, or 1/9 of its own volume's budget | Free bytes below which the intake spool refuses pushes |
 | `archive.max_writers` | 1024 | Archive writers open at once, closing ones included |
 | `archive.max_concurrent_writes` | 64 | Batches written at once, and files closed at once |
 
-Each write compresses one flush in memory, so lower `archive.max_concurrent_writes` under a small memory limit. It bounds closes at shutdown and as the intake spool replays on a full disk. Each upload part is `archive.multipart_chunk_size`. `buffer.min_free_spool_bytes` is checked when nothing is left to upload or archive, and before each push the intake spool takes. The 64-buffer count and the quarter share are fixed.
+Each write compresses one flush in memory, so lower `archive.max_concurrent_writes` under a small memory limit. It bounds closes at shutdown and as the intake spool replays on a full disk. Each upload part is `archive.multipart_chunk_size`. `buffer.min_free_spool_bytes` is checked at startup when nothing is left to upload or archive. The 64-buffer count and the quarter share are fixed.
 
 The spool budget is 90% of the size limit declared for the spool volume, which the chart passes in `SCALO_WRITABLE_PATH_LIMITS` for each `emptyDir` with a `sizeLimit`. So the three caps are 80%, 10% and 10% of that limit, 8, 1 and 1 GiB on the contract's 10Gi volume, and a larger volume raises all three. With no limit declared, as in docker or on a bare host, they are 8, 1 and 1 GiB. A key that is set wins. With `grpc.spool.enabled` the 80% is split, 50% to the intake spool and 30% to staged files. The chart declares no limit for a persistent volume claim, so give the pod `SCALO_WRITABLE_PATH_LIMITS` as `<path>=<size>` there, or set the caps.
 

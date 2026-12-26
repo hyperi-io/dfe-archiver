@@ -46,6 +46,10 @@ const QUARANTINE_DIR: &str = "quarantine";
 /// The extension of a staged file.
 const STAGED_EXTENSION: &str = "part";
 
+/// The end of a staged file's name when the intake spool holds its records
+/// until it is uploaded.
+const SPOOLED_SUFFIX: &str = ".spooled.part";
+
 /// Added to a staged file's name for its manifest, written once it is complete.
 const MANIFEST_SUFFIX: &str = ".json";
 
@@ -106,6 +110,19 @@ pub fn blocks_fill(blocks: &[u64], size: u64) -> bool {
         == Some(size)
 }
 
+/// Which records of the files a previous process staged the source delivers
+/// again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Redelivers {
+    /// Every one: their offsets were never committed.
+    All,
+    /// Those the intake spool held while their file was open, for it still has
+    /// what that process did not finish.
+    Spooled,
+    /// None of them.
+    Nothing,
+}
+
 /// What opening staging found that a previous process left.
 #[derive(Debug, Default)]
 pub struct Recovery {
@@ -144,6 +161,8 @@ pub struct Staging {
     /// has to stay under the spool volume's size limit, past which kubelet
     /// evicts the pod and the volume with it.
     quarantine_bytes_cap: u64,
+    /// The intake spool holds each file's records until it is uploaded.
+    spooled: bool,
     bytes: Arc<AtomicU64>,
     /// Files done with whose removal failed, still counted in `bytes` until
     /// [`retry_removals`](Self::retry_removals) removes them.
@@ -170,22 +189,30 @@ impl Staging {
         Ok(Self {
             dir,
             quarantine_bytes_cap,
+            spooled: false,
             bytes: Arc::new(AtomicU64::new(0)),
             stranded: Arc::new(parking_lot::Mutex::new(Vec::new())),
         })
     }
 
+    /// Mark each file staged from now on as one the intake spool holds the
+    /// records of, which the next start's [`recover`](Self::recover) reads.
+    #[must_use]
+    pub fn spooled(mut self, spooled: bool) -> Self {
+        self.spooled = spooled;
+        self
+    }
+
     /// Settle what a previous process left in staging, before anything new is
     /// staged.
     ///
-    /// With `replayed`, the source delivers those files' records again because
-    /// their offsets were never committed, so the files are removed. Otherwise
-    /// nothing delivers them again: a complete file is returned to upload, and
-    /// one never completed, or whose manifest cannot be read, is quarantined.
+    /// A file whose records the source delivers again is removed. For the
+    /// rest, a complete file is returned to upload, and one never completed,
+    /// or whose manifest cannot be read, is quarantined.
     ///
     /// # Errors
     /// Returns an error when the directory cannot be read.
-    pub fn recover(&self, replayed: bool) -> Result<Recovery> {
+    pub fn recover(&self, redelivers: Redelivers) -> Result<Recovery> {
         let mut recovery = Recovery::default();
         let mut staged = Vec::new();
         for entry in std::fs::read_dir(&self.dir)? {
@@ -202,6 +229,13 @@ impl Staging {
         }
         for local in staged {
             let manifest = read_manifest(&local);
+            let replayed = match redelivers {
+                Redelivers::All => true,
+                Redelivers::Spooled => {
+                    manifest.is_none() && local.to_string_lossy().ends_with(SPOOLED_SUFFIX)
+                }
+                Redelivers::Nothing => false,
+            };
             if replayed {
                 remove_quietly(&local);
                 remove_quietly(&with_suffix(&local, MANIFEST_SUFFIX));
@@ -384,8 +418,14 @@ impl Staging {
             std::hash::BuildHasher::hash_one(&std::hash::RandomState::new(), std::process::id())
         });
         let n = NEXT.fetch_add(1, Ordering::Relaxed);
-        self.dir
-            .join(format!("{process:016x}-{n}.{STAGED_EXTENSION}"))
+        let mut name = format!("{process:016x}-{n}");
+        if self.spooled {
+            name.push_str(SPOOLED_SUFFIX);
+        } else {
+            name.push('.');
+            name.push_str(STAGED_EXTENSION);
+        }
+        self.dir.join(name)
     }
 }
 
@@ -2752,7 +2792,7 @@ mod tests {
         leave_staged(&first, &[b"one\n"], b"two\n").await;
 
         let staging = Staging::open(dir.path().join("uploads"), u64::MAX).expect("staging");
-        let recovery = staging.recover(true).expect("recover");
+        let recovery = staging.recover(Redelivers::All).expect("recover");
         assert_eq!(recovery.replayed, 2);
         assert_eq!(recovery.complete, Vec::<RecoveredFile>::new());
         assert_eq!(recovery.incomplete, 0);
@@ -2776,6 +2816,28 @@ mod tests {
             .expect("a spool to archive never refuses the start");
     }
 
+    /// An open file the intake spool held the records of is removed while the
+    /// spool still has them. One staged without the spool is kept for an
+    /// operator, and a complete file uploads either way.
+    #[tokio::test]
+    async fn recovery_removes_an_open_file_only_when_the_spool_has_its_records() {
+        for (spooled, redelivers, replayed) in [
+            (true, Redelivers::Spooled, 1),
+            (false, Redelivers::Spooled, 0),
+            (true, Redelivers::Nothing, 0),
+        ] {
+            let case = format!("spooled: {spooled}, {redelivers:?}");
+            let dir = TempDir::new().expect("create temp dir");
+            let open = || Staging::open(dir.path().join("uploads"), u64::MAX).expect("staging");
+            leave_staged(&open().spooled(spooled), &[b"one\n"], b"half").await;
+
+            let recovery = open().recover(redelivers).expect("recover");
+            assert_eq!(recovery.replayed, replayed, "{case}");
+            assert_eq!(recovery.incomplete, 1 - replayed, "{case}");
+            assert_eq!(recovery.complete.len(), 1, "{case}");
+        }
+    }
+
     /// With no source to deliver them again, a complete file is handed back
     /// and uploads whole, and one never completed is quarantined, not removed.
     #[tokio::test]
@@ -2785,7 +2847,7 @@ mod tests {
         leave_staged(&first, &[b"one\n", b"two\n"], b"half").await;
 
         let staging = Staging::open(dir.path().join("uploads"), u64::MAX).expect("staging");
-        let mut recovery = staging.recover(false).expect("recover");
+        let mut recovery = staging.recover(Redelivers::Nothing).expect("recover");
         assert_eq!(recovery.incomplete, 1, "{recovery:?}");
         assert_eq!(recovery.replayed, 0);
         assert_eq!(recovery.complete.len(), 1, "{recovery:?}");
@@ -2849,7 +2911,7 @@ mod tests {
         drop(close_unreached(&backend, "events/empty.jsonl").await);
 
         let staging = Staging::open(dir.path().join("uploads"), u64::MAX).expect("staging");
-        let recovery = staging.recover(false).expect("recover");
+        let recovery = staging.recover(Redelivers::Nothing).expect("recover");
 
         assert_eq!(recovery.complete, Vec::<RecoveredFile>::new());
         assert_eq!(recovery.corrupt + recovery.incomplete, 0, "{recovery:?}");
@@ -2939,7 +3001,7 @@ mod tests {
             }
 
             let staging = Staging::open(dir.path().join("uploads"), u64::MAX).expect("staging");
-            let recovery = staging.recover(false).expect("recover");
+            let recovery = staging.recover(Redelivers::Nothing).expect("recover");
             assert_eq!(recovery.corrupt, 1, "{case}: {recovery:?}");
             assert_eq!(recovery.complete, Vec::<RecoveredFile>::new(), "{case}");
             assert_eq!(

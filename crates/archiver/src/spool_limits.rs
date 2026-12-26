@@ -40,13 +40,14 @@ const STAGED_NINTHS_BESIDE_INTAKE: u64 = STAGED_NINTHS - INTAKE_NINTHS;
 pub struct SpoolLimits {
     /// Staged bytes past which intake pauses.
     pub staged_bytes_cap: u64,
-    /// Free bytes needed at startup when there is no backlog, and by each push
-    /// the intake spool takes.
+    /// Free bytes needed at startup when there is no backlog.
     pub min_free_spool_bytes: u64,
     /// Bytes the quarantine directory may hold.
     pub quarantine_bytes_cap: u64,
     /// Bytes the intake spool may hold, with `grpc.spool` on.
     pub intake_bytes_cap: u64,
+    /// Free bytes the intake spool keeps on its own volume.
+    pub intake_min_free_bytes: u64,
 }
 
 impl SpoolLimits {
@@ -70,17 +71,23 @@ impl SpoolLimits {
         let buffer = &config.buffer;
         let staging = ninth(Path::new(&buffer.spool_dir));
         let intake = ninth(&config.intake_spool_dir());
-        let staged_ninths = if config.is_direct() && config.grpc.spool.enabled {
+        let staged_ninths = if config.spools_intake() {
             STAGED_NINTHS_BESIDE_INTAKE
         } else {
             STAGED_NINTHS
         };
         let share = |set: Option<u64>, ninth: u64, ninths: u64| set.unwrap_or(ninth * ninths);
+        let spool = &config.grpc.spool;
+        // Beside the staged files the two share one volume, so one floor serves both.
+        let intake_min_free = spool
+            .min_free_bytes
+            .or_else(|| buffer.min_free_spool_bytes.filter(|_| spool.path.is_none()));
         Self {
             staged_bytes_cap: share(buffer.staged_bytes_cap, staging, staged_ninths),
             min_free_spool_bytes: share(buffer.min_free_spool_bytes, staging, MIN_FREE_NINTHS),
             quarantine_bytes_cap: share(buffer.quarantine_bytes_cap, staging, QUARANTINE_NINTHS),
-            intake_bytes_cap: share(config.grpc.spool.max_bytes, intake, INTAKE_NINTHS),
+            intake_bytes_cap: share(spool.max_bytes, intake, INTAKE_NINTHS),
+            intake_min_free_bytes: share(intake_min_free, intake, MIN_FREE_NINTHS),
         }
     }
 }
@@ -140,6 +147,35 @@ mod tests {
         assert_eq!(own.staged_bytes_cap, 3 * GIB);
     }
 
+    /// The free space the intake spool keeps is a share of the volume it is
+    /// on, and follows the staged files' key only when it shares theirs.
+    #[test]
+    fn the_intake_spool_keeps_free_space_on_its_own_volume() {
+        let small = format!("{SPOOL}=90Gi,/data/intake=10Gi");
+        for (path, staged_floor, set, expected) in [
+            (None, None, None, 9 * GIB),
+            (None, Some(7), None, 7),
+            (Some("/data/intake"), None, None, GIB),
+            (Some("/data/intake"), Some(7), None, GIB),
+            (Some("/data/intake"), Some(7), Some(5), 5),
+            (None, Some(7), Some(5), 5),
+        ] {
+            let mut config = Config {
+                transport: TRANSPORT_GRPC.to_string(),
+                ..Config::default()
+            };
+            config.buffer.min_free_spool_bytes = staged_floor;
+            config.grpc.spool.enabled = true;
+            config.grpc.spool.path = path.map(str::to_string);
+            config.grpc.spool.min_free_bytes = set;
+            let got = SpoolLimits::resolve(&config, Some(&small));
+            assert_eq!(
+                got.intake_min_free_bytes, expected,
+                "path {path:?}, staged floor {staged_floor:?}, set {set:?}"
+            );
+        }
+    }
+
     /// The contract's 10Gi volume gives the same 8 / 1 / 1 GiB the literals
     /// held, and a resized volume moves all three.
     #[test]
@@ -189,6 +225,7 @@ mod tests {
                     min_free_spool_bytes: GIB,
                     quarantine_bytes_cap: GIB,
                     intake_bytes_cap: 5 * GIB,
+                    intake_min_free_bytes: GIB,
                 },
                 "{declared:?}"
             );

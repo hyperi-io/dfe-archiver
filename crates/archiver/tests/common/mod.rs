@@ -399,7 +399,7 @@ pub fn pulled_images() -> Vec<String> {
 
 /// Fail in CI on an image the run did not pull first: a pull inside a test
 /// spends its timeout.
-fn require_pulled(image: &str) {
+pub fn require_pulled(image: &str) {
     if env::var_os("CI").is_some() && env::var_os("NEXTEST").is_some() {
         let held = std::process::Command::new("docker")
             .args(["image", "inspect", image])

@@ -20,10 +20,12 @@ use scalo::SelfRegulationGovernor;
 use scalo::transport::ack::{DeliveryGuarantee, GuaranteeReason};
 use scalo::transport::filter::FilteredDlqEntry;
 use scalo::transport::{DeliveryStatus, KafkaToken, SinkConfirmation};
+use std::time::Duration;
 
 use crate::grpc::{PushSpool, PushTransportAdapter};
 use crate::kafka::TransportAdapter;
 use crate::spool::SpoolStats;
+use crate::storage::Redelivers;
 
 /// A received block: the passing messages plus any inbound-filter DLQ entries.
 ///
@@ -130,16 +132,14 @@ impl SourceTransport {
         }
     }
 
-    /// Whether the source sends every record of a file an earlier process
-    /// staged again, so the file can be removed unsent.
-    ///
-    /// Never on the direct form: a file staged before the spool was turned on,
-    /// or before a damaged one was moved aside, holds records it does not.
+    /// Which records of the files an earlier process staged the source sends
+    /// again, so a file of nothing else can be removed unsent.
     #[must_use]
-    pub fn redelivers_staged(&self) -> bool {
+    pub fn redelivers_staged(&self) -> Redelivers {
         match self {
-            Self::Bus(a) => a.holds_offsets(),
-            Self::Direct(_) => false,
+            Self::Bus(a) if a.holds_offsets() => Redelivers::All,
+            Self::Direct(a) if a.has_backlog() => Redelivers::Spooled,
+            Self::Bus(_) | Self::Direct(_) => Redelivers::Nothing,
         }
     }
 
@@ -215,10 +215,10 @@ impl SourceTransport {
     }
 
     /// Pop what was released and close the spool, once nothing more will be
-    /// released. Does nothing on the bus.
-    pub async fn finish(&self) {
+    /// released, giving up after `limit`. Does nothing on the bus.
+    pub async fn finish(&self, limit: Duration) {
         if let Self::Direct(a) = self {
-            a.finish().await;
+            a.finish(limit).await;
         }
     }
 }

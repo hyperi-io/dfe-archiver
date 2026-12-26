@@ -17,13 +17,19 @@
 //! its first record's sequence number. A block from another start is backlog.
 //! It is replayed by copying it to the tail under this start's stamp and
 //! popping the front, so a kill at any point leaves at least one copy.
+//!
+//! [`BlockSpool::front`] is the one place the front is read. It retries a read
+//! that may succeed later and sets damaged data aside, so no entry stops the
+//! ones behind it.
 
 use bytes::Bytes;
 use dfe_archiver_core::{Error, Result};
+use scalo::backoff::Backoff;
 use scalo::memory::MemoryGuard;
-use scalo::spool::{Spool, SpoolConfig};
+use scalo::spool::{CorruptionPolicy, Spool, SpoolConfig, SpoolError};
 use scalo::transport::Record;
 use std::collections::VecDeque;
+use std::hash::{DefaultHasher, Hasher as _};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -56,22 +62,53 @@ const MAX_BLOCK_BYTES: usize = 16 * 1024 * 1024;
 /// cannot compress.
 pub const MAX_SPOOLED_RECORD_BYTES: usize = 63 * 1024 * 1024;
 
-/// The prefix scalo gives a directory it moves a damaged queue into. It leaves
+/// The bytes a segment file of the queue holds before the next is started. A
+/// popped segment frees its disk whole, and a damaged entry header sets aside
+/// the rest of its segment, so both cost at most about this much.
+const SEGMENT_BYTES: u64 = 4 * 1024 * 1024;
+
+/// The prefix scalo gives a directory it moves damaged data into. It leaves
 /// every directory with this prefix in place, so blocks set aside live in one.
 const ASIDE_PREFIX: &str = "corrupt-";
 
 /// Where a block that cannot be decoded is kept, inside the spool's directory.
 const UNREADABLE_DIR: &str = "corrupt-blocks";
 
+/// The extension of a block kept there, and of one still being written.
+const KEPT_EXTENSION: &str = "block";
+const PARTIAL_EXTENSION: &str = "partial";
+
+/// The first sequence number of a block archived from the front. No block on
+/// disk carries one, so the next start sees no gap where they were taken.
+const IN_PLACE_FIRST: u64 = 1 << 62;
+
+/// The waits between reads of a front that cannot be read.
+const READ_RETRY: Backoff = Backoff::new(Duration::from_secs(1), Duration::from_secs(30));
+
+/// Reads of one front that fail before it is set aside, about a minute of them.
+const READ_ATTEMPTS: u32 = 7;
+
+/// How long after a failed write the spool tries one of its own.
+const WRITE_RETRY: Duration = Duration::from_secs(1);
+
+/// The file a failed write is tried again with, in the spool's directory.
+const PROBE_FILE: &str = "write-probe";
+
+/// Why a push is refused with nothing wrong but the room left.
+const NO_ROOM: &str = "it is at its cap or the volume is short of free space";
+
+/// How often what is set aside is counted again, for files an operator removed.
+const ASIDE_REFRESH: Duration = Duration::from_secs(30);
+
 /// Where the spool lives and what it may hold.
 #[derive(Debug, Clone)]
 pub struct SpoolSettings {
     /// The spool's directory.
     pub path: PathBuf,
-    /// Queued bytes past which a push is refused.
+    /// Bytes queued and set aside past which a push is refused.
     pub max_bytes: u64,
-    /// Free bytes on the volume below which a push is refused, so a restart
-    /// has room to replay.
+    /// Free bytes on the volume below which a push is refused, and replay
+    /// makes no copies, so there is room for the archive files that empty it.
     pub min_free_bytes: u64,
     /// Bytes of records a block takes before it is written.
     pub block_bytes: usize,
@@ -82,9 +119,13 @@ pub struct SpoolSettings {
 pub struct SpoolStats {
     /// Bytes queued on disk.
     pub bytes: u64,
+    /// The part of `bytes` an earlier process left and this one has not yet
+    /// handed to the pipeline.
+    pub backlog_bytes: u64,
     /// Records handed to the pipeline and not yet released.
     pub records: u64,
-    /// Seconds since the oldest unreleased block was written.
+    /// Seconds since the oldest block not archived was written, the backlog's
+    /// included.
     pub oldest_secs: u64,
     /// Records an earlier process left, handed to the pipeline by this one.
     pub replayed: u64,
@@ -92,7 +133,7 @@ pub struct SpoolStats {
     pub refused: u64,
     /// Records known missing from the queue, from a gap between two blocks.
     pub missing: u64,
-    /// Damaged queues and unreadable blocks set aside for an operator.
+    /// Damaged parts of the queue set aside for an operator.
     pub set_aside: u64,
     /// Whether pushes are refused, or the spool cannot be read.
     pub degraded: bool,
@@ -161,6 +202,14 @@ impl Ledger {
     fn bytes(&self) -> u64 {
         self.blocks.iter().map(|block| block.bytes).sum()
     }
+
+    /// When the oldest block with a record not yet released was written.
+    fn oldest_held_ms(&self) -> Option<u64> {
+        self.tracked()
+            .filter(|block| block.out > 0)
+            .map(|block| block.written_ms)
+            .min()
+    }
 }
 
 /// What the spool's owner and the pipeline share.
@@ -170,6 +219,10 @@ pub struct SpoolShared {
     /// Woken by a release, so its blocks are popped without waiting for a push.
     released: Notify,
     bytes: AtomicU64,
+    backlog_bytes: AtomicU64,
+    /// When the oldest block of the backlog last read was written, or 0 with
+    /// none left.
+    backlog_ms: AtomicU64,
     replayed: AtomicU64,
     refused: AtomicU64,
     missing: AtomicU64,
@@ -208,13 +261,18 @@ impl SpoolShared {
     /// What the spool holds and has done.
     #[must_use]
     pub fn stats(&self) -> SpoolStats {
-        let (records, oldest_ms) = {
+        let (records, held_ms) = {
             let ledger = self.ledger.lock();
-            let oldest_ms = ledger.tracked().map(|block| block.written_ms).min();
-            (ledger.records(), oldest_ms)
+            (ledger.records(), ledger.oldest_held_ms())
         };
+        let backlog_ms = self.backlog_ms.load(Ordering::Relaxed);
+        let oldest_ms = held_ms
+            .into_iter()
+            .chain((backlog_ms > 0).then_some(backlog_ms))
+            .min();
         SpoolStats {
             bytes: self.bytes.load(Ordering::Relaxed),
+            backlog_bytes: self.backlog_bytes.load(Ordering::Relaxed),
             records,
             oldest_secs: oldest_ms.map_or(0, |ms| now_ms().saturating_sub(ms) / 1000),
             replayed: self.replayed.load(Ordering::Relaxed),
@@ -370,37 +428,156 @@ fn now_ms() -> u64 {
         })
 }
 
-/// What has been set aside under `path`: each queue scalo moved there, and
-/// each block that could not be decoded.
-fn set_aside_under(path: &Path) -> Vec<PathBuf> {
-    let list = |dir: &Path| -> Vec<PathBuf> {
-        std::fs::read_dir(dir)
-            .into_iter()
-            .flatten()
-            .filter_map(|entry| Some(entry.ok()?.path()))
-            .collect()
-    };
-    let mut found = Vec::new();
-    for entry in list(path) {
-        let Some(name) = entry.file_name().and_then(|name| name.to_str()) else {
-            continue;
-        };
-        if name == UNREADABLE_DIR {
-            found.extend(list(&entry));
-        } else if name.starts_with(ASIDE_PREFIX) && entry.is_dir() {
-            found.push(entry);
-        }
-    }
-    found.sort();
-    found
+/// What lies set aside for an operator.
+#[derive(Debug, Default)]
+struct SetAside {
+    /// Each directory scalo moved damaged data into, and each block that could
+    /// not be decoded.
+    parts: Vec<PathBuf>,
+    bytes: u64,
 }
 
-/// Write `block` to `file` under `dir`, on disk when this returns.
-fn keep_block(dir: &Path, file: &Path, block: &[u8]) -> std::io::Result<()> {
+impl SetAside {
+    fn under(path: &Path) -> Self {
+        let list = |dir: &Path| -> Vec<PathBuf> {
+            std::fs::read_dir(dir)
+                .into_iter()
+                .flatten()
+                .filter_map(|entry| Some(entry.ok()?.path()))
+                .collect()
+        };
+        let size = |file: &PathBuf| std::fs::metadata(file).map_or(0, |meta| meta.len());
+        let mut found = Self::default();
+        for entry in list(path) {
+            let Some(name) = entry.file_name().and_then(|name| name.to_str()) else {
+                continue;
+            };
+            if !name.starts_with(ASIDE_PREFIX) || !entry.is_dir() {
+                continue;
+            }
+            let files = list(&entry);
+            found.bytes += files.iter().map(size).sum::<u64>();
+            if name == UNREADABLE_DIR {
+                let kept =
+                    |file: &PathBuf| file.extension().is_some_and(|ext| ext == KEPT_EXTENSION);
+                found.parts.extend(files.into_iter().filter(kept));
+            } else {
+                found.parts.push(entry);
+            }
+        }
+        found.parts.sort();
+        found
+    }
+}
+
+/// Keep `block` under `dir`, whole and on disk when this returns its file.
+///
+/// The name comes from the bytes, so a retry writes the same file, and an
+/// error leaves none behind.
+fn keep_block(dir: &Path, block: &[u8]) -> std::io::Result<PathBuf> {
+    let mut hasher = DefaultHasher::new();
+    hasher.write(block);
+    let file = dir.join(format!(
+        "{:016x}-{}.{KEPT_EXTENSION}",
+        hasher.finish(),
+        block.len()
+    ));
+    let partial = file.with_extension(PARTIAL_EXTENSION);
     std::fs::create_dir_all(dir)?;
-    std::fs::write(file, block)?;
-    std::fs::File::open(file)?.sync_all()?;
-    std::fs::File::open(dir)?.sync_all()
+    let kept = write_synced(&partial, block)
+        .and_then(|()| std::fs::rename(&partial, &file))
+        .and_then(|()| std::fs::File::open(dir)?.sync_all());
+    if kept.is_err() {
+        // The error that matters is the one above, and a retry writes over what is left.
+        let _ = std::fs::remove_file(&partial);
+    }
+    kept.map(|()| file)
+}
+
+/// Write `bytes` to `file`, on disk when this returns.
+fn write_synced(file: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    std::fs::write(file, bytes)?;
+    std::fs::File::open(file)?.sync_all()
+}
+
+/// Whether a write lands in `dir` now.
+fn write_lands(dir: &Path) -> bool {
+    let probe = dir.join(PROBE_FILE);
+    let landed = write_synced(&probe, &[0; 4096]).is_ok();
+    let removed = std::fs::remove_file(&probe).is_ok();
+    landed && removed
+}
+
+/// Whether a read that failed with `error` may succeed later. Damage never does.
+fn may_clear(error: &SpoolError) -> bool {
+    !matches!(
+        error,
+        SpoolError::Corrupted(_) | SpoolError::Decompression(_)
+    )
+}
+
+/// Move past the front entry scalo could not hand on, keeping its stored
+/// bytes on disk.
+///
+/// # Errors
+/// Always `error`: scalo has no call that keeps an unread entry's bytes, so it
+/// stays at the front and is never dropped.
+fn set_unread_aside(error: SpoolError) -> Result<()> {
+    Err(Error::storage_with("reading the intake spool", error))
+}
+
+/// The config of the queue in `path`.
+fn queue_config(path: &Path) -> SpoolConfig {
+    // Each batch is synced once by `append`, so a timed sync has nothing to add.
+    SpoolConfig::new(path)
+        .compress(true)
+        .segment_bytes(SEGMENT_BYTES)
+        .sync_interval_ms(0)
+}
+
+/// What a spool's directory holds when this process is not to use it.
+#[derive(Debug, PartialEq, Eq)]
+pub enum LeftIn {
+    /// No queue, or one with every block archived.
+    Nothing,
+    /// A queue another process has open.
+    InUse,
+    /// Blocks no process is archiving.
+    Queued { bytes: u64 },
+    /// A queue that cannot be opened.
+    Unreadable { error: String },
+}
+
+/// Look for blocks queued in `path`, creating nothing and handing on none.
+pub async fn left_in(path: &Path) -> LeftIn {
+    let is_segment = |entry: std::io::Result<std::fs::DirEntry>| {
+        entry.is_ok_and(|entry| entry.path().extension().is_some_and(|ext| ext == "q"))
+    };
+    if !std::fs::read_dir(path).is_ok_and(|mut entries| entries.any(is_segment)) {
+        return LeftIn::Nothing;
+    }
+    // `Fail` leaves a damaged queue where it is, for whoever drains it.
+    let config = queue_config(path).on_corruption(CorruptionPolicy::Fail);
+    let spool = match Spool::open(config).await {
+        Ok(spool) => spool,
+        Err(SpoolError::Locked { .. }) => return LeftIn::InUse,
+        Err(e) => {
+            return LeftIn::Unreadable {
+                error: e.to_string(),
+            };
+        }
+    };
+    let left = if spool.is_empty() {
+        LeftIn::Nothing
+    } else {
+        LeftIn::Queued {
+            bytes: spool.queued_bytes(),
+        }
+    };
+    if let Err(e) = spool.close().await {
+        warn!(path = %path.display(), error = %e, "Closing an unused intake spool failed");
+    }
+    left
 }
 
 /// scalo's spool, holding each block until its records are released.
@@ -421,9 +598,17 @@ pub struct BlockSpool {
     last_replayed: Option<Stamp>,
     /// Replay is archiving blocks from the front, with no room to copy them.
     no_room_to_copy: bool,
-    /// The last write failed with room on the volume, so room alone does not
-    /// say the next will land.
-    write_failed: bool,
+    /// The sequence number of the next record archived from the front.
+    in_place_next: u64,
+    /// Reads of the front that have failed one after another.
+    read_failures: u32,
+    /// When a front that could not be read or removed is tried again.
+    retry_at: Option<Instant>,
+    /// When the last write failed, so room alone does not say the next lands.
+    write_failed: Option<Instant>,
+    /// Bytes set aside, which take room on the volume as queued ones do.
+    aside_bytes: u64,
+    aside_counted: Option<Instant>,
     /// The block being built, reused.
     scratch: Vec<u8>,
 }
@@ -432,13 +617,10 @@ impl BlockSpool {
     /// Open the spool, creating it if absent.
     ///
     /// # Errors
-    /// Returns an error when another process holds the spool, or it cannot be
-    /// opened or created.
+    /// Returns an error when another process holds the spool, it cannot be
+    /// opened or created, or its volume is smaller than the free space kept.
     pub async fn open(settings: SpoolSettings, guard: Arc<MemoryGuard>) -> Result<Self> {
-        // Each batch is synced once by `append`, so a timed sync has nothing to add.
-        let config = SpoolConfig::new(&settings.path)
-            .compress(true)
-            .sync_interval_ms(0);
+        let config = queue_config(&settings.path);
         Self::open_with(settings, config, guard).await
     }
 
@@ -451,6 +633,17 @@ impl BlockSpool {
             .await
             .map_err(|e| Error::storage_with("opening the intake spool", e))?
             .with_memory_guard(guard);
+        let path = &settings.path;
+        let volume = fs2::total_space(path).map_err(|e| {
+            Error::storage_with(format!("reading the size of {}", path.display()), e)
+        })?;
+        if volume < settings.min_free_bytes {
+            return Err(Error::storage(format!(
+                "the volume under {} holds {volume} bytes and the intake spool keeps {} of them free, so it could take no push: give it a larger volume or a lower grpc.spool.min_free_bytes",
+                path.display(),
+                settings.min_free_bytes
+            )));
+        }
         let mut this = Self {
             spool,
             settings,
@@ -460,15 +653,22 @@ impl BlockSpool {
             replaying: false,
             last_replayed: None,
             no_room_to_copy: false,
-            write_failed: false,
+            in_place_next: IN_PLACE_FIRST,
+            read_failures: 0,
+            retry_at: None,
+            write_failed: None,
+            aside_bytes: 0,
+            aside_counted: None,
             scratch: Vec::new(),
         };
         // An error counts as backlog: something is there that cannot be read yet.
-        this.replaying = !matches!(this.spool.peek().await, Ok(None));
-        this.report_set_aside();
+        let front = this.spool.peek().await;
+        this.replaying = !matches!(front, Ok(None));
+        this.note_backlog(front.ok().flatten().as_deref().and_then(Stamp::read));
+        this.count_set_aside();
         this.publish_bytes();
         let short = !this.has_room();
-        this.set_refusing(short.then_some("it is at its cap or the volume is short of free space"));
+        this.set_refusing(short.then_some(NO_ROOM));
         if this.replaying {
             info!(
                 path = %this.settings.path.display(),
@@ -498,18 +698,60 @@ impl BlockSpool {
         self.spool.queued_bytes().max(tracked)
     }
 
-    /// Whether a push may be taken: the spool is under its cap, and the volume
-    /// keeps the room a replay needs.
+    /// Whether the volume has at least `bytes` free.
+    fn has_free(&self, bytes: u64) -> bool {
+        fs2::available_space(&self.settings.path).is_ok_and(|free| free >= bytes)
+    }
+
+    /// Whether a push may be taken: what is queued and set aside is under the
+    /// cap, and the volume keeps the room that archiving it needs.
     fn has_room(&self) -> bool {
-        self.queued_bytes() < self.settings.max_bytes
-            && fs2::available_space(&self.settings.path)
-                .is_ok_and(|free| free >= self.settings.min_free_bytes)
+        self.queued_bytes().saturating_add(self.aside_bytes) < self.settings.max_bytes
+            && self.has_free(self.settings.min_free_bytes)
+    }
+
+    /// Whether replay may copy a block of `block_bytes` to the tail. The copy
+    /// frees nothing until its segment is popped, and the archive file its
+    /// records go into needs room beside it.
+    fn has_room_to_copy(&self, block_bytes: usize) -> bool {
+        let block_bytes = block_bytes as u64;
+        let archive_file = SEGMENT_BYTES.saturating_add(block_bytes);
+        let keep = self.settings.min_free_bytes.max(archive_file);
+        self.has_free(keep.saturating_add(block_bytes))
+    }
+
+    /// Whether pushes that were refused may be taken again. After a write that
+    /// failed, only one that lands says so.
+    fn takes_pushes_again(&mut self) -> bool {
+        if !self.has_room() {
+            return false;
+        }
+        match self.write_failed {
+            None => true,
+            Some(at) if at.elapsed() < WRITE_RETRY => false,
+            Some(_) => {
+                let landed = write_lands(&self.settings.path);
+                self.write_failed = (!landed).then(Instant::now);
+                landed
+            }
+        }
     }
 
     fn publish_bytes(&self) {
-        self.shared
-            .bytes
-            .store(self.queued_bytes(), Ordering::Relaxed);
+        let queued = self.queued_bytes();
+        let backlog = if self.replaying {
+            queued.saturating_sub(self.shared.ledger.lock().bytes())
+        } else {
+            0
+        };
+        self.shared.bytes.store(queued, Ordering::Relaxed);
+        self.shared.backlog_bytes.store(backlog, Ordering::Relaxed);
+    }
+
+    /// Publish the write time of the backlog's `front`, or that there is none.
+    fn note_backlog(&self, front: Option<Stamp>) {
+        let written_ms = front.map_or(0, |stamp| stamp.written_ms);
+        self.shared.backlog_ms.store(written_ms, Ordering::Relaxed);
     }
 
     /// Record why pushes are refused, or that they are taken, logging each change once.
@@ -521,6 +763,7 @@ impl BlockSpool {
         if let Some(why) = why {
             warn!(
                 bytes,
+                set_aside_bytes = self.aside_bytes,
                 max_bytes = self.settings.max_bytes,
                 min_free_bytes = self.settings.min_free_bytes,
                 why,
@@ -531,8 +774,10 @@ impl BlockSpool {
         }
     }
 
-    /// Record whether the front of the queue can be read, logging each change once.
-    fn set_stuck(&self, error: Option<&Error>) {
+    /// Record whether the front of the queue can be read and removed, logging
+    /// each change once and backing off while it cannot.
+    fn set_stuck(&mut self, error: Option<&Error>) {
+        self.retry_at = error.map(|_| Instant::now() + READ_RETRY.delay(self.read_failures.max(1)));
         let was = self.shared.stuck.swap(error.is_some(), Ordering::Relaxed);
         match error {
             Some(error) if !was => warn!(
@@ -545,13 +790,21 @@ impl BlockSpool {
         }
     }
 
+    /// Whether a front that failed is still to be left alone.
+    fn backing_off(&self) -> bool {
+        self.retry_at.is_some_and(|at| Instant::now() < at)
+    }
+
     /// Count what lies set aside, and name it when there is more than before.
-    fn report_set_aside(&self) {
-        let found = set_aside_under(&self.settings.path);
-        let count = found.len() as u64;
+    fn count_set_aside(&mut self) {
+        let found = SetAside::under(&self.settings.path);
+        self.aside_bytes = found.bytes;
+        self.aside_counted = Some(Instant::now());
+        let count = found.parts.len() as u64;
         if count > self.shared.set_aside.swap(count, Ordering::Relaxed) {
             error!(
-                found = ?found,
+                found = ?found.parts,
+                bytes = found.bytes,
                 "Damaged parts of the intake spool are set aside, and can hold records whose senders were told they are safe; docs/intake-spool.md says how to get them back"
             );
         }
@@ -570,9 +823,10 @@ impl BlockSpool {
         let mut written = Vec::new();
         let mut taken = 0;
         let mut why: Option<String> = None;
+        let mut write_failed = false;
         while taken < records.len() {
             if !self.has_room() {
-                why = Some("it is at its cap or the volume is short of free space".to_string());
+                why = Some(NO_ROOM.to_string());
                 break;
             }
             let count = self.build(&records[taken..]);
@@ -583,6 +837,7 @@ impl BlockSpool {
                 }
                 Err(e) => {
                     why = Some(e.to_string());
+                    write_failed = true;
                     break;
                 }
             }
@@ -596,12 +851,13 @@ impl BlockSpool {
             }
             taken = 0;
             why = Some(e.to_string());
+            write_failed = true;
         }
         self.shared.ledger.lock().blocks.extend(written);
         self.publish_bytes();
         let refused = (records.len() - taken) as u64;
         self.shared.refused.fetch_add(refused, Ordering::Relaxed);
-        self.write_failed = why.is_some() && self.has_room();
+        self.write_failed = write_failed.then(Instant::now);
         self.set_refusing(why.as_deref());
         (first, taken)
     }
@@ -662,11 +918,27 @@ impl BlockSpool {
     }
 
     /// The front block, still queued.
-    async fn peek(&mut self) -> Result<Option<Vec<u8>>> {
-        self.spool
-            .peek()
-            .await
-            .map_err(|e| Error::storage_with("reading the intake spool", e))
+    ///
+    /// Damaged data is set aside and the entry behind it read. A read that may
+    /// succeed later is returned, for the caller to back off, until it has
+    /// failed [`READ_ATTEMPTS`] times and is set aside too.
+    async fn front(&mut self) -> Result<Option<Vec<u8>>> {
+        loop {
+            let unread = match self.spool.peek().await {
+                Ok(front) => {
+                    self.read_failures = 0;
+                    return Ok(front);
+                }
+                Err(e) => e,
+            };
+            self.read_failures = self.read_failures.saturating_add(1);
+            if may_clear(&unread) && self.read_failures < READ_ATTEMPTS {
+                return Err(Error::storage_with("reading the intake spool", unread));
+            }
+            set_unread_aside(unread)?;
+            self.read_failures = 0;
+            self.count_set_aside();
+        }
     }
 
     async fn pop(&mut self) -> Result<()> {
@@ -677,12 +949,13 @@ impl BlockSpool {
     }
 
     /// Hand on the oldest block an earlier process left. `None` once there is
-    /// none, or while a block handed on in place is still held.
+    /// none, while a block handed on in place is still held, or while it backs
+    /// off from an error.
     ///
     /// # Errors
     /// Returns an error when the front cannot be read or removed.
     pub async fn replay(&mut self) -> Result<Option<Replayed>> {
-        if self.shared.ledger.lock().in_place.is_some() {
+        if self.backing_off() || self.shared.ledger.lock().in_place.is_some() {
             return Ok(None);
         }
         let outcome = self.replay_front().await;
@@ -693,7 +966,7 @@ impl BlockSpool {
 
     async fn replay_front(&mut self) -> Result<Option<Replayed>> {
         while self.replaying {
-            let Some(mut block) = self.peek().await? else {
+            let Some(mut block) = self.front().await? else {
                 self.end_replay(None);
                 break;
             };
@@ -703,11 +976,13 @@ impl BlockSpool {
                 break;
             }
             let (Some(stamp), Some(located)) = (stamp, decode(&block)) else {
-                self.set_front_aside(block).await?;
+                self.set_undecodable_aside(block).await?;
                 continue;
             };
-            self.note_gap(stamp);
+            self.note_backlog(Some(stamp));
             let (first, in_place) = self.keep_replayed(&mut block, stamp).await?;
+            // Only once the block is kept, so an error and a retry count a gap once.
+            self.note_gap(stamp);
             self.last_replayed = Some(stamp);
             self.shared
                 .replayed
@@ -732,8 +1007,9 @@ impl BlockSpool {
     }
 
     /// Copy the front block to the tail under this start's stamp and pop it,
-    /// or track it where it is when the copy cannot be made durable. Returns
-    /// its first sequence number, and whether it stayed.
+    /// or track it where it is when the volume has no room to spare or the
+    /// copy cannot be made durable. Returns its first sequence number, and
+    /// whether it stayed.
     async fn keep_replayed(&mut self, block: &mut [u8], stamp: Stamp) -> Result<(u64, bool)> {
         let restamped = Stamp {
             start: self.start,
@@ -741,7 +1017,14 @@ impl BlockSpool {
             ..stamp
         };
         restamped.write(block);
-        let failed = match self.push(block, restamped).await {
+        let pushed = if self.has_room_to_copy(block.len()) {
+            self.push(block, restamped).await
+        } else {
+            Err(Error::storage(
+                "the volume has only the free space an archive file needs",
+            ))
+        };
+        let failed = match pushed {
             Ok(mut copy) => {
                 let synced = self.spool.sync().await;
                 let popped = match &synced {
@@ -764,8 +1047,8 @@ impl BlockSpool {
             }
             Err(e) => e,
         };
-        let first = self.next;
-        self.next += u64::from(stamp.records);
+        let first = self.in_place_next;
+        self.in_place_next += u64::from(stamp.records);
         if !std::mem::replace(&mut self.no_room_to_copy, true) {
             warn!(
                 error = %failed,
@@ -798,24 +1081,19 @@ impl BlockSpool {
         }
     }
 
-    /// Keep the undecodable front `block`'s bytes in a file, then pop it.
-    async fn set_front_aside(&mut self, block: Vec<u8>) -> Result<()> {
+    /// Keep the front `block`, which scalo read whole and this version cannot
+    /// decode, in a file, then pop it.
+    async fn set_undecodable_aside(&mut self, block: Vec<u8>) -> Result<()> {
         let dir = self.settings.path.join(UNREADABLE_DIR);
-        let file = dir.join(format!("{}-{:016x}.block", now_ms(), rand::random::<u64>()));
-        let bytes = block.len();
-        let target = file.clone();
-        tokio::task::spawn_blocking(move || keep_block(&dir, &target, &block))
-            .await
-            .map_err(std::io::Error::other)
-            .flatten()
+        let file = keep_block(&dir, &block)
             .map_err(|e| Error::storage_with("keeping an unreadable spool block", e))?;
         self.pop().await?;
         error!(
             file = %file.display(),
-            bytes,
+            bytes = block.len(),
             "A block of the intake spool could not be decoded; its bytes are kept"
         );
-        self.report_set_aside();
+        self.count_set_aside();
         Ok(())
     }
 
@@ -823,6 +1101,7 @@ impl BlockSpool {
     /// is none.
     fn end_replay(&mut self, front: Option<u64>) {
         self.replaying = false;
+        self.note_backlog(None);
         self.forget_before(front);
         info!(
             records = self.shared.replayed.load(Ordering::Relaxed),
@@ -833,7 +1112,7 @@ impl BlockSpool {
     /// Stop tracking blocks before `front`, which the queue no longer holds:
     /// scalo moved them aside with a damaged queue, or dropped one that failed
     /// its checksum. Their records are in the pipeline with no copy behind them.
-    fn forget_before(&self, front: Option<u64>) {
+    fn forget_before(&mut self, front: Option<u64>) {
         let (mut blocks, mut records) = (0_u64, 0_u64);
         {
             let mut ledger = self.shared.ledger.lock();
@@ -854,7 +1133,7 @@ impl BlockSpool {
                 "The intake spool lost blocks it was holding; their records reach the archive only if this process keeps running"
             );
         }
-        self.report_set_aside();
+        self.count_set_aside();
     }
 
     /// Pop the released blocks at the front, for about `slice` at most.
@@ -883,7 +1162,13 @@ impl BlockSpool {
             }
             self.publish_bytes();
         }
-        if self.shared.refusing.load(Ordering::Relaxed) && !self.write_failed && self.has_room() {
+        if self
+            .aside_counted
+            .is_none_or(|at| at.elapsed() >= ASIDE_REFRESH)
+        {
+            self.count_set_aside();
+        }
+        if self.shared.refusing.load(Ordering::Relaxed) && self.takes_pushes_again() {
             self.set_refusing(None);
         }
         more
@@ -892,13 +1177,16 @@ impl BlockSpool {
     /// Pop the front block if its records are released. Returns whether a
     /// block was popped or forgotten.
     async fn settle_front(&mut self) -> Result<bool> {
+        if self.backing_off() {
+            return Ok(false);
+        }
         let in_place = {
             let ledger = self.shared.ledger.lock();
             ledger.in_place.as_ref().map(|block| block.out)
         };
         match in_place {
             Some(0) => {
-                let front = self.peek().await?.as_deref().and_then(Stamp::read);
+                let front = self.front().await?.as_deref().and_then(Stamp::read);
                 if front == self.last_replayed {
                     self.pop().await?;
                 }
@@ -922,7 +1210,7 @@ impl BlockSpool {
             return Ok(false);
         };
         // Read before the pop: once a damaged queue is moved aside, the front is a newer block.
-        match self.peek().await?.as_deref().and_then(Stamp::read) {
+        match self.front().await?.as_deref().and_then(Stamp::read) {
             Some(front) if front.first <= first => {
                 self.pop().await?;
                 if front.first == first {
@@ -982,15 +1270,30 @@ mod tests {
             .expect("open the spool")
     }
 
-    /// A block per segment, so damage to one leaves the others whole.
-    async fn open_segmented(dir: &Path) -> BlockSpool {
+    /// The spool in `dir`, over a queue with `tune` applied to its config.
+    async fn open_tuned(dir: &Path, tune: impl FnOnce(SpoolConfig) -> SpoolConfig) -> BlockSpool {
         let settings = settings(dir);
-        let config = SpoolConfig::new(&settings.path)
-            .sync_interval_ms(0)
-            .segment_bytes(16);
+        let config = tune(queue_config(&settings.path));
         BlockSpool::open_with(settings, config, guard())
             .await
             .expect("open the spool")
+    }
+
+    /// A block per segment, so damage to one leaves the others whole.
+    async fn open_segmented(dir: &Path) -> BlockSpool {
+        open_tuned(dir, |queue| queue.segment_bytes(16)).await
+    }
+
+    /// Where an entry's length and its body start in a segment's first entry.
+    const LENGTH: usize = 0;
+    const BODY: usize = 4 + 21;
+
+    /// Flip a bit of the byte `at` in the `segment`th segment file under `dir`.
+    fn damage(dir: &Path, segment: usize, at: usize) {
+        let file = dir.join("intake").join(format!("{segment}.q"));
+        let mut bytes = std::fs::read(&file).expect("read the segment");
+        bytes[at] ^= 0x04;
+        std::fs::write(&file, bytes).expect("damage it");
     }
 
     /// Append one block a payload, and return each one's sequence number.
@@ -1130,7 +1433,7 @@ mod tests {
             }
             if replayed_before_kill < all.len() {
                 // The copy is durable and the front not yet popped.
-                let mut block = spool.peek().await.expect("peek").expect("a front");
+                let mut block = spool.front().await.expect("read").expect("a front");
                 let stamp = Stamp {
                     start: spool.start,
                     first: spool.next,
@@ -1214,15 +1517,8 @@ mod tests {
         append_each(&mut spool, &["a", "b", "c"]).await;
         drop(spool);
 
-        let settings = settings(dir.path());
         // scalo's own cap at one byte refuses every push, as a full disk does.
-        let config = SpoolConfig::new(&settings.path)
-            .compress(true)
-            .sync_interval_ms(0)
-            .max_size_bytes(1);
-        let mut spool = BlockSpool::open_with(settings, config, guard())
-            .await
-            .expect("open the full spool");
+        let mut spool = open_tuned(dir.path(), |queue| queue.max_size_bytes(1)).await;
         let shared = spool.shared();
         assert_eq!(spool.append(&[record(None, b"x")]).await.1, 0);
         spool.settle(SLICE).await;
@@ -1272,7 +1568,8 @@ mod tests {
         let mut spool = open(dir.path()).await;
         assert_eq!(payloads(&replay_all(&mut spool).await), ["good"]);
         assert_eq!(spool.shared().stats().set_aside, 2);
-        let mut kept: Vec<Vec<u8>> = set_aside_under(&spool.settings.path)
+        let mut kept: Vec<Vec<u8>> = SetAside::under(&spool.settings.path)
+            .parts
             .iter()
             .map(|file| std::fs::read(file).expect("read"))
             .collect();
@@ -1296,12 +1593,7 @@ mod tests {
         assert_eq!(spool.append(&damaged).await.1, 3);
         append_each(&mut spool, &["e"]).await;
         drop(spool);
-        let segment = dir.path().join("intake").join("1.q");
-        let mut bytes = std::fs::read(&segment).expect("the second block's segment");
-        // Past it are the four bytes that end the segment.
-        let last_of_block = bytes.len() - 5;
-        bytes[last_of_block] ^= 0xFF;
-        std::fs::write(&segment, bytes).expect("damage it");
+        damage(dir.path(), 1, BODY);
 
         let mut spool = open_segmented(dir.path()).await;
         assert_eq!(payloads(&replay_all(&mut spool).await), ["a", "e"]);
@@ -1318,9 +1610,7 @@ mod tests {
         append_each(&mut spool, &["a", "b", "c", "d"]).await;
         drop(spool);
         let path = dir.path().join("intake");
-        let mut bytes = std::fs::read(path.join("1.q")).expect("the second block's segment");
-        bytes[0] ^= 0x04;
-        std::fs::write(path.join("1.q"), bytes).expect("damage it");
+        damage(dir.path(), 1, LENGTH);
 
         let mut spool = open_segmented(dir.path()).await;
         assert_eq!(payloads(&replay_all(&mut spool).await), ["a"]);
@@ -1333,7 +1623,7 @@ mod tests {
         assert_eq!((shared.held_records(), spool.spool.len()), (0, 0));
 
         let recovered = dir.path().join("recovered");
-        std::fs::rename(set_aside_under(&path).remove(0), &recovered).expect("take it");
+        std::fs::rename(SetAside::under(&path).parts.remove(0), &recovered).expect("take it");
         let (_, lowest) = std::fs::read_dir(&recovered)
             .expect("list it")
             .filter_map(|entry| {
@@ -1352,6 +1642,337 @@ mod tests {
             .await
             .expect("open what was moved aside");
         assert_eq!(payloads(&replay_all(&mut spool).await), ["c", "d", "a"]);
+    }
+
+    /// Damage to a block, at either end of the queue or between two others,
+    /// costs that block alone: its bytes are set aside and the rest replay.
+    #[tokio::test]
+    #[ignore = "needs scalo's `CorruptionPolicy::Hold`"]
+    async fn a_damaged_block_is_set_aside_and_the_rest_replay() {
+        // With no checksum the same damage reaches the decompressor.
+        for (at, crc) in [(LENGTH, true), (BODY, true), (BODY, false)] {
+            for (blocks, damaged) in [(3, 0), (3, 1), (3, 2), (1, 0)] {
+                let case = format!("byte {at}, checksum {crc}, block {damaged} of {blocks}");
+                let dir = tempfile::tempdir().expect("a spool directory");
+                let tune = |queue: SpoolConfig| queue.crc(crc).segment_bytes(16);
+                let mut all = vec!["a", "b", "c"];
+                all.truncate(blocks);
+                let mut spool = open_tuned(dir.path(), tune).await;
+                append_each(&mut spool, &all).await;
+                drop(spool);
+                damage(dir.path(), damaged, at);
+
+                let mut spool = open_tuned(dir.path(), tune).await;
+                let replayed = replay_all(&mut spool).await;
+                all.remove(damaged);
+                assert_eq!(payloads(&replayed), all, "{case}");
+                let stats = spool.shared().stats();
+                assert_eq!((stats.set_aside, stats.degraded), (1, false), "{case}");
+                assert!(!spool.replaying(), "{case}");
+            }
+        }
+    }
+
+    /// A damaged length hides where the next block starts, so the rest of its
+    /// segment is set aside with it and replay goes on at the next segment.
+    #[tokio::test]
+    #[ignore = "needs scalo's `CorruptionPolicy::Hold`"]
+    async fn a_damaged_length_costs_no_block_outside_its_segment() {
+        let tune = |queue: SpoolConfig| queue.compress(false).segment_bytes(300);
+        let dir = tempfile::tempdir().expect("a spool directory");
+        let segment = dir.path().join("intake").join("0.q");
+        let all: Vec<String> = (0..9).map(|id| format!("block-{id}")).collect();
+        let all: Vec<&str> = all.iter().map(String::as_str).collect();
+        let mut spool = open_tuned(dir.path(), tune).await;
+        append_each(&mut spool, &all[..1]).await;
+        let second = std::fs::metadata(&segment).expect("the first segment");
+        append_each(&mut spool, &all[1..]).await;
+        drop(spool);
+        let first_segment = std::fs::read(&segment).expect("read the first segment");
+        let shares_it = |payload: &str| {
+            let mut windows = first_segment.windows(payload.len());
+            windows.any(|bytes| bytes == payload.as_bytes())
+        };
+        assert!(
+            shares_it(all[2]) && !shares_it(all[8]),
+            "the segments moved"
+        );
+        let second = usize::try_from(second.len()).expect("a small segment");
+        damage(dir.path(), 0, second);
+
+        let mut spool = open_tuned(dir.path(), tune).await;
+        let replayed = replay_all(&mut spool).await;
+        let mut reached = all.clone();
+        reached.retain(|payload| *payload == all[0] || !shares_it(payload));
+        assert_eq!(payloads(&replayed), reached);
+        assert_eq!(spool.shared().stats().set_aside, 1);
+    }
+
+    /// A read that fails shows in health, is not tried again at once, and
+    /// goes on by itself once the disk answers, with nothing lost.
+    #[tokio::test]
+    async fn a_read_that_fails_is_retried_until_it_succeeds() {
+        let dir = tempfile::tempdir().expect("a spool directory");
+        let mut spool = open_segmented(dir.path()).await;
+        append_each(&mut spool, &["a", "b", "c"]).await;
+        drop(spool);
+        let mut spool = open_segmented(dir.path()).await;
+        let first = spool.replay().await.expect("replay").expect("a block");
+        assert_eq!(&first.records[0].payload[..], b"a");
+        // After the first sync, which reaches every segment by its path.
+        let segment = dir.path().join("intake").join("1.q");
+        let hidden = dir.path().join("hidden");
+        std::fs::rename(&segment, &hidden).expect("hide the segment");
+        spool.replay().await.expect_err("a missing file was read");
+        assert!(spool.shared().stats().degraded, "health does not show it");
+        assert!(
+            spool.replay().await.expect("backing off").is_none(),
+            "it was read again at once"
+        );
+
+        std::fs::rename(&hidden, &segment).expect("put the segment back");
+        spool.retry_at = None;
+        assert_eq!(payloads(&replay_all(&mut spool).await), ["b", "c"]);
+        let stats = spool.shared().stats();
+        assert_eq!((stats.set_aside, stats.missing), (0, 0));
+        assert!(!stats.degraded, "it reads again");
+    }
+
+    /// A block that never reads is set aside after a bounded number of tries.
+    #[tokio::test]
+    #[ignore = "needs scalo's `CorruptionPolicy::Hold`"]
+    async fn a_block_that_never_reads_is_set_aside() {
+        let dir = tempfile::tempdir().expect("a spool directory");
+        let mut spool = open_segmented(dir.path()).await;
+        append_each(&mut spool, &["a", "b", "c"]).await;
+        drop(spool);
+        let mut spool = open_segmented(dir.path()).await;
+        assert!(spool.replay().await.expect("replay").is_some(), "a");
+        // A directory opens and never reads. ZFS sizes one by its entries, and
+        // under 4 bytes reads as an empty segment.
+        let segment = dir.path().join("intake").join("1.q");
+        std::fs::remove_file(&segment).expect("remove the segment");
+        for name in 0..8 {
+            std::fs::create_dir_all(segment.join(name.to_string())).expect("a directory");
+        }
+        for attempt in 1..READ_ATTEMPTS {
+            assert!(spool.replay().await.is_err(), "attempt {attempt}");
+            spool.retry_at = None;
+        }
+        assert_eq!(payloads(&replay_all(&mut spool).await), ["c"]);
+        assert_eq!(spool.shared().stats().set_aside, 1);
+    }
+
+    /// Damage that cannot be set aside yet holds the spool up only until it
+    /// can, with no restart.
+    #[cfg(unix)]
+    #[tokio::test]
+    #[ignore = "needs scalo's `CorruptionPolicy::Hold`"]
+    async fn a_failed_set_aside_recovers_without_a_restart() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir().expect("a spool directory");
+        let path = dir.path().join("intake");
+        let allow = |mode| {
+            let mode = std::fs::Permissions::from_mode(mode);
+            std::fs::set_permissions(&path, mode).expect("change the mode");
+        };
+        let mut spool = open_segmented(dir.path()).await;
+        append_each(&mut spool, &["a", "b"]).await;
+        drop(spool);
+        damage(dir.path(), 0, LENGTH);
+
+        let mut spool = open_segmented(dir.path()).await;
+        allow(0o555);
+        spool.replay().await.expect_err("it was set aside");
+        assert!(spool.shared().stats().degraded, "health does not show it");
+        allow(0o755);
+        spool.retry_at = None;
+        assert_eq!(payloads(&replay_all(&mut spool).await), ["b"]);
+        let stats = spool.shared().stats();
+        assert_eq!((stats.set_aside, stats.degraded), (1, false));
+    }
+
+    /// Bytes that cannot be kept are not reported as kept, leave no part of a
+    /// file behind, and are kept once by the retry.
+    #[test]
+    fn a_block_kept_in_a_file_is_whole_or_absent() {
+        let dir = tempfile::tempdir().expect("a directory");
+        let kept = dir.path().join(UNREADABLE_DIR);
+        std::fs::write(&kept, b"a file where the directory goes").expect("write");
+        keep_block(&kept, b"block").expect_err("there is no directory");
+        std::fs::remove_file(&kept).expect("clear the way");
+
+        let file = keep_block(&kept, b"block").expect("keep it");
+        assert_eq!(keep_block(&kept, b"block").expect("keep it again"), file);
+        assert_eq!(std::fs::read(&file).expect("read"), b"block");
+        // A directory where the kept file goes fails the rename, past the write.
+        std::fs::remove_file(&file).expect("remove it");
+        std::fs::create_dir(&file).expect("block the rename");
+        keep_block(&kept, b"block").expect_err("the rename landed");
+        let left = std::fs::read_dir(&kept).expect("list").count();
+        assert_eq!(left, 1, "a partial file is left");
+    }
+
+    /// A directory nobody archives from is told apart from one in use and one
+    /// drained, and looking at it changes none of them.
+    #[tokio::test]
+    async fn a_directory_left_behind_reports_what_it_holds() {
+        let dir = tempfile::tempdir().expect("a spool directory");
+        let path = dir.path().join("intake");
+        assert_eq!(left_in(&path).await, LeftIn::Nothing);
+        assert!(!path.exists(), "looking created the directory");
+
+        let mut spool = open(dir.path()).await;
+        append_each(&mut spool, &["a"]).await;
+        assert_eq!(left_in(&path).await, LeftIn::InUse);
+        drop(spool);
+        for _ in 0..2 {
+            let left = left_in(&path).await;
+            assert!(
+                matches!(left, LeftIn::Queued { bytes } if bytes > 0),
+                "{left:?}"
+            );
+        }
+
+        let mut spool = open(dir.path()).await;
+        let replayed = replay_all(&mut spool).await;
+        assert_eq!(payloads(&replayed), ["a"], "the look handed it on");
+        spool.shared().release(replayed.iter().map(|(_, seq)| *seq));
+        spool.settle(SLICE).await;
+        spool.close().await;
+        assert_eq!(left_in(&path).await, LeftIn::Nothing);
+    }
+
+    /// A volume smaller than the free space kept would refuse every push, so
+    /// it fails the start and names the setting.
+    #[tokio::test]
+    async fn a_volume_smaller_than_its_free_space_floor_fails_the_start() {
+        let dir = tempfile::tempdir().expect("a spool directory");
+        let settings = SpoolSettings {
+            min_free_bytes: u64::MAX,
+            ..settings(dir.path())
+        };
+        let refused = BlockSpool::open(settings, guard()).await.err();
+        let error = refused.expect("a spool that takes nothing").to_string();
+        assert!(error.contains("grpc.spool.min_free_bytes"), "{error}");
+    }
+
+    /// Settle until `done`, failing after five seconds.
+    async fn settle_until(spool: &mut BlockSpool, what: &str, done: impl Fn(&SpoolStats) -> bool) {
+        let shared = spool.shared();
+        let started = Instant::now();
+        while !done(&shared.stats()) {
+            assert!(started.elapsed() < SLICE, "timed out waiting until {what}");
+            spool.settle(SLICE).await;
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
+    /// The spool in `dir`, taking at most `items` blocks.
+    async fn open_holding(dir: &Path, items: usize) -> BlockSpool {
+        open_tuned(dir, |queue| queue.max_items(items)).await
+    }
+
+    /// A write that failed on a volume with room leaves the spool degraded
+    /// only until writes land again, with no push needed to find out.
+    #[tokio::test]
+    async fn a_failed_write_clears_by_itself() {
+        let dir = tempfile::tempdir().expect("a spool directory");
+        let mut spool = open_holding(dir.path(), 1).await;
+        let shared = spool.shared();
+        let seqs = append_each(&mut spool, &["one"]).await;
+        assert_eq!(spool.append(&[record(None, b"two")]).await.1, 0);
+        assert!(shared.stats().degraded, "the write failed");
+        shared.release(seqs);
+        settle_until(&mut spool, "it is healthy again", |now| !now.degraded).await;
+        assert_eq!(spool.append(&[record(None, b"two")]).await.1, 1);
+    }
+
+    /// Replay leaves the free space an archive file needs, and archives from
+    /// the front once a copy would take it.
+    #[tokio::test]
+    async fn a_replay_never_copies_into_the_free_space_kept_back() {
+        let dir = tempfile::tempdir().expect("a spool directory");
+        let mut spool = open(dir.path()).await;
+        append_each(&mut spool, &["a"]).await;
+        drop(spool);
+        let mut spool = open(dir.path()).await;
+        spool.settings.min_free_bytes = u64::MAX;
+        let block = spool.replay().await.expect("replay").expect("a block");
+        assert!(block.in_place, "a copy was written below the floor");
+    }
+
+    /// Records archived from the front leave no gap for the next start to
+    /// count as lost.
+    #[tokio::test]
+    async fn a_replay_from_the_front_is_not_counted_as_a_loss() {
+        let dir = tempfile::tempdir().expect("a spool directory");
+        let mut spool = open(dir.path()).await;
+        append_each(&mut spool, &["a", "b"]).await;
+        drop(spool);
+
+        let mut spool = open_holding(dir.path(), 3).await;
+        append_each(&mut spool, &["c"]).await;
+        let front = spool.replay().await.expect("replay").expect("a block");
+        assert!(front.in_place, "a copy fitted a full queue");
+        spool.shared().release([front.first]);
+        spool.settle(SLICE).await;
+        append_each(&mut spool, &["d"]).await;
+        drop(spool);
+
+        let mut spool = open(dir.path()).await;
+        assert_eq!(payloads(&replay_all(&mut spool).await), ["b", "c", "d"]);
+        assert_eq!(spool.shared().stats().missing, 0);
+    }
+
+    /// What is set aside takes room under the cap, and stops counting once an
+    /// operator removes it.
+    #[tokio::test]
+    async fn what_is_set_aside_counts_until_it_is_removed() {
+        let dir = tempfile::tempdir().expect("a spool directory");
+        let aside = dir.path().join("intake").join("corrupt-20260101-000000-1");
+        std::fs::create_dir_all(&aside).expect("a queue set aside");
+        std::fs::write(aside.join("0.q"), [0; 1000]).expect("its segment");
+        let mut spool = open(dir.path()).await;
+        spool.settings.max_bytes = 900;
+        assert_eq!(spool.shared().stats().set_aside, 1);
+        assert_eq!(spool.append(&[record(None, b"x")]).await.1, 0);
+
+        std::fs::remove_dir_all(&aside).expect("the operator removes it");
+        spool.aside_counted = None;
+        settle_until(&mut spool, "nothing is set aside", |now| now.set_aside == 0).await;
+        assert_eq!(spool.append(&[record(None, b"x")]).await.1, 1);
+    }
+
+    /// The age is that of the oldest record not archived: a backlog block not
+    /// yet replayed counts, and a released one still queued does not.
+    #[tokio::test]
+    async fn the_oldest_age_covers_the_backlog_and_no_released_block() {
+        let dir = tempfile::tempdir().expect("a spool directory");
+        let mut spool = open(dir.path()).await;
+        let stamp = Stamp {
+            start: 1,
+            first: 0,
+            written_ms: 1,
+            records: 1,
+        };
+        let mut block = vec![0; STAMP_BYTES];
+        assert!(encode(&mut block, &record(None, b"old")));
+        stamp.write(&mut block);
+        spool.spool.push(&block).await.expect("push");
+        drop(spool);
+
+        let mut spool = open(dir.path()).await;
+        let shared = spool.shared();
+        assert!(shared.stats().oldest_secs > 0, "the backlog has no age");
+        let replayed = replay_all(&mut spool).await;
+        assert!(
+            shared.stats().oldest_secs > 0,
+            "the replayed block has none"
+        );
+        shared.release(replayed.iter().map(|(_, seq)| *seq));
+        assert_eq!(shared.stats().oldest_secs, 0, "it is released");
     }
 
     /// A record zstd cannot shrink, at the largest size the config allows,

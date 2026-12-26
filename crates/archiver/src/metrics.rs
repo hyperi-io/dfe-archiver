@@ -259,16 +259,20 @@ impl ArchiverMetrics {
         for (name, description) in [
             ("intake_spool_bytes", "Bytes the intake spool holds on disk"),
             (
+                "intake_spool_backlog_bytes",
+                "The part of intake_spool_bytes a previous process left and this one has not yet replayed",
+            ),
+            (
                 "intake_spool_records",
-                "Records the intake spool holds until their archive files complete",
+                "Records the intake spool holds until their archive files complete, those not yet replayed left out",
             ),
             (
                 "intake_spool_oldest_seconds",
-                "Age of the oldest record the intake spool holds",
+                "Age of the oldest block in the intake spool with a record not archived, the backlog's included",
             ),
             (
                 "intake_spool_set_aside",
-                "Damaged queues and unreadable blocks set aside under the intake spool, which can hold answered records",
+                "Damaged parts of the intake spool set aside and still on its volume, which can hold answered records",
             ),
         ] {
             let _ = manager.gauge(name, description);
@@ -284,7 +288,7 @@ impl ArchiverMetrics {
             ),
             (
                 "intake_spool_missing_total",
-                "Records lost from the intake spool to a damaged block on disk",
+                "Records known missing from the intake spool, from a gap between two replayed blocks, so a lower bound",
             ),
         ] {
             let _ = manager.counter(name, description);
@@ -436,6 +440,7 @@ impl ArchiverMetrics {
     /// Publish what the intake spool holds and has done.
     pub fn set_intake_spool(&self, spool: SpoolStats) {
         gauge!("intake_spool_bytes").set(spool.bytes as f64);
+        gauge!("intake_spool_backlog_bytes").set(spool.backlog_bytes as f64);
         gauge!("intake_spool_records").set(spool.records as f64);
         gauge!("intake_spool_oldest_seconds").set(spool.oldest_secs as f64);
         gauge!("intake_spool_set_aside").set(spool.set_aside as f64);

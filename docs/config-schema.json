@@ -70,7 +70,8 @@
         "spool": {
           "enabled": false,
           "path": null,
-          "max_bytes": null
+          "max_bytes": null,
+          "min_free_bytes": null
         }
       }
     },
@@ -650,7 +651,8 @@
           "default": {
             "enabled": false,
             "path": null,
-            "max_bytes": null
+            "max_bytes": null,
+            "min_free_bytes": null
           }
         }
       }
@@ -791,7 +793,17 @@
           "default": null
         },
         "max_bytes": {
-          "description": "Bytes on disk past which pushes are refused as `Unavailable`, until\nuploads free some. Unset, it is five ninths of the spool budget, and\n`buffer.staged_bytes_cap` drops from eight ninths to three. With no\nvolume limit declared it is 5 GiB. Set it below the volume's size, with\nroom left for the staged and quarantined files beside it.",
+          "description": "Bytes on disk, queued and set aside, past which pushes are refused as\n`Unavailable`, until uploads free some. Unset, it is five ninths of the\nspool budget, and `buffer.staged_bytes_cap` drops from eight ninths to\nthree. With no volume limit declared it is 5 GiB. Set it below the\nvolume's size, with room left for the staged and quarantined files\nbeside it.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0,
+          "default": null
+        },
+        "min_free_bytes": {
+          "description": "Free bytes the spool's volume keeps, and it must be above 0. Pushes are\nrefused while less is free, and a volume smaller than this fails the\nstart. Unset, it is `buffer.min_free_spool_bytes` beside the staged\nfiles, and with `path` set one ninth of that volume's own budget (1 GiB\nwith no limit declared).",
           "type": [
             "integer",
             "null"
@@ -829,7 +841,7 @@
           "default": 1073741824
         },
         "roll_interval_secs": {
-          "description": "Rolling trigger: interval in seconds. Unset, it is 300 while the Kafka\nconsumer holds offsets (`transport: kafka` with\n`kafka.acknowledgements.enabled`, the default) or on `transport: grpc`,\nand 3600 otherwise. Every record in an open file keeps about 32 bytes\nof held offset in memory until the file completes, and on `grpc` a kill\nloses what the open files hold. A configured value always wins, and\none above 900 with offsets held logs a warning at startup.",
+          "description": "Rolling trigger: interval in seconds. Unset, it is 300 while the Kafka\nconsumer holds offsets (`transport: kafka` with\n`kafka.acknowledgements.enabled`, the default) or on `transport: grpc`,\nand 3600 otherwise. Every record in an open file keeps about 32 bytes\nof held offset in memory until the file completes, and on `grpc` with\n`grpc.spool` off a kill loses what the open files hold. A configured\nvalue always wins, and one above 900 with offsets held logs a warning\nat startup.",
           "type": [
             "integer",
             "null"
@@ -1121,7 +1133,7 @@
           "default": null
         },
         "min_free_spool_bytes": {
-          "description": "Free bytes the spool volume needs at startup when staging holds\nnothing to upload and the intake spool nothing to archive. With\n`grpc.spool` on, pushes are refused while less is free. Unset, it is one\nninth of the spool budget (1 GiB on the 10Gi default), or 1 GiB with no\ndeclared limit.",
+          "description": "Free bytes the volume under `spool_dir` needs at startup when staging\nholds nothing to upload and the intake spool nothing to archive. Unset,\nit is one ninth of the spool budget (1 GiB on the 10Gi default), or\n1 GiB with no declared limit. With `grpc.spool` on it must be above 0,\nand it is what `grpc.spool.min_free_bytes` takes when the spool shares\nthis volume.",
           "type": [
             "integer",
             "null"

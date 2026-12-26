@@ -7,7 +7,9 @@
 // Copyright:    (c) 2026 HYPERI PTY LIMITED
 
 use dfe_archiver_core::archive::{PATH_TEMPLATE_PLACEHOLDERS, unknown_placeholders};
-use dfe_archiver_core::config::{Config, ENV_PREFIX, GrpcConfig, TRANSPORT_GRPC, TRANSPORT_KAFKA};
+use dfe_archiver_core::config::{
+    BufferConfig, Config, ENV_PREFIX, GrpcConfig, TRANSPORT_GRPC, TRANSPORT_KAFKA,
+};
 use dfe_archiver_core::{Error, Result};
 use dfe_archiver_io::MAX_SPOOLED_RECORD_BYTES;
 use scalo::compression::{Accepts, Codec};
@@ -122,7 +124,7 @@ pub fn validate_config(config: &Config) -> Result<()> {
                     .to_string(),
             ));
         }
-        require_spool(&config.grpc)?;
+        require_spool(&config.grpc, &config.buffer)?;
     } else {
         if config.kafka.brokers.is_empty() {
             return Err(Error::Config("kafka.brokers cannot be empty".to_string()));
@@ -220,7 +222,7 @@ pub fn validate_config(config: &Config) -> Result<()> {
 
 /// Refuse an intake spool that could take no push, or would answer a push it
 /// had not kept.
-fn require_spool(grpc: &GrpcConfig) -> Result<()> {
+fn require_spool(grpc: &GrpcConfig, buffer: &BufferConfig) -> Result<()> {
     let spool = &grpc.spool;
     if !spool.enabled {
         return Ok(());
@@ -237,6 +239,16 @@ fn require_spool(grpc: &GrpcConfig) -> Result<()> {
     } else if spool.max_bytes == Some(0) {
         "grpc.spool.max_bytes must be greater than 0: pushes are refused once the spool reaches it"
             .to_string()
+    } else if let Some(key) = [
+        ("grpc.spool.min_free_bytes", spool.min_free_bytes),
+        ("buffer.min_free_spool_bytes", buffer.min_free_spool_bytes),
+    ]
+    .into_iter()
+    .find_map(|(key, set)| (set == Some(0)).then_some(key))
+    {
+        format!(
+            "{key} must be greater than 0 with grpc.spool.enabled: a spool that fills its volume leaves no room for the archive files that empty it"
+        )
     } else if grpc.max_message_size > MAX_SPOOLED_RECORD_BYTES {
         format!(
             "grpc.max_message_size cannot pass {MAX_SPOOLED_RECORD_BYTES} with grpc.spool.enabled: a larger record does not fit one spool entry"
@@ -753,9 +765,13 @@ mod tests {
                 "spool: {enabled: true, max_bytes: 0}",
                 Some("grpc.spool.max_bytes"),
             ),
+            (
+                "spool: {enabled: true, min_free_bytes: 0}",
+                Some("grpc.spool.min_free_bytes"),
+            ),
             // Off, none of it is read.
             (
-                "spool: {max_bytes: 0}, acknowledgements: {enabled: false}",
+                "spool: {max_bytes: 0, min_free_bytes: 0}, acknowledgements: {enabled: false}",
                 None,
             ),
         ];
@@ -772,6 +788,19 @@ mod tests {
                 (got, _) => panic!("{grpc}: {got:?}"),
             }
         }
+
+        let mut config = Config {
+            transport: TRANSPORT_GRPC.to_string(),
+            ..Config::default()
+        };
+        config.buffer.min_free_spool_bytes = Some(0);
+        validate_config(&config).expect("no spool to leave room for");
+        config.grpc.spool.enabled = true;
+        let refused = validate_config(&config).expect_err("no room to archive a full spool");
+        assert!(
+            refused.to_string().contains("buffer.min_free_spool_bytes"),
+            "{refused}"
+        );
     }
 
     /// The spool is `intake` beside the staged files unless a path is set.

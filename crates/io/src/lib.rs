@@ -14,9 +14,9 @@ pub mod transport;
 
 pub use grpc::{PushSpool, PushTransportAdapter};
 pub use kafka::TransportAdapter;
-pub use spool::{MAX_SPOOLED_RECORD_BYTES, SpoolSettings, SpoolStats};
+pub use spool::{LeftIn, MAX_SPOOLED_RECORD_BYTES, SpoolSettings, SpoolStats, left_in};
 pub use storage::{
-    BackendFactory, FileBackend, ObjectStoreBackend, Quarantined, Recovery, Staging,
+    BackendFactory, FileBackend, ObjectStoreBackend, Quarantined, Recovery, Redelivers, Staging,
     StoreTransport, create_backend,
 };
 pub use transport::{ReceivedBatch, SourceTransport};

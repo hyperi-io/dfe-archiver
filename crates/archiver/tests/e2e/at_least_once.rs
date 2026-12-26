@@ -1841,8 +1841,24 @@ async fn a_deeply_nested_record_with_no_dlq_is_dropped_and_the_rest_are_archived
     if common::in_own_process(module_path!(), scalo::test_name!()).await {
         return;
     }
+    push_deep_records("too_deep_no_dlq", false).await;
+}
+
+/// With the intake spool on its sender was told the record is safe, so it is
+/// archived under its topic instead.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_deeply_nested_record_the_spool_holds_is_archived_under_its_topic() {
+    if common::in_own_process(module_path!(), scalo::test_name!()).await {
+        return;
+    }
+    push_deep_records("too_deep_spooled", true).await;
+}
+
+/// Push records nested past the parse depth between two others over `grpc`,
+/// with expression routing, and check where each went.
+async fn push_deep_records(test: &str, spooled: bool) {
     init_logs();
-    let Some(store) = common::acquire_s3_store("too_deep_no_dlq").await else {
+    let Some(store) = common::acquire_s3_store(test).await else {
         return;
     };
     store.create_bucket(BUCKET).await;
@@ -1852,7 +1868,9 @@ async fn a_deeply_nested_record_with_no_dlq_is_dropped_and_the_rest_are_archived
     let mut config = archive_to(&store, spool.path());
     config.transport = TRANSPORT_GRPC.to_string();
     config.grpc.listen = Some(format!("127.0.0.1:{port}"));
+    config.grpc.spool.enabled = spooled;
     config.routing.mode = "expression".to_string();
+    let (dropped, written) = if spooled { (0, 4) } else { (2, 2) };
     let (manager, metrics) = metrics();
 
     let archiver = archiver(&config, &metrics).await;
@@ -1885,12 +1903,9 @@ async fn a_deeply_nested_record_with_no_dlq_is_dropped_and_the_rest_are_archived
     }
     push(record(1)).await;
 
-    wait_until("both deep records were dropped", || async {
-        counter(&manager, "messages_dropped_total") >= 2
-    })
-    .await;
-    wait_until("both records around them were written", || async {
-        counter(&manager, "messages_written_total") >= 2
+    wait_until("every record was written or dropped", || async {
+        counter(&manager, "messages_dropped_total") >= dropped
+            && counter(&manager, "messages_written_total") >= written
     })
     .await;
     assert!(
@@ -1899,11 +1914,25 @@ async fn a_deeply_nested_record_with_no_dlq_is_dropped_and_the_rest_are_archived
     );
     stop(&archiver, running).await;
 
-    assert_eq!(counter(&manager, "messages_dropped_total"), 2);
+    assert_eq!(counter(&manager, "messages_dropped_total"), dropped);
     assert_eq!(counter(&manager, "messages_dlq_total"), 0);
+    let (shallow, deep): (Vec<String>, Vec<String>) = store
+        .lines(BUCKET)
+        .await
+        .into_iter()
+        .partition(|line| line.len() < 10_000);
     assert_eq!(
-        ids(&store.lines(BUCKET).await),
+        ids(&shallow),
         vec![0, 1],
         "the records around the deep ones are archived"
     );
+    let mut deep: Vec<Vec<u8>> = deep.into_iter().map(String::into_bytes).collect();
+    deep.sort();
+    let mut expected = if spooled {
+        too_deep_records()
+    } else {
+        Vec::new()
+    };
+    expected.sort();
+    assert!(deep == expected, "{} deep records landed", deep.len());
 }
