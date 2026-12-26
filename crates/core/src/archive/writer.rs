@@ -16,8 +16,6 @@ use jiff::Timestamp;
 use scalo::transport::KafkaToken;
 use tracing::{debug, info};
 
-const MAX_OPEN_RETRIES: u32 = 10_000;
-
 /// A file complete on local disk and still to reach the store, with the
 /// records it holds.
 pub struct PendingFile {
@@ -239,8 +237,8 @@ pub struct ArchiveWriter {
     compression: Compression,
     storage: Box<dyn StorageBackend + Send + Sync>,
     state: Option<ArchiveState>,
+    /// Files this writer has named.
     file_seq: u64,
-    last_stem: Option<String>,
     /// Files opened since the caller last drained the count. This crate owns no
     /// metrics, so the writer counts and the archiver crate records.
     files_opened: u64,
@@ -281,7 +279,6 @@ impl ArchiveWriter {
             storage,
             state: None,
             file_seq: 0,
-            last_stem: None,
             files_opened: 0,
             rolls: Vec::new(),
             token: unique_token(),
@@ -531,30 +528,11 @@ impl ArchiveWriter {
         Ok(())
     }
 
-    /// Open a new archive file - iterates through existing sequence numbers
+    /// Open a new archive file.
     async fn open_new_file(&mut self) -> Result<()> {
         let now = Timestamp::now();
-        let stem = self.path_stem(&now);
-
-        if self.last_stem.as_deref() != Some(stem.as_str()) {
-            self.file_seq = 0;
-            self.last_stem = Some(stem);
-        }
-
-        let mut retries = 0;
-        let path = loop {
-            self.file_seq += 1;
-            let path = self.generate_path(&now);
-
-            match self.storage.create(&path).await {
-                Ok(()) => break path,
-                Err(crate::Error::AlreadyExists { .. }) if retries < MAX_OPEN_RETRIES => {
-                    retries += 1;
-                    info!(path = %path, "Archive file exists - advancing sequence");
-                }
-                Err(e) => return Err(e),
-            }
-        };
+        let path = self.next_path(&now);
+        self.storage.create(&path).await?;
 
         self.state = Some(ArchiveState {
             path: path.clone(),
@@ -580,6 +558,15 @@ impl ArchiveWriter {
         path = path.replace("{timestamp}", &timestamp.as_second().to_string());
 
         path
+    }
+
+    /// The path of the writer's next file, which none of its files has had.
+    ///
+    /// The number runs on across windows, because a clock set back brings an
+    /// earlier window's stem round again.
+    fn next_path(&mut self, timestamp: &Timestamp) -> String {
+        self.file_seq += 1;
+        self.generate_path(timestamp)
     }
 
     fn generate_path(&self, timestamp: &Timestamp) -> String {
@@ -795,9 +782,7 @@ mod tests {
         async fn create(&self, path: &str) -> Result<()> {
             let mut files = self.shared.files.lock().expect("lock");
             if files.contains_key(path) {
-                return Err(crate::Error::AlreadyExists {
-                    path: path.to_string(),
-                });
+                return Err(std::io::Error::from(std::io::ErrorKind::AlreadyExists).into());
             }
             files.insert(path.to_string(), Vec::new());
             Ok(())
@@ -1025,7 +1010,7 @@ mod tests {
         assert_eq!(backend.file_count(), 1);
         assert!(after_first > 0);
 
-        // Second writer on the same hour (ensure sequence is advanced)
+        // Second writer on the same hour
         let mut second = test_writer_on(&backend, policy, "none");
         second
             .append_block(block(b"after_restart\n"))
@@ -1045,37 +1030,24 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn test_seq_resets_when_path_stem_changes() {
-        let backend = MockBackend::new();
-        // `{timestamp}` gives a different stem each second
+    /// An object store replaces the object at a key used twice, so a clock set
+    /// back to an earlier window must not bring one of its keys round again.
+    #[test]
+    fn a_clock_set_back_repeats_no_path() {
         let mut writer = test_writer_with_template(
-            &backend,
+            &MockBackend::new(),
             RollingPolicy::default(),
             "none",
             "data/{timestamp}",
         );
+        let early = Timestamp::from_second(1_773_585_000).expect("timestamp");
+        let late = Timestamp::from_second(1_773_585_001).expect("timestamp");
 
-        writer
-            .append_block(block(b"first\n"))
-            .await
-            .expect("append");
-        let first = writer.test_current_path().expect("open file").to_string();
-        assert!(first.contains("-0001-"), "expected -0001: {first}");
-
-        writer.close().await.expect("close");
-        tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
-        writer
-            .append_block(block(b"second\n"))
-            .await
-            .expect("append");
-
-        let second = writer.test_current_path().expect("open file");
-        assert_ne!(first, second, "stem should have changed");
-        assert!(
-            second.contains("-0001-"),
-            "sequence should restart in a new stem, got {second}"
-        );
+        let paths: std::collections::HashSet<String> = [early, late, early]
+            .iter()
+            .map(|now| writer.next_path(now))
+            .collect();
+        assert_eq!(paths.len(), 3, "{paths:?}");
     }
 
     #[test]

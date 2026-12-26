@@ -580,12 +580,7 @@ impl StorageBackend for FileBackend {
             .create_new(true)
             .open(&full_path)
             .await
-            .map_err(|e| match e.kind() {
-                std::io::ErrorKind::AlreadyExists => Error::AlreadyExists {
-                    path: path.to_string(),
-                },
-                _ => refuse_name(e),
-            })?;
+            .map_err(refuse_name)?;
         debug!(path = %full_path.display(), "Created file");
 
         Ok(())
@@ -2099,8 +2094,8 @@ mod tests {
             .await
             .expect_err("second create must not clobber");
         assert!(
-            matches!(err, Error::AlreadyExists { .. }),
-            "expected AlreadyExists, got {err:?}"
+            matches!(&err, Error::Io(e) if e.kind() == std::io::ErrorKind::AlreadyExists),
+            "{err:?}"
         );
 
         let content = std::fs::read(temp_dir.path().join("hour/06-0001.jsonl")).expect("read");

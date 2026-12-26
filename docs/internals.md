@@ -93,7 +93,7 @@ archive:
   path_template: "{year}/{month}/{day}/{hour}"
 ```
 
-The template has no topic placeholder, because the routed destination starts with the topic. It takes `{year}`, `{month}`, `{day}`, `{hour}` and `{minute}` in UTC, `{timestamp}` as Unix seconds and `{seq}`, the file's four-digit sequence number in that window. Validation rejects any other `{...}` token rather than let it reach the key as literal braces.
+The template has no topic placeholder, because the routed destination starts with the topic. It takes `{year}`, `{month}`, `{day}`, `{hour}` and `{minute}` in UTC, `{timestamp}` as Unix seconds and `{seq}`, the file's number in its writer, padded to four digits. The number runs on from one window to the next, so a clock set back never repeats a key. Validation rejects any other `{...}` token rather than let it reach the key as literal braces.
 
 The writer id is 16 hex digits no other writer shares. A staged file is never checked against the store, so without it two replicas, or an evicted writer closing beside its replacement, could pick one key and the later upload would replace the earlier object.
 

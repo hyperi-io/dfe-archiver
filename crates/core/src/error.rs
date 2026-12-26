@@ -65,10 +65,6 @@ pub enum Error {
         source: Option<BoxSource>,
     },
 
-    /// Already exists (file create was overwriting)
-    #[error("already exists: {path}")]
-    AlreadyExists { path: String },
-
     /// Compression error
     #[error("compression error: {0}")]
     Compression(String),
