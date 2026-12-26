@@ -226,6 +226,15 @@ impl ServiceApp for App {
             archiver_sink.sink_health()
         });
 
+        if archiver.intake_spool_health().is_some() {
+            let archiver_spool = Arc::clone(&archiver);
+            scalo::health::HealthRegistry::register("intake_spool", move || {
+                archiver_spool
+                    .intake_spool_health()
+                    .unwrap_or(scalo::health::HealthStatus::Healthy)
+            });
+        }
+
         // Use runtime's shutdown token (signal handler already installed with pre-stop delay)
         let shutdown_token = runtime.shutdown.clone();
 

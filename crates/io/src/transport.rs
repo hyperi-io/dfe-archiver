@@ -21,8 +21,9 @@ use scalo::transport::ack::{DeliveryGuarantee, GuaranteeReason};
 use scalo::transport::filter::FilteredDlqEntry;
 use scalo::transport::{DeliveryStatus, KafkaToken, SinkConfirmation};
 
-use crate::grpc::PushTransportAdapter;
+use crate::grpc::{PushSpool, PushTransportAdapter};
 use crate::kafka::TransportAdapter;
+use crate::spool::SpoolStats;
 
 /// A received block: the passing messages plus any inbound-filter DLQ entries.
 ///
@@ -30,6 +31,7 @@ use crate::kafka::TransportAdapter;
 /// can route them onward. The archiver configures no inbound scalo filters, so
 /// `dlq_entries` and `filtered` are empty in practice -- but the no-silent-drop
 /// contract is honoured regardless.
+#[derive(Default)]
 pub struct ReceivedBatch {
     /// Passing messages, each carrying its own commit token.
     pub messages: Vec<KafkaMessage>,
@@ -37,6 +39,9 @@ pub struct ReceivedBatch {
     pub filtered: Vec<KafkaOffset>,
     /// Inbound-filter DLQ entries carried forward from the transport.
     pub dlq_entries: Vec<FilteredDlqEntry>,
+    /// Complete the files these records go into now, not at the next roll:
+    /// the spool replays nothing more until they are released.
+    pub complete_files: bool,
 }
 
 impl ReceivedBatch {
@@ -62,17 +67,20 @@ impl SourceTransport {
     ///
     /// `governor` is the self-regulation brake: it pauses the Kafka consumer's
     /// partitions, and makes the Push listener shed pushes with `Unavailable`.
+    /// `spool` keeps each pushed record on disk until it is released, and is
+    /// not used on the bus.
     ///
     /// # Errors
-    /// Returns an error when the consumer cannot connect or the listener
-    /// cannot bind.
+    /// Returns an error when the consumer cannot connect, the listener cannot
+    /// bind or the spool cannot be opened.
     pub async fn from_config(
         config: &Config,
         governor: Option<&SelfRegulationGovernor>,
+        spool: Option<PushSpool>,
     ) -> Result<Self> {
         if config.is_direct() {
             Ok(Self::Direct(
-                PushTransportAdapter::new(&config.grpc, governor).await?,
+                PushTransportAdapter::new(&config.grpc, governor, spool).await?,
             ))
         } else {
             Ok(Self::Bus(
@@ -96,26 +104,61 @@ impl SourceTransport {
     /// Release the records `tokens` names with `status`.
     ///
     /// On the bus this is the offset commit, up to each partition's lowest
-    /// offset not yet released. A no-op on the direct form, whose listener
-    /// answered each push at enqueue.
+    /// offset not yet released. On the direct form it lets the spool drop
+    /// them, and does nothing with the spool off.
     ///
     /// # Errors
     /// Returns an error when the broker commit fails.
     pub async fn release(&self, tokens: &[KafkaToken], status: DeliveryStatus) -> Result<()> {
         match self {
             Self::Bus(a) => a.release(tokens, status).await,
-            Self::Direct(_) => Ok(()),
+            Self::Direct(a) => {
+                a.release(tokens, status);
+                Ok(())
+            }
         }
     }
 
     /// Whether a release reaches the source, so the caller has to hold each
     /// record's offset until the record is written. False on the direct form
-    /// and on a Kafka consumer that commits at receipt.
+    /// with its spool off and on a Kafka consumer that commits at receipt.
     #[must_use]
     pub fn holds_offsets(&self) -> bool {
         match self {
             Self::Bus(a) => a.holds_offsets(),
+            Self::Direct(a) => a.holds_records(),
+        }
+    }
+
+    /// Whether the source sends every record of a file an earlier process
+    /// staged again, so the file can be removed unsent.
+    ///
+    /// Never on the direct form: a file staged before the spool was turned on,
+    /// or before a damaged one was moved aside, holds records it does not.
+    #[must_use]
+    pub fn redelivers_staged(&self) -> bool {
+        match self {
+            Self::Bus(a) => a.holds_offsets(),
             Self::Direct(_) => false,
+        }
+    }
+
+    /// Whether an earlier process left records in the spool, which only a
+    /// running archiver can empty.
+    #[must_use]
+    pub fn has_backlog(&self) -> bool {
+        match self {
+            Self::Bus(_) => false,
+            Self::Direct(a) => a.has_backlog(),
+        }
+    }
+
+    /// What the spool holds and has done, or `None` without one.
+    #[must_use]
+    pub fn spool_stats(&self) -> Option<SpoolStats> {
+        match self {
+            Self::Bus(_) => None,
+            Self::Direct(a) => a.spool_stats(),
         }
     }
 
@@ -124,7 +167,7 @@ impl SourceTransport {
     pub fn held_records(&self) -> u64 {
         match self {
             Self::Bus(a) => a.held_records(),
-            Self::Direct(_) => 0,
+            Self::Direct(a) => a.held_records(),
         }
     }
 
@@ -168,6 +211,14 @@ impl SourceTransport {
         match self {
             Self::Bus(a) => a.close().await,
             Self::Direct(a) => a.close().await,
+        }
+    }
+
+    /// Pop what was released and close the spool, once nothing more will be
+    /// released. Does nothing on the bus.
+    pub async fn finish(&self) {
+        if let Self::Direct(a) = self {
+            a.finish().await;
         }
     }
 }

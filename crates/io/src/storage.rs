@@ -278,26 +278,27 @@ impl Staging {
     }
 
     /// Refuse a volume with less than `required` bytes free, unless recovery
-    /// kept files to upload: only a running process uploads them, so refusing
-    /// then would keep the backlog on disk for good. A write that later finds
-    /// the disk full is held and retried while the uploads free it.
+    /// kept files to upload or the intake spool has a `backlog`: only a running
+    /// process clears either, so refusing then would keep it on disk for good.
+    /// A write that later finds the disk full is held and retried while the
+    /// uploads free it.
     ///
     /// # Errors
     /// [`Error::Storage`] when the room is short or the free space cannot be read.
-    pub fn ensure_room(&self, required: u64) -> Result<()> {
+    pub fn ensure_room(&self, required: u64, backlog: bool) -> Result<()> {
         let available = fs2::available_space(&self.dir).map_err(|e| {
             Error::storage_with(
                 format!("reading the free space under {}", self.dir.display()),
                 e,
             )
         })?;
-        self.room_for(available, required)
+        self.room_for(available, required, backlog)
     }
 
     /// [`ensure_room`](Self::ensure_room) with the free space already read.
-    fn room_for(&self, available: u64, required: u64) -> Result<()> {
+    fn room_for(&self, available: u64, required: u64, backlog: bool) -> Result<()> {
         let staged = self.bytes.load(Ordering::Relaxed);
-        if staged == 0 && available < required {
+        if staged == 0 && !backlog && available < required {
             return Err(Error::storage(format!(
                 "insufficient disk space under {}: {available} bytes free, {required} required",
                 self.dir.display()
@@ -309,7 +310,7 @@ impl Staging {
                 available,
                 staged,
                 required,
-                "The spool volume is short of free space; starting to upload what a previous process staged, and a write that finds the disk full waits for those uploads"
+                "The spool volume is short of free space; starting to archive what a previous process left, and a write that finds the disk full waits for those uploads"
             );
         }
         Ok(())
@@ -2757,14 +2758,20 @@ mod tests {
         assert_eq!(staging.bytes().load(Ordering::Relaxed), 0);
 
         // Nothing kept to upload, so a short volume refuses at once.
-        staging.room_for(100, 100).expect("exactly the room needed");
+        staging
+            .room_for(100, 100, false)
+            .expect("exactly the room needed");
         let short = staging
-            .room_for(100, 101)
+            .room_for(100, 101, false)
             .expect_err("one byte short of the room");
         assert!(
             short.to_string().contains("insufficient disk space"),
             "{short}"
         );
+        // Records waiting in the intake spool are cleared only by a running process.
+        staging
+            .room_for(100, 101, true)
+            .expect("a spool to archive never refuses the start");
     }
 
     /// With no source to deliver them again, a complete file is handed back
@@ -2786,7 +2793,7 @@ mod tests {
         assert_eq!(staging.bytes().load(Ordering::Relaxed), 8);
         // Only a running process uploads the kept file, so no shortage of room refuses the start.
         staging
-            .room_for(0, u64::MAX)
+            .room_for(0, u64::MAX, false)
             .expect("a backlog to upload never refuses the start");
         let quarantined: Vec<Vec<u8>> = std::fs::read_dir(staging.dir().join(QUARANTINE_DIR))
             .expect("quarantine dir")

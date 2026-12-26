@@ -236,7 +236,7 @@ The image is the same everywhere. What changes is the transport and the destinat
 
 - On Kubernetes the thin Helm chart deploys it, generated from the deployment contract, and dfe-infra pins the chart and image in `versions.yaml`. The spool is an `emptyDir` with a size limit, which sets the staging caps.
 - On Docker, or a bare host, the spool caps default to 8, 1 and 1 GiB.
-- `transport: kafka` is the default and gives at-least-once delivery. `transport: grpc` lets a deployment with no broker archive, at-most-once, with no DLQ.
+- `transport: kafka` is the default and gives at-least-once delivery. `transport: grpc` lets a deployment with no broker archive, with no DLQ: at-least-once from a disk spool with `grpc.spool.enabled`, at-most-once without it.
 - With no `archive.destination` it starts, reports Ready and idles until a config reload names one.
 
 ## Design considerations

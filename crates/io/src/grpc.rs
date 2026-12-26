@@ -12,53 +12,97 @@
 //! loader AND here, over the same scalo Push RPC.
 //! The archiver is the server: it binds the listener and converts each pushed
 //! record into the `KafkaMessage` the rest of the pipeline already speaks.
+//!
+//! With `grpc.spool` on, one task owns the disk spool. It receives, writes and
+//! syncs each batch, answers its senders, hands the records on, and pops their
+//! blocks once the pipeline releases them. The run loop drops a receive half
+//! way on every flush, and a spool call dropped half way could lose its place.
 
+use bytes::Bytes;
 use compact_str::CompactString;
 use dfe_archiver_core::config::GrpcConfig;
 use dfe_archiver_core::types::KafkaMessage;
 use dfe_archiver_core::{Error, Result};
 use scalo::SelfRegulationGovernor;
-use scalo::transport::ack::{DeliveryGuarantee, GuaranteeReason};
+use scalo::governor::UnifiedPressure;
+use scalo::memory::MemoryGuard;
+use scalo::transport::ack::{DeliveryGuarantee, EffectiveGuarantee, GuaranteeReason};
 use scalo::transport::{
-    AcknowledgementsConfig, GrpcConfig as TransportGrpcConfig, GrpcTransport, KafkaToken,
-    TransportBase, TransportError, TransportReceiver,
+    AcknowledgementsConfig, DeliveryStatus, GrpcConfig as TransportGrpcConfig, GrpcToken,
+    GrpcTransport, KafkaToken, SinkConfirmation, TransportBase, TransportError, TransportReceiver,
+    WorkBatch,
 };
 use std::sync::Arc;
-use tracing::{debug, info};
+use std::time::{Duration, Instant};
+use tokio::sync::mpsc;
+use tokio::task::JoinHandle;
+use tokio_util::sync::CancellationToken;
+use tracing::{debug, info, warn};
 
+use crate::spool::{BlockSpool, Replayed, SpoolSettings, SpoolShared, SpoolStats};
 use crate::transport::ReceivedBatch;
+
+/// Batches written to the spool and waiting for the run loop.
+const HANDED_ON: usize = 1;
+
+/// How long popping released blocks may hold up the next receive.
+const SETTLE_SLICE: Duration = Duration::from_millis(50);
+
+/// The longest the spool's task waits for a push with `grpc.recv_timeout_ms` at
+/// 0, which waits for ever: it still has blocks to replay and to pop.
+const IDLE_RECV_MS: u64 = 100;
+
+/// How long replay waits after the front of the spool could not be read.
+const REPLAY_RETRY: Duration = Duration::from_secs(1);
+
+/// The spool behind a listener that answers once its records are on disk.
+pub struct PushSpool {
+    pub settings: SpoolSettings,
+    /// Leased the bytes of held pushes and of blocks being read back.
+    pub memory_guard: Arc<MemoryGuard>,
+}
 
 /// Adapter wrapping the scalo `GrpcTransport` in receive mode.
 pub struct PushTransportAdapter {
-    transport: GrpcTransport,
+    transport: Arc<GrpcTransport>,
     /// The topic of a record pushed with no routing key: empty, which routing
     /// gives no topic folder. Held once so each such record costs a refcount.
     no_topic: Arc<str>,
     /// `grpc.acknowledgements`, reported through the delivery guarantee.
     acknowledgements: AcknowledgementsConfig,
+    /// The run loop's end of the disk spool, with `grpc.spool` on.
+    spooled: Option<Spooled>,
 }
 
 impl PushTransportAdapter {
     /// Bind the Push listener.
     ///
     /// `governor` sheds pushes with `Unavailable` while its pressure holds, as
-    /// the Kafka consumer pauses its partitions. The listener is never armed:
-    /// a record is released only when its archive file completes, at the roll
-    /// interval, so a held answer would outlive every sender's deadline and the
-    /// sender would resend the same records each time. It answers each push
-    /// once its records are queued.
+    /// the Kafka consumer pauses its partitions.
+    ///
+    /// Without a `spool` the listener is never armed: a record is released only
+    /// when its archive file completes, at the roll interval, so a held answer
+    /// would outlive every sender's deadline and the sender would resend the
+    /// same records each time. It answers each push once its records are
+    /// queued. With one it answers once they are on disk.
     ///
     /// # Errors
-    /// Returns an error when `config.listen` is unset or the bind fails.
+    /// Returns an error when `config.listen` is unset, the bind fails or the
+    /// spool cannot be opened.
     pub async fn new(
         config: &GrpcConfig,
         governor: Option<&SelfRegulationGovernor>,
+        spool: Option<PushSpool>,
     ) -> Result<Self> {
-        let transport_config = transport_config(config)?;
+        let mut transport_config = transport_config(config)?;
+        if spool.is_some() && transport_config.recv_timeout_ms == 0 {
+            transport_config.recv_timeout_ms = IDLE_RECV_MS;
+        }
         info!(
             listen = transport_config.listen.as_deref().unwrap_or_default(),
             tls = transport_config.listen_tls.is_some(),
             governed = governor.is_some(),
+            spooled = spool.is_some(),
             "Binding the scalo Push listener"
         );
 
@@ -68,15 +112,33 @@ impl PushTransportAdapter {
             Some(governor) => builder.pressure(governor.pressure()),
             None => builder,
         };
+        // Opened before the bind, so no push arrives with nowhere to keep it.
+        let (builder, spool) = match spool {
+            Some(PushSpool {
+                settings,
+                memory_guard,
+            }) => {
+                let spool = BlockSpool::open(settings, Arc::clone(&memory_guard)).await?;
+                (builder.armed(true).memory_guard(memory_guard), Some(spool))
+            }
+            None => (builder, None),
+        };
         let transport = builder
             .start()
             .await
             .map_err(|e| Error::transport_with("Push listener bind failed", e))?;
 
+        let transport = Arc::new(transport);
+        let no_topic: Arc<str> = Arc::from("");
+        let spooled = spool.map(|spool| {
+            let pressure = governor.map(SelfRegulationGovernor::pressure);
+            Spooled::start(config, &transport, &no_topic, spool, pressure)
+        });
         Ok(Self {
             transport,
-            no_topic: Arc::from(""),
+            no_topic,
             acknowledgements: config.acknowledgements,
+            spooled,
         })
     }
 
@@ -88,12 +150,17 @@ impl PushTransportAdapter {
     /// unchanged.
     ///
     /// After [`close`](Self::close) this returns the records already answered,
-    /// then [`Error::Shutdown`].
+    /// then [`Error::Shutdown`]. With the spool on, the spool's task has
+    /// already sized the batch and `max_messages` is not used.
     ///
     /// # Errors
-    /// [`Error::Shutdown`] once the listener is closed and drained, or a
-    /// transport error when the receive fails otherwise.
+    /// [`Error::Shutdown`] once the listener is closed and drained,
+    /// [`Error::IntakeStopped`] when the spool's task ended with nobody asking
+    /// it to, or a transport error when the receive fails otherwise.
     pub async fn recv(&self, max_messages: usize) -> Result<ReceivedBatch> {
+        if let Some(spooled) = &self.spooled {
+            return spooled.recv().await;
+        }
         let batch = self
             .transport
             .recv(max_messages)
@@ -114,58 +181,402 @@ impl PushTransportAdapter {
             .into_iter()
             .zip(batch.commit_tokens)
             .map(|(record, token)| {
-                let topic = record.key.clone().unwrap_or_else(|| self.no_topic.clone());
-                // A push stream's sequence stands in for the broker offset; the
-                // buffer only needs it to be monotonic per message.
-                let offset = token.seq.cast_signed();
-                KafkaMessage::new(
+                message(
+                    &self.no_topic,
                     record.key,
                     record.payload,
-                    CompactString::from(topic.as_ref()),
-                    // A push stream has no partitions and no broker offsets.
-                    0,
-                    offset,
                     record.metadata.timestamp_ms,
-                    KafkaToken::new(topic, 0, offset),
+                    token.seq,
                 )
             })
             .collect();
 
+        // The listener answered at enqueue, so no filtered token waits for a release.
         Ok(ReceivedBatch {
             messages,
-            // The listener answered at enqueue, so no token waits for a release.
-            filtered: Vec::new(),
             dlq_entries: batch.dlq_entries,
+            ..ReceivedBatch::default()
         })
+    }
+
+    /// Release the records `tokens` names, whose archive files are durable or
+    /// which were settled for good. An `Errored` release keeps them in the
+    /// spool for the next start. Without the spool this does nothing.
+    pub fn release(&self, tokens: &[KafkaToken], status: DeliveryStatus) {
+        if let Some(spooled) = &self.spooled
+            && status.should_commit()
+        {
+            let seqs = tokens.iter().map(|token| token.offset.cast_unsigned());
+            spooled.shared.release(seqs);
+        }
+    }
+
+    /// Whether the spool holds each record until it is released.
+    #[must_use]
+    pub fn holds_records(&self) -> bool {
+        self.spooled.is_some()
+    }
+
+    /// Records handed out and not yet released.
+    #[must_use]
+    pub fn held_records(&self) -> u64 {
+        self.spooled
+            .as_ref()
+            .map_or(0, |spooled| spooled.shared.held_records())
+    }
+
+    /// Whether an earlier process left records in the spool at start.
+    #[must_use]
+    pub fn has_backlog(&self) -> bool {
+        self.spooled.as_ref().is_some_and(|spooled| spooled.backlog)
+    }
+
+    /// What the spool holds and has done, or `None` with it off.
+    #[must_use]
+    pub fn spool_stats(&self) -> Option<SpoolStats> {
+        self.spooled.as_ref().map(|spooled| spooled.shared.stats())
     }
 
     /// The delivery guarantee of the archive copy on this transport.
     ///
-    /// Best effort either way: the listener answers at enqueue because the
-    /// archive sink cannot confirm a record within a sender's deadline.
+    /// Best effort without the spool: the listener answers at enqueue because
+    /// the archive sink cannot confirm a record within a sender's deadline.
+    /// With it the answer proves a durable local write, whatever the sink.
     #[must_use]
     pub fn guarantee(&self) -> (DeliveryGuarantee, GuaranteeReason) {
-        direct_guarantee(self.acknowledgements)
+        if self.spooled.is_none() {
+            return direct_guarantee(self.acknowledgements);
+        }
+        let effective =
+            EffectiveGuarantee::of(self.transport.ack_control(), SinkConfirmation::Local);
+        (effective.guarantee, effective.reason)
     }
 
-    /// Whether the listener is serving.
+    /// Whether the listener is serving, and the spool's task with it.
     #[must_use]
     pub fn is_healthy(&self) -> bool {
-        self.transport.is_healthy()
+        self.transport.is_healthy() && !self.spooled.as_ref().is_some_and(Spooled::has_ended)
     }
 
     /// Stop accepting pushes. The records already answered stay queued for
-    /// [`recv`](Self::recv).
+    /// [`recv`](Self::recv), and nothing more of a backlog replays.
     ///
     /// # Errors
     /// Returns an error when the transport close fails.
     pub async fn close(&self) -> Result<()> {
         info!("Closing the Push listener");
+        if let Some(spooled) = &self.spooled {
+            spooled.closing.cancel();
+        }
         self.transport
             .close()
             .await
             .map_err(|e| Error::transport_with("Push listener close failed", e))
     }
+
+    /// Pop what was released and close the spool, once nothing more will be
+    /// released. The next start replays what is left.
+    pub async fn finish(&self) {
+        let Some(spooled) = &self.spooled else {
+            return;
+        };
+        spooled.finish.cancel();
+        let task = spooled.task.lock().take();
+        if let Some(task) = task
+            && let Err(e) = task.await
+        {
+            warn!(error = %e, "The intake spool's task did not end cleanly");
+        }
+    }
+}
+
+/// What the run loop holds of the task that owns the spool.
+struct Spooled {
+    shared: Arc<SpoolShared>,
+    batches: tokio::sync::Mutex<mpsc::Receiver<Result<ReceivedBatch>>>,
+    /// `grpc.recv_timeout_ms`, or `None` at 0, which waits for ever.
+    recv_timeout: Option<Duration>,
+    /// An earlier process left blocks in the spool.
+    backlog: bool,
+    /// The listener is closing: replay no further, and stop once it is drained.
+    closing: CancellationToken,
+    /// The pipeline will release nothing more: pop what it did, and close.
+    finish: CancellationToken,
+    task: parking_lot::Mutex<Option<JoinHandle<()>>>,
+}
+
+impl Spooled {
+    /// Start the task that owns `spool` and receives from `transport`.
+    fn start(
+        config: &GrpcConfig,
+        transport: &Arc<GrpcTransport>,
+        no_topic: &Arc<str>,
+        spool: BlockSpool,
+        pressure: Option<Arc<UnifiedPressure>>,
+    ) -> Self {
+        let (out, batches) = mpsc::channel(HANDED_ON);
+        let shared = spool.shared();
+        let backlog = spool.replaying();
+        let closing = CancellationToken::new();
+        let finish = CancellationToken::new();
+        let intake = Intake {
+            transport: Arc::clone(transport),
+            no_topic: Arc::clone(no_topic),
+            shared: Arc::clone(&shared),
+            spool,
+            pressure,
+            out,
+            batch: config.recv_buffer_size.max(1),
+            closing: closing.clone(),
+            finish: finish.clone(),
+            replay_after: None,
+        };
+        Self {
+            shared,
+            batches: tokio::sync::Mutex::new(batches),
+            recv_timeout: (config.recv_timeout_ms > 0)
+                .then(|| Duration::from_millis(config.recv_timeout_ms)),
+            backlog,
+            closing,
+            finish,
+            task: parking_lot::Mutex::new(Some(tokio::spawn(intake.run()))),
+        }
+    }
+
+    async fn recv(&self) -> Result<ReceivedBatch> {
+        let mut batches = self.batches.lock().await;
+        let received = match self.recv_timeout {
+            Some(limit) => match tokio::time::timeout(limit, batches.recv()).await {
+                Ok(received) => received,
+                Err(_elapsed) => return Ok(ReceivedBatch::default()),
+            },
+            None => batches.recv().await,
+        };
+        match received {
+            Some(batch) => batch,
+            None if self.closing.is_cancelled() => Err(Error::Shutdown),
+            None => Err(Error::IntakeStopped),
+        }
+    }
+
+    /// Whether the task ended with nobody asking it to.
+    fn has_ended(&self) -> bool {
+        let ended = self
+            .task
+            .lock()
+            .as_ref()
+            .is_none_or(JoinHandle::is_finished);
+        ended && !self.closing.is_cancelled()
+    }
+}
+
+impl Drop for Spooled {
+    fn drop(&mut self) {
+        // Dropping the handle alone would leave the task running with the spool locked.
+        if let Some(task) = self.task.get_mut().take() {
+            task.abort();
+        }
+    }
+}
+
+/// The task that owns the spool.
+struct Intake {
+    transport: Arc<GrpcTransport>,
+    no_topic: Arc<str>,
+    shared: Arc<SpoolShared>,
+    spool: BlockSpool,
+    /// The latch the listener sheds on, which holds replay back too.
+    pressure: Option<Arc<UnifiedPressure>>,
+    out: mpsc::Sender<Result<ReceivedBatch>>,
+    /// The most records one receive takes.
+    batch: usize,
+    closing: CancellationToken,
+    finish: CancellationToken,
+    /// When a replay that failed is tried again.
+    replay_after: Option<Instant>,
+}
+
+impl Intake {
+    /// Receive until the listener is closed and drained, then pop what the
+    /// pipeline still releases until [`PushTransportAdapter::finish`].
+    async fn run(mut self) {
+        while self.turn().await {}
+
+        let Self {
+            mut spool,
+            out,
+            shared,
+            finish,
+            ..
+        } = self;
+        // The run loop's next receive reports the shutdown while its files go on completing.
+        drop(out);
+        loop {
+            while spool.settle(SETTLE_SLICE).await {}
+            tokio::select! {
+                () = shared.released() => {}
+                () = finish.cancelled() => break,
+            }
+        }
+        while spool.settle(SETTLE_SLICE).await {}
+        spool.close().await;
+    }
+
+    /// Pop what was released, hand on one block of the backlog, and take one
+    /// receive. Returns `false` once there is nothing more to receive.
+    async fn turn(&mut self) -> bool {
+        let more = self.spool.settle(SETTLE_SLICE).await;
+        let Some(replayed) = self.replay_one().await else {
+            return false;
+        };
+        let received = if more || replayed {
+            // There is other work to go on with, so take only what is queued.
+            let queued = self.transport.recv(self.batch);
+            tokio::time::timeout(Duration::ZERO, queued).await.ok()
+        } else {
+            tokio::select! {
+                received = self.transport.recv(self.batch) => Some(received),
+                () = self.shared.released() => None,
+            }
+        };
+        match received {
+            None => true,
+            Some(Ok(batch)) => self.take(batch).await,
+            Some(Err(TransportError::Closed)) => false,
+            Some(Err(e)) => {
+                let failed = Error::transport_with("Push recv failed", e);
+                self.hand_on(Err(failed)).await
+            }
+        }
+    }
+
+    /// Hand on one block of the backlog. Returns whether one was, or `None`
+    /// when the run loop takes nothing more.
+    async fn replay_one(&mut self) -> Option<bool> {
+        let waits = !self.spool.replaying()
+            || self.closing.is_cancelled()
+            || self.replay_after.is_some_and(|at| Instant::now() < at)
+            || self.pressure.as_ref().is_some_and(|p| p.should_hold());
+        if waits {
+            return Some(false);
+        }
+        let block = self.spool.replay().await;
+        // The spool logs a failure once, when it starts.
+        self.replay_after = block.is_err().then(|| Instant::now() + REPLAY_RETRY);
+        let Ok(Some(Replayed {
+            first,
+            records,
+            in_place,
+        })) = block
+        else {
+            return Some(false);
+        };
+        let messages = (first..)
+            .zip(records)
+            .map(|(seq, record)| {
+                message(
+                    &self.no_topic,
+                    record.key,
+                    record.payload,
+                    record.timestamp_ms,
+                    seq,
+                )
+            })
+            .collect();
+        let batch = ReceivedBatch {
+            messages,
+            complete_files: in_place,
+            ..ReceivedBatch::default()
+        };
+        self.hand_on(Ok(batch)).await.then_some(true)
+    }
+
+    /// Write a received batch to the spool, answer its senders, and hand on
+    /// the records that are on disk. Returns `false` when the run loop takes
+    /// nothing more.
+    async fn take(&mut self, batch: WorkBatch<GrpcToken>) -> bool {
+        let WorkBatch {
+            records,
+            commit_tokens,
+            dlq_entries,
+            ..
+        } = batch;
+        let (first, stored) = self.spool.append(&records).await;
+        // Tokens past the records are of ones an inbound filter took out.
+        let (tokens, filtered) = commit_tokens.split_at(records.len().min(commit_tokens.len()));
+        let (kept, refused) = tokens.split_at(stored.min(tokens.len()));
+        for (tokens, status) in [
+            (kept, DeliveryStatus::Delivered),
+            (refused, DeliveryStatus::Errored),
+            (filtered, DeliveryStatus::Delivered),
+        ] {
+            if !tokens.is_empty()
+                && let Err(e) = self.transport.release(tokens, status).await
+            {
+                warn!(error = %e, ?status, "Answering pushes failed; their senders retry");
+            }
+        }
+        let messages = (first..)
+            .zip(records)
+            .take(stored)
+            .map(|(seq, record)| {
+                message(
+                    &self.no_topic,
+                    record.key,
+                    record.payload,
+                    record.metadata.timestamp_ms,
+                    seq,
+                )
+            })
+            .collect();
+        let batch = ReceivedBatch {
+            messages,
+            dlq_entries,
+            ..ReceivedBatch::default()
+        };
+        batch.is_empty() || self.hand_on(Ok(batch)).await
+    }
+
+    /// Pass `batch` to the run loop, popping released blocks while it is busy.
+    /// Returns `false` when the run loop takes nothing more.
+    async fn hand_on(&mut self, batch: Result<ReceivedBatch>) -> bool {
+        loop {
+            tokio::select! {
+                slot = self.out.reserve() => {
+                    let Ok(slot) = slot else {
+                        return false;
+                    };
+                    slot.send(batch);
+                    return true;
+                }
+                () = self.finish.cancelled() => return false,
+                () = self.shared.released() => {}
+            }
+            self.spool.settle(SETTLE_SLICE).await;
+        }
+    }
+}
+
+/// A pushed record as the pipeline's message. A push stream has no partitions
+/// and no broker offsets, so `seq` stands in for the offset.
+fn message(
+    no_topic: &Arc<str>,
+    key: Option<Arc<str>>,
+    payload: Bytes,
+    timestamp_ms: Option<i64>,
+    seq: u64,
+) -> KafkaMessage {
+    let topic = key.as_ref().unwrap_or(no_topic).clone();
+    let offset = seq.cast_signed();
+    KafkaMessage::new(
+        key,
+        payload,
+        CompactString::from(topic.as_ref()),
+        0,
+        offset,
+        timestamp_ms,
+        KafkaToken::new(topic, 0, offset),
+    )
 }
 
 /// scalo's receive-only transport config for the archiver's `grpc` section.
@@ -264,7 +675,7 @@ mod tests {
                     ("ENVIRONMENT", None),
                     ("ENV", None),
                 ],
-                || runtime.block_on(PushTransportAdapter::new(&config, None)),
+                || runtime.block_on(PushTransportAdapter::new(&config, None, None)),
             );
             match built {
                 Ok(adapter) => {
@@ -279,5 +690,68 @@ mod tests {
                 }
             }
         }
+    }
+
+    fn spool_settings(dir: &std::path::Path) -> SpoolSettings {
+        SpoolSettings {
+            path: dir.join("intake"),
+            max_bytes: 1 << 30,
+            min_free_bytes: 0,
+            block_bytes: 1 << 20,
+        }
+    }
+
+    async fn spooled(dir: &std::path::Path) -> PushTransportAdapter {
+        let config = GrpcConfig {
+            listen: Some("127.0.0.1:0".to_string()),
+            recv_timeout_ms: 50,
+            ..GrpcConfig::default()
+        };
+        let spool = PushSpool {
+            settings: spool_settings(dir),
+            memory_guard: Arc::new(MemoryGuard::new(scalo::memory::MemoryGuardConfig::default())),
+        };
+        PushTransportAdapter::new(&config, None, Some(spool))
+            .await
+            .expect("bind a spooled listener")
+    }
+
+    /// A push is answered only by the spool's task, so a listener left without
+    /// it has to fail its health check and end the run loop.
+    #[tokio::test]
+    async fn an_intake_task_that_ends_by_itself_is_unhealthy_and_ends_the_receive() {
+        let dir = tempfile::tempdir().expect("a spool directory");
+        let adapter = spooled(dir.path()).await;
+        assert!(adapter.is_healthy());
+        assert!(adapter.recv(1).await.expect("an idle receive").is_empty());
+
+        let spool = adapter.spooled.as_ref().expect("the spool is on");
+        spool.task.lock().as_ref().expect("running").abort();
+        let ended = loop {
+            match adapter.recv(1).await {
+                Ok(_) => {}
+                Err(e) => break e,
+            }
+        };
+        assert!(matches!(ended, Error::IntakeStopped), "{ended}");
+        assert!(!adapter.is_healthy());
+    }
+
+    /// Closed on request, the same receive reports a shutdown instead, and the
+    /// spool is unlocked for the next process.
+    #[tokio::test]
+    async fn a_closed_listener_reports_a_shutdown_and_unlocks_the_spool() {
+        let dir = tempfile::tempdir().expect("a spool directory");
+        let adapter = spooled(dir.path()).await;
+        adapter.close().await.expect("close the listener");
+        let ended = loop {
+            match adapter.recv(1).await {
+                Ok(_) => {}
+                Err(e) => break e,
+            }
+        };
+        assert!(matches!(ended, Error::Shutdown), "{ended}");
+        adapter.finish().await;
+        spooled(dir.path()).await;
     }
 }

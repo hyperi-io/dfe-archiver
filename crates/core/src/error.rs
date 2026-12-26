@@ -93,6 +93,11 @@ pub enum Error {
     )]
     Withheld { records: u64 },
 
+    /// The task that owns the intake spool ended by itself, so nothing takes
+    /// pushes until the process restarts.
+    #[error("the intake spool's task stopped")]
+    IntakeStopped,
+
     /// Shutdown requested
     #[error("shutdown requested")]
     Shutdown,

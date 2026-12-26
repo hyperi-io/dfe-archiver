@@ -41,18 +41,21 @@ Each counter only rises while the process runs:
 | `staged_files_recovered_total` | Staged files a previous process left, uploaded by this one |
 | `staged_files_quarantined_total{reason}` | Staged files moved to quarantine, by reason |
 | `staged_files_removed_total{reason}` | Staged files removed at startup, by reason |
+| `intake_spool_replayed_total` | Records an earlier process left in the intake spool, archived by this one |
+| `intake_spool_refused_total` | Pushed records refused because the intake spool could not keep them |
+| `intake_spool_missing_total` | Records lost from the intake spool with a block damaged on disk |
 
 </details>
 
 The `reason` labels:
 
-- `messages_dropped_total`: `refused` (the store or the codec, with the DLQ off), `dlq_too_large`, `too_deep` (with the DLQ off) or `unreplayable` (written nowhere, on `grpc` or with acknowledgements off).
+- `messages_dropped_total`: `refused` (the store or the codec, with the DLQ off), `dlq_too_large`, `too_deep` (with the DLQ off) or `unreplayable` (written nowhere, on `grpc` with the intake spool off or with acknowledgements off).
 - `staged_files_quarantined_total`: `unreadable`, `incomplete`, `corrupt` or `no_store`.
 - `staged_files_removed_total`: `replayed` or `quarantine_full`.
 
 ## Gauges
 
-`kafka_lag` isn't inflated by the commit an open file holds. The buffer, upload, scaling and rate gauges are set after each batch and about once a second without one. While a failed local write is retried, the retry loop sets them, at most about 5 s apart. With `grpc.recv_timeout_ms` at 0, an idle listener sets them on the `buffer.flush_age_secs` timer instead.
+`kafka_lag` isn't inflated by the commit an open file holds. The `intake_spool_*` series are set with `grpc.spool.enabled` alone. The buffer, upload, scaling and rate gauges are set after each batch and about once a second without one. While a failed local write is retried, the retry loop sets them, at most about 5 s apart. With `grpc.recv_timeout_ms` at 0, an idle listener sets them on the `buffer.flush_age_secs` timer instead.
 
 | Metric | What it holds |
 |---|---|
@@ -65,6 +68,10 @@ The `reason` labels:
 | `unique_destinations` | Archive writers open, one per destination |
 | `uploads_pending` | Staged files the store hasn't confirmed |
 | `staged_bytes` | Bytes staged and not yet uploaded |
+| `intake_spool_bytes` | Bytes the intake spool holds on disk |
+| `intake_spool_records` | Records handed on from the intake spool whose files are not complete |
+| `intake_spool_oldest_seconds` | Age of the oldest of those records |
+| `intake_spool_set_aside` | Damaged queues and unreadable blocks set aside, each able to hold answered records |
 | `compression_ratio` | Compressed over uncompressed bytes of the last batch written |
 | `events_per_second` | Records received per second, 0 when none arrive |
 | `pipeline_last_batch_timestamp_seconds` | Unix time of the last batch processed |

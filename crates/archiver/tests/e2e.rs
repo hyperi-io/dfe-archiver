@@ -38,3 +38,5 @@ mod minio;
 mod pipeline;
 #[path = "e2e/s3.rs"]
 mod s3;
+#[path = "e2e/spool_kill.rs"]
+mod spool_kill;

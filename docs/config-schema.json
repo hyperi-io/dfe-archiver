@@ -66,6 +66,11 @@
         "max_message_size": 16777216,
         "acknowledgements": {
           "enabled": true
+        },
+        "spool": {
+          "enabled": false,
+          "path": null,
+          "max_bytes": null
         }
       }
     },
@@ -632,10 +637,19 @@
           "default": 16777216
         },
         "acknowledgements": {
-          "description": "The listener answers each push once its records are queued, with this\non or off: a record is released only when its archive file completes, at\nthe roll interval, long after any sender's deadline. So the archive copy\non this transport is at-most-once, and `enabled: false` only changes the\nreason `pipeline_delivery_guarantee` reports, from `sink_cannot_confirm`\nto `acks_disabled`.",
+          "description": "With `spool` on, each push is answered once its records are on disk,\nand this has to stay on. With it off, the listener answers once they\nare queued in memory, with this on or off: a record is released only\nwhen its archive file completes, at the roll interval, long after any\nsender's deadline. The archive copy is then at-most-once, and\n`enabled: false` only changes the reason `pipeline_delivery_guarantee`\nreports, from `sink_cannot_confirm` to `acks_disabled`.",
           "$ref": "#/$defs/AcknowledgementsConfig",
           "default": {
             "enabled": true
+          }
+        },
+        "spool": {
+          "description": "Keep each pushed record on disk until its archive file is complete.",
+          "$ref": "#/$defs/GrpcSpoolConfig",
+          "default": {
+            "enabled": false,
+            "path": null,
+            "max_bytes": null
           }
         }
       }
@@ -757,6 +771,35 @@
           "const": "required"
         }
       ]
+    },
+    "GrpcSpoolConfig": {
+      "description": "The disk spool of the direct transport.\n\nA push is answered once its records are written and synced here, and they\nare removed once the archive files holding them are complete. A restart\narchives what is left, so a kill can duplicate records and lose none that\nwere answered.",
+      "type": "object",
+      "properties": {
+        "enabled": {
+          "description": "Off by default: records wait in memory, and a kill loses them. On, the\ndirectory has to outlive the pod for a lost pod's records to be kept,\nand only one archiver may use it.",
+          "type": "boolean",
+          "default": false
+        },
+        "path": {
+          "description": "The spool's directory. Unset, it is `intake` under `buffer.spool_dir`.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "max_bytes": {
+          "description": "Bytes on disk past which pushes are refused as `Unavailable`, until\nuploads free some. Unset, it is five ninths of the spool budget, and\n`buffer.staged_bytes_cap` drops from eight ninths to three. With no\nvolume limit declared it is 5 GiB. Set it below the volume's size, with\nroom left for the staged and quarantined files beside it.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0,
+          "default": null
+        }
+      }
     },
     "ArchiveConfig": {
       "description": "Archive output configuration",
@@ -1060,7 +1103,7 @@
           "default": "/var/spool/dfe/archiver"
         },
         "staged_bytes_cap": {
-          "description": "Staged bytes past which intake pauses, and it must be above 0. Unset,\nit is eight ninths of the spool budget, which is 90% of the size limit\nthe deployment declares for the volume under `spool_dir` (8 GiB on the\n10Gi default). With no limit declared it is 8 GiB. Past the volume's\nlimit kubelet evicts the pod.",
+          "description": "Staged bytes past which intake pauses, and it must be above 0. Unset,\nit is eight ninths of the spool budget, which is 90% of the size limit\nthe deployment declares for the volume under `spool_dir` (8 GiB on the\n10Gi default). With no limit declared it is 8 GiB. With `grpc.spool`\non it is three ninths, or 3 GiB. Past the volume's limit kubelet evicts\nthe pod.",
           "type": [
             "integer",
             "null"
@@ -1070,7 +1113,7 @@
           "default": null
         },
         "min_free_spool_bytes": {
-          "description": "Free bytes the spool volume needs at startup when staging holds\nnothing to upload. Unset, it is one ninth of the spool budget (1 GiB on\nthe 10Gi default), or 1 GiB with no declared limit.",
+          "description": "Free bytes the spool volume needs at startup when staging holds\nnothing to upload and the intake spool nothing to archive. With\n`grpc.spool` on, pushes are refused while less is free. Unset, it is one\nninth of the spool budget (1 GiB on the 10Gi default), or 1 GiB with no\ndeclared limit.",
           "type": [
             "integer",
             "null"
