@@ -774,15 +774,8 @@ pub fn restart_required_changes(old: &Config, new: &Config) -> Vec<&'static str>
         changed.push("compression");
     }
 
-    // scalo's DlqConfig has no PartialEq, so the section is compared as JSON --
-    // exact here because it carries no redacted field. A serialisation failure
-    // reports the change rather than swallowing it.
-    match (
-        serde_json::to_value(&old.dlq),
-        serde_json::to_value(&new.dlq),
-    ) {
-        (Ok(before), Ok(after)) if before == after => {}
-        _ => changed.push("dlq"),
+    if old.dlq != new.dlq {
+        changed.push("dlq");
     }
 
     changed
@@ -3487,8 +3480,7 @@ mod tests {
         assert_eq!(restart_required_changes(&old, &new), vec!["kafka"]);
     }
 
-    /// Every section the archiver snapshots has to be named, including the DLQ
-    /// that is compared as JSON.
+    /// Every section the archiver snapshots has to be named.
     #[test]
     fn test_every_startup_bound_section_is_reported() {
         let old = Config::default();
