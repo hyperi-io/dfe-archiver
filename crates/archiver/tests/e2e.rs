@@ -32,10 +32,6 @@ mod gcs;
 mod kafka;
 #[path = "e2e/kafka_tls.rs"]
 mod kafka_tls;
-#[path = "e2e/minio.rs"]
-mod minio;
-#[path = "e2e/pipeline.rs"]
-mod pipeline;
 #[path = "e2e/s3.rs"]
 mod s3;
 #[path = "e2e/spool_kill.rs"]

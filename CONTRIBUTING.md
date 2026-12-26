@@ -122,10 +122,10 @@ Change propagation follows the arrows: a `core` edit rebuilds all three, an `io`
 |---------|----------------|
 | `hyperi-ci check` | The pre-push gate, the same as `make check` |
 | `cargo nextest run` | Unit, integration and container e2e, on Docker |
-| `TEST_MODE=docker cargo nextest run --run-ignored all` | Adds the Kafka, `minio://` and GCS write tests |
+| `cargo nextest run --run-ignored all` | Adds the GCS write tests |
 | `cargo deny check advisories` | Advisories and yanked crates |
 
-- The ignored tests need the compose stack, a broker or a live bucket ([what each needs](docs/testing.md#what-full-leaves-out)).
+- The GCS write tests need a live bucket ([what full leaves out](docs/testing.md#what-full-leaves-out)).
 - `quality.rust.audit` and `quality.rust.deny` are `blocking`, so an advisory fails `hyperi-ci check` and CI too.
 
 Green says less than it looks, two ways:

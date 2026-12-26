@@ -25,13 +25,7 @@ Core covers at-least-once delivery against Kafka and an S3 store, SIGKILLs of th
 
 ## What full leaves out
 
-Full adds the ignored tests, and in CI it skips them all again (`test.full.rust.skip` in `.hyperi-ci.yaml`) because each needs something a runner doesn't have:
-
-- the GCS write tests need a live bucket and credentials (`GCS_BUCKET` with `GCS_SERVICE_ACCOUNT_KEY` or `GOOGLE_APPLICATION_CREDENTIALS`), because fake-gcs-server lacks the XML multipart API `object_store` uploads with
-- the `minio::` tests need the developer's compose stack (`docker compose -f docker-compose.dev.yaml up -d s3`)
-- `kafka::test_kafka_*` and `pipeline::test_e2e_kafka_to_*` need a broker: `DFE_ARCHIVER_KAFKA_BROKERS` and its SASL settings from the environment or the workspace `.env`, or with `TEST_MODE=docker` one on `localhost:19092`, which the compose stack's Redpanda serves
-
-Run them by hand with those in place. A Kafka test with no broker it can reach skips and says so.
+Full adds the ignored tests, and in CI it skips the GCS write tests again (`test.full.rust.skip` in `.hyperi-ci.yaml`). They need a live bucket and credentials (`GCS_BUCKET` with `GCS_SERVICE_ACCOUNT_KEY` or `GOOGLE_APPLICATION_CREDENTIALS`), because fake-gcs-server lacks the XML multipart API `object_store` uploads with. Run them by hand with those in place.
 
 ## Test containers
 
