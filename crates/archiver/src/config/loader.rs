@@ -8,7 +8,7 @@
 
 use dfe_archiver_core::archive::{PATH_TEMPLATE_PLACEHOLDERS, unknown_placeholders};
 use dfe_archiver_core::config::{
-    BufferConfig, Config, ENV_PREFIX, GrpcConfig, TRANSPORT_GRPC, TRANSPORT_KAFKA,
+    BufferConfig, Config, Destination, ENV_PREFIX, GrpcConfig, TRANSPORT_GRPC, TRANSPORT_KAFKA,
 };
 use dfe_archiver_core::{Error, Result};
 use dfe_archiver_io::MAX_SPOOLED_RECORD_BYTES;
@@ -162,6 +162,8 @@ pub fn validate_config(config: &Config) -> Result<()> {
             "buffer.spool_dir cannot be empty".to_string(),
         ));
     }
+
+    Destination::parse(&config.archive.destination)?;
 
     // An unsupported placeholder is not substituted and not dropped: it reaches
     // the object store as literal braces in the key, baked into every object
@@ -676,6 +678,16 @@ mod tests {
             config.idle_reason(),
             Some("archive.destination is empty -- nowhere to write")
         );
+    }
+
+    #[test]
+    fn a_destination_no_store_answers_to_fails() {
+        let mut config = Config::default();
+        config.kafka.brokers = vec!["localhost:9092".to_string()];
+        config.archive.destination = "ftp://host/archive".to_string();
+
+        let err = validate_config(&config).expect_err("ftp:// names no store");
+        assert!(err.to_string().contains("archive.destination"), "{err}");
     }
 
     /// With no topics named the bus form discovers every topic `topic_exclude` keeps, so a destination is all it needs.

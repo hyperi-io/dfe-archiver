@@ -9,6 +9,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
+use crate::Error;
 use crate::buffer::DEFAULT_SPOOL_DIR;
 use scalo::compression::{Codec, Compression};
 use scalo::config::flat_env::{self, ApplyFlatEnv, Normalize};
@@ -560,18 +561,74 @@ impl ArchiveConfig {
     /// Used as the `backend` label on sink metrics.
     #[must_use]
     pub fn backend_name(&self) -> &'static str {
-        if self.destination.starts_with("s3://") {
-            "s3"
-        } else if self.destination.starts_with("gs://") || self.destination.starts_with("gcs://") {
-            "gcs"
-        } else if self.destination.starts_with("az://") || self.destination.starts_with("azure://")
-        {
-            "azure"
-        } else if self.destination.starts_with("minio://") {
-            "minio"
-        } else {
-            "file"
+        match Destination::parse(&self.destination).map(|destination| destination.store) {
+            Ok(Store::S3) => "s3",
+            Ok(Store::Minio) => "minio",
+            Ok(Store::Gcs) => "gcs",
+            Ok(Store::Azure) => "azure",
+            Ok(Store::File) | Err(_) => "file",
         }
+    }
+}
+
+/// Where an `archive.destination` writes, by its scheme.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Store {
+    /// A local directory: `file://`, or no scheme.
+    File,
+    /// `s3://`
+    S3,
+    /// `minio://`
+    Minio,
+    /// `gs://` or `gcs://`
+    Gcs,
+    /// `az://` or `azure://`
+    Azure,
+}
+
+/// An `archive.destination` taken apart.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Destination<'a> {
+    pub store: Store,
+    /// The bucket or container, empty for a local directory.
+    pub bucket: &'a str,
+    /// The local directory, or the prefix inside the bucket.
+    pub path: &'a str,
+}
+
+impl<'a> Destination<'a> {
+    /// Read `destination`.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Config`] for a URL whose scheme names no store. Read as a local
+    /// path it would archive into a directory of that name on the pod's own disk.
+    pub fn parse(destination: &'a str) -> crate::Result<Self> {
+        let (store, rest) = match destination.split_once("://") {
+            None => (Store::File, destination),
+            Some(("file", path)) => (Store::File, path),
+            Some(("s3", rest)) => (Store::S3, rest),
+            Some(("minio", rest)) => (Store::Minio, rest),
+            Some(("gs" | "gcs", rest)) => (Store::Gcs, rest),
+            Some(("az" | "azure", rest)) => (Store::Azure, rest),
+            Some(_) => {
+                return Err(Error::Config(format!(
+                    "unsupported archive.destination scheme in '{destination}' \
+                     (supported: file://, s3://, minio://, gs://, gcs://, az://, azure://, \
+                     or a bare local path)"
+                )));
+            }
+        };
+        let (bucket, path) = if store == Store::File {
+            ("", rest)
+        } else {
+            rest.split_once('/').unwrap_or((rest, ""))
+        };
+        Ok(Self {
+            store,
+            bucket,
+            path,
+        })
     }
 }
 
@@ -965,33 +1022,34 @@ mod tests {
         assert_eq!(config.max_block_bytes(), usize::MAX);
     }
 
-    /// The backend label follows the destination's scheme, the way the
-    /// backend itself is chosen, whatever store sections the file also holds.
+    /// A destination's scheme picks its store and its label, and a scheme no
+    /// store has is refused rather than read as a local path.
     #[test]
-    fn the_backend_label_follows_the_destination_scheme() {
-        let minio = MinioConfig {
-            endpoint: "minio:9000".to_string(),
-            access_key: "key".to_string(),
-            secret_key: SensitiveString::from("secret"),
-            bucket: "archive".to_string(),
-            use_ssl: false,
-        };
-        for (destination, label) in [
-            ("s3://bucket/prefix", "s3"),
-            ("gs://bucket/prefix", "gcs"),
-            ("gcs://bucket/prefix", "gcs"),
-            ("az://container/prefix", "azure"),
-            ("azure://container/prefix", "azure"),
-            ("minio://bucket/prefix", "minio"),
-            ("file:///var/data/archive", "file"),
-            ("/var/data/archive", "file"),
+    fn a_destination_is_read_by_its_scheme() {
+        for (destination, label, bucket, path) in [
+            ("s3://bucket/a/b", "s3", "bucket", "a/b"),
+            ("s3://bucket", "s3", "bucket", ""),
+            ("gs://bucket/prefix", "gcs", "bucket", "prefix"),
+            ("gcs://bucket/prefix", "gcs", "bucket", "prefix"),
+            ("az://container/prefix", "azure", "container", "prefix"),
+            ("azure://container/prefix", "azure", "container", "prefix"),
+            ("minio://bucket/prefix", "minio", "bucket", "prefix"),
+            ("file:///var/data/archive", "file", "", "/var/data/archive"),
+            ("/var/data/archive", "file", "", "/var/data/archive"),
         ] {
+            let read = Destination::parse(destination).expect(destination);
+            assert_eq!((read.bucket, read.path), (bucket, path), "{destination}");
             let config = ArchiveConfig {
                 destination: destination.to_string(),
-                minio: Some(minio.clone()),
                 ..ArchiveConfig::default()
             };
             assert_eq!(config.backend_name(), label, "{destination}");
+        }
+        for destination in ["ftp://host/path", "S3://bucket", "://bucket"] {
+            assert!(
+                matches!(Destination::parse(destination), Err(Error::Config(_))),
+                "{destination}"
+            );
         }
     }
 }

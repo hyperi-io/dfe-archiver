@@ -7,7 +7,9 @@
 // Copyright:    (c) 2026 HYPERI PTY LIMITED
 
 use async_trait::async_trait;
-use dfe_archiver_core::config::{ArchiveConfig, AzureConfig, GcsConfig, MinioConfig, S3Config};
+use dfe_archiver_core::config::{
+    ArchiveConfig, AzureConfig, Destination, GcsConfig, MinioConfig, S3Config, Store,
+};
 use dfe_archiver_core::storage::{Closed, PendingUpload, RecoveredFile, StorageBackend, confine};
 use dfe_archiver_core::{Error, Result};
 use futures::{StreamExt, TryStreamExt};
@@ -1926,97 +1928,45 @@ impl BackendFactory {
     ///
     /// Returns an error when the destination scheme is unsupported or its client cannot be built.
     pub fn new(config: &ArchiveConfig, staging: &Staging) -> Result<Self> {
-        let dest = &config.destination;
+        let Destination {
+            store,
+            bucket,
+            path,
+        } = Destination::parse(&config.destination)?;
         let chunk_size = if config.multipart_chunk_size > 0 {
             config.multipart_chunk_size
         } else {
             DEFAULT_MULTIPART_CHUNK_SIZE
         };
+        let transport = StoreTransport::from(config);
+        let prefix = path.to_string();
 
-        if dest.starts_with("file://") {
-            let path = dest.strip_prefix("file://").unwrap_or(dest);
-            Ok(Self::File(PathBuf::from(path)))
-        } else if dest.starts_with("s3://") {
-            let rest = dest.strip_prefix("s3://").unwrap_or("");
-            let (bucket, prefix) = parse_bucket_prefix(rest);
-
-            let mut s3_config = config.s3.clone().unwrap_or_default();
-            fill_bucket(&mut s3_config.bucket, bucket);
-
-            Ok(Self::Store(ObjectStoreBackend::new_s3(
-                &s3_config,
-                &StoreTransport::from(config),
-                prefix.to_string(),
-                chunk_size,
-                staging,
-            )?))
-        } else if dest.starts_with("minio://") {
-            let rest = dest.strip_prefix("minio://").unwrap_or("");
-            let (bucket, prefix) = parse_bucket_prefix(rest);
-
-            let mut minio_config = config.minio.clone().ok_or_else(|| {
-                Error::Config("minio:// destination requires minio config section".to_string())
-            })?;
-
-            fill_bucket(&mut minio_config.bucket, bucket);
-
-            Ok(Self::Store(ObjectStoreBackend::new_minio(
-                &minio_config,
-                &StoreTransport::from(config),
-                prefix.to_string(),
-                chunk_size,
-                staging,
-            )?))
-        } else if dest.starts_with("gs://") || dest.starts_with("gcs://") {
-            // Both spellings, because `ArchiveConfig::backend_name()` labels either
-            // as "gcs" and a destination must mean the same thing to both.
-            let rest = dest
-                .strip_prefix("gs://")
-                .or_else(|| dest.strip_prefix("gcs://"))
-                .unwrap_or("");
-            let (bucket, prefix) = parse_bucket_prefix(rest);
-
-            let mut gcs_config = config.gcs.clone().unwrap_or_default();
-            fill_bucket(&mut gcs_config.bucket, bucket);
-
-            Ok(Self::Store(ObjectStoreBackend::new_gcs(
-                &gcs_config,
-                &StoreTransport::from(config),
-                prefix.to_string(),
-                chunk_size,
-                staging,
-            )?))
-        } else if dest.starts_with("az://") || dest.starts_with("azure://") {
-            let rest = if let Some(r) = dest.strip_prefix("az://") {
-                r
-            } else {
-                dest.strip_prefix("azure://").unwrap_or("")
-            };
-            let (container, prefix) = parse_bucket_prefix(rest);
-
-            let mut azure_config = config.azure.clone().unwrap_or_default();
-            fill_bucket(&mut azure_config.container, container);
-
-            Ok(Self::Store(ObjectStoreBackend::new_azure(
-                &azure_config,
-                &StoreTransport::from(config),
-                prefix.to_string(),
-                chunk_size,
-                staging,
-            )?))
-        } else if dest.contains("://") {
-            // URL-shaped but not a scheme this implements. The local-path branch
-            // below would create a directory named after the URL and archive into
-            // it, so a typo in `archive.destination` writes to ephemeral pod disk
-            // instead of the bucket with nothing downstream able to tell.
-            Err(Error::Config(format!(
-                "unsupported archive.destination scheme in '{dest}' \
-                 (supported: file://, s3://, minio://, gs://, gcs://, az://, azure://, \
-                 or a bare local path)"
-            )))
-        } else {
-            Ok(Self::File(PathBuf::from(dest)))
-        }
+        let backend = match store {
+            Store::File => return Ok(Self::File(PathBuf::from(path))),
+            Store::S3 => {
+                let mut s3 = config.s3.clone().unwrap_or_default();
+                fill_bucket(&mut s3.bucket, bucket);
+                ObjectStoreBackend::new_s3(&s3, &transport, prefix, chunk_size, staging)
+            }
+            Store::Minio => {
+                let mut minio = config.minio.clone().ok_or_else(|| {
+                    Error::Config("minio:// destination requires minio config section".to_string())
+                })?;
+                fill_bucket(&mut minio.bucket, bucket);
+                ObjectStoreBackend::new_minio(&minio, &transport, prefix, chunk_size, staging)
+            }
+            Store::Gcs => {
+                let mut gcs = config.gcs.clone().unwrap_or_default();
+                fill_bucket(&mut gcs.bucket, bucket);
+                ObjectStoreBackend::new_gcs(&gcs, &transport, prefix, chunk_size, staging)
+            }
+            Store::Azure => {
+                let mut azure = config.azure.clone().unwrap_or_default();
+                fill_bucket(&mut azure.container, bucket);
+                ObjectStoreBackend::new_azure(&azure, &transport, prefix, chunk_size, staging)
+            }
+        }?;
+        Ok(Self::Store(backend))
     }
 
     /// A backend of its own for one writer.
@@ -2037,14 +1987,6 @@ impl BackendFactory {
 fn fill_bucket(configured: &mut String, from_url: &str) {
     if configured.is_empty() {
         *configured = from_url.to_string();
-    }
-}
-
-/// Parse bucket and prefix from URL path
-fn parse_bucket_prefix(path: &str) -> (&str, &str) {
-    match path.find('/') {
-        Some(idx) => (&path[..idx], &path[idx + 1..]),
-        None => (path, ""),
     }
 }
 
@@ -2204,17 +2146,6 @@ mod tests {
             .await
             .expect("list big cap");
         assert_eq!(big_cap.len(), 10, "limit > available returns all");
-    }
-
-    #[tokio::test]
-    async fn test_parse_bucket_prefix() {
-        assert_eq!(parse_bucket_prefix("bucket"), ("bucket", ""));
-        assert_eq!(parse_bucket_prefix("bucket/prefix"), ("bucket", "prefix"));
-        assert_eq!(
-            parse_bucket_prefix("bucket/path/to/prefix"),
-            ("bucket", "path/to/prefix")
-        );
-        assert_eq!(parse_bucket_prefix(""), ("", ""));
     }
 
     #[test]
@@ -3380,31 +3311,6 @@ mod tests {
         };
         let result = create_backend(&config, &staging);
         assert!(result.is_err(), "minio:// without config should fail");
-    }
-
-    /// `ArchiveConfig::backend_name()` accepts `gcs://` as a GCS destination and
-    /// labels every sink metric `backend="gcs"`, so `create_backend` has to
-    /// agree. Matching only `gs://` sends `gcs://bucket/prefix` to the catch-all
-    /// and archives into a local directory of that name -- data bound for a
-    /// cloud bucket on ephemeral pod disk, with the metrics claiming GCS.
-    #[test]
-    fn test_create_backend_agrees_with_backend_name_on_gcs_alias() {
-        let config = ArchiveConfig {
-            destination: "gcs://some-bucket/prefix".to_string(),
-            ..Default::default()
-        };
-        assert_eq!(config.backend_name(), "gcs", "backend_name claims gcs");
-
-        let (_dir, staging) = staging();
-        match create_backend(&config, &staging) {
-            // No GCS credentials here, so a client build error is acceptable.
-            Err(_) => {}
-            Ok(backend) => assert_eq!(
-                backend.name(),
-                "gcs",
-                "gcs:// must not be silently downgraded to a local directory"
-            ),
-        }
     }
 
     /// An SDK told by the environment to skip certificate checks is refused in

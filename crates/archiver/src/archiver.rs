@@ -36,7 +36,7 @@ use dfe_archiver_core::archive::{
 };
 use dfe_archiver_core::buffer::{StagedBatch, TieredBufferManager};
 use dfe_archiver_core::compression::{Compression, decompress_block};
-use dfe_archiver_core::config::{ArchiveConfig, HELD_OFFSET_BYTES};
+use dfe_archiver_core::config::{ArchiveConfig, Destination, HELD_OFFSET_BYTES, Store};
 use dfe_archiver_core::routing::Router;
 use dfe_archiver_core::storage::{PendingUpload, RecoveredFile, probe_sink};
 use dfe_archiver_core::types::{KafkaMessage, OffsetSet};
@@ -932,14 +932,10 @@ fn record_dead_letters(batch: &StagedBatch, reason: &str) -> Vec<DlqEntry> {
 
 /// What a completed archive file proves: a completion the object store
 /// answered, or a file written on this node.
-///
-/// Decided by the destination scheme, as `BackendFactory::new` decides the backend.
 fn sink_confirmation(archive: &ArchiveConfig) -> SinkConfirmation {
-    let destination = archive.destination.as_str();
-    if destination.starts_with("file://") || !destination.contains("://") {
-        SinkConfirmation::Local
-    } else {
-        SinkConfirmation::Remote
+    match Destination::parse(&archive.destination) {
+        Ok(destination) if destination.store == Store::File => SinkConfirmation::Local,
+        _ => SinkConfirmation::Remote,
     }
 }
 
