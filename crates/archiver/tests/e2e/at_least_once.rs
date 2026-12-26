@@ -762,7 +762,8 @@ async fn a_refused_batch_drops_only_the_record_no_dlq_can_hold() {
 
     let spool = tempfile::TempDir::new().expect("spool");
     let mut config = kafka_to(&kafka, &store, spool.path(), "events");
-    // Past the 1024-byte object key limit, so every file's key is refused.
+    // Past the 1024-byte object key limit, so every file's key is refused, and
+    // with no room for a topic folder every record routes to `default`.
     config.archive.path_template = format!("{}/{{year}}", "k".repeat(1100));
     // Long enough that the small records wait for the oversize one, which
     // flushes the buffer as one batch.
@@ -801,7 +802,7 @@ async fn a_refused_batch_drops_only_the_record_no_dlq_can_hold() {
         "only the record too large on its own is dropped"
     );
     assert_eq!(counter(&manager, "messages_dlq_total"), 20);
-    assert_dead_letters_are(&kafka.read_all("dlq"), &kafka.name("events"), 0..20);
+    assert_dead_letters_are(&kafka.read_all("dlq"), "default", 0..20);
     assert!(
         store.keys(BUCKET).await.is_empty(),
         "nothing reached the store"
@@ -833,7 +834,8 @@ async fn a_dead_letter_the_broker_refuses_for_its_size_is_dropped() {
 
     let spool = tempfile::TempDir::new().expect("spool");
     let mut config = kafka_to(&kafka, &store, spool.path(), "events");
-    // Past the 1024-byte object key limit, so every file's key is refused.
+    // Past the 1024-byte object key limit, so every file's key is refused, and
+    // with no room for a topic folder every record routes to `default`.
     config.archive.path_template = format!("{}/{{year}}", "k".repeat(1100));
     // Long enough that the small records wait for the large one, which flushes
     // the buffer as one batch.
@@ -862,7 +864,7 @@ async fn a_dead_letter_the_broker_refuses_for_its_size_is_dropped() {
     assert_eq!(dropped(&manager, "dlq_too_large"), 1);
     assert_eq!(counter(&manager, "messages_dropped_total"), 1);
     assert_eq!(counter(&manager, "messages_dlq_total"), 20);
-    assert_dead_letters_are(&kafka.read_all("dlq"), &kafka.name("events"), 0..20);
+    assert_dead_letters_are(&kafka.read_all("dlq"), "default", 0..20);
 }
 
 /// A local write that fails in a way that can clear holds its batch and
