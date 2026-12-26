@@ -23,6 +23,9 @@ const SEGMENT_ESCAPE: u8 = b'=';
 /// no record is lost to the name it asked for.
 pub const MAX_SEGMENT_BYTES: usize = 255;
 
+/// The field naming the org a record belongs to, stamped ahead of the archiver.
+const ORG_FIELD: &str = "_org_id";
+
 /// Upper-case hex digits, indexed by nibble.
 const HEX_DIGITS: &[u8; 16] = b"0123456789ABCDEF";
 
@@ -118,8 +121,11 @@ pub struct Router {
     paths: Paths,
     /// The most bytes a destination may take.
     max_destination: usize,
-    /// What a field takes at `default_segment`, with the `/` before it.
+    /// What a field takes at `default_segment`, with the `/` before it, as an
+    /// object store writes it.
     default_bytes: usize,
+    /// Where [`ORG_FIELD`] sits, when the values ahead of it could take its room.
+    org_index: Option<usize>,
 }
 
 impl Router {
@@ -140,6 +146,7 @@ impl Router {
             paths,
             max_destination: usize::MAX,
             default_bytes,
+            org_index: None,
         }
     }
 
@@ -148,16 +155,42 @@ impl Router {
     #[must_use]
     pub fn with_max_destination(mut self, bytes: usize) -> Self {
         self.max_destination = bytes;
+        self.org_index = self.org_needing_room();
         self
     }
 
     /// The longest segment that may follow `used` bytes of a destination and
-    /// leave each of the `fields_after` it room for `default_segment`.
-    fn segment_limit(&self, used: usize, fields_after: usize) -> usize {
+    /// leave `kept` bytes for the fields after it.
+    fn segment_limit(&self, used: usize, kept: usize) -> usize {
         self.max_destination
             .saturating_sub(used)
-            .saturating_sub(fields_after * self.default_bytes)
+            .saturating_sub(kept)
             .min(MAX_SEGMENT_BYTES)
+    }
+
+    /// Where [`ORG_FIELD`] sits among the fields, or `None` where the topic and
+    /// the fields ahead of it can't take its room.
+    fn org_needing_room(&self) -> Option<usize> {
+        let fields = self.expression_fields();
+        let longest = (MAX_SEGMENT_BYTES + 1).max(self.default_bytes);
+        if (fields.len() + 1).saturating_mul(longest) <= self.max_destination {
+            return None;
+        }
+        fields.iter().position(|field| field == ORG_FIELD)
+    }
+
+    /// The bytes past `default_segment` to keep for the record's own org.
+    ///
+    /// The other values are the sender's. A long one that took the org's room
+    /// would put the record in the default org's folder.
+    fn org_bytes(&self, value: Option<&str>) -> usize {
+        let others = self.expression_fields().len().saturating_sub(1);
+        // An org there is no room for with every other field at the default keeps nothing.
+        let limit = self.segment_limit(0, others * self.default_bytes);
+        value
+            .filter(|value| !value.trim().is_empty())
+            .and_then(|value| segment_within(value, limit))
+            .map_or(0, |org| (org.len() + 1).saturating_sub(self.default_bytes))
     }
 
     /// The expression fields this router resolves, in the order
@@ -199,18 +232,15 @@ impl Router {
         )
     }
 
-    /// The folder the record's topic names ahead of `fields_after` fields, or
-    /// `None` for a record with no topic or one too long to name a folder.
-    fn topic_folder<'a>(
-        &self,
-        message: &'a KafkaMessage,
-        fields_after: usize,
-    ) -> Option<Cow<'a, str>> {
+    /// The folder the record's topic names, leaving `kept` bytes for the fields
+    /// after it, or `None` for a record with no topic or one too long to name a
+    /// folder.
+    fn topic_folder<'a>(&self, message: &'a KafkaMessage, kept: usize) -> Option<Cow<'a, str>> {
         let topic: &'a str = &message.token().topic;
         if topic.is_empty() {
             return None;
         }
-        segment_within(topic, self.segment_limit(0, fields_after))
+        segment_within(topic, self.segment_limit(0, kept))
     }
 
     /// Route by JSON field expressions
@@ -225,24 +255,40 @@ impl Router {
         let fields = self.expression_fields();
         // A path of up to 24 bytes takes no allocation.
         let mut destination = CompactString::default();
-        // A record pushed with no routing key, or an over-long one, has no topic folder.
-        if let Some(folder) = self.topic_folder(message, fields.len()) {
-            destination.push_str(&folder);
-        }
         let mut fallback_fields = Vec::new();
 
         self.paths.read(&message.payload, |values| {
+            let mut org_bytes = 0;
+            if let Some(slot) = self.org_index.and_then(|index| values.get(index)) {
+                org_bytes = self.org_bytes(segment_text(slot)?.as_deref());
+            }
+            let mut kept = fields.len() * self.default_bytes + org_bytes;
+            // The destination's length as an object store writes it.
+            let mut used = 0;
+            // A record pushed with no routing key, or an over-long one, has no topic folder.
+            if let Some(folder) = self.topic_folder(message, kept) {
+                used = folder.len();
+                destination.push_str(&folder);
+            }
             for ((index, field), slot) in fields.iter().enumerate().zip(values.iter()) {
                 if !destination.is_empty() {
                     destination.push('/');
+                    used += 1;
                 }
-                let limit = self.segment_limit(destination.len(), fields.len() - index - 1);
+                kept -= self.default_bytes;
+                if self.org_index == Some(index) {
+                    kept -= org_bytes;
+                }
+                let limit = self.segment_limit(used, kept);
                 let value = segment_text(slot)?;
                 // Record-carried, so attacker-controlled: one encoded segment.
                 let segment = value
                     .as_deref()
                     .filter(|value| !value.trim().is_empty())
                     .and_then(|value| segment_within(value, limit));
+                used += segment
+                    .as_ref()
+                    .map_or(self.default_bytes - 1, |segment| segment.len());
                 let resolved = segment.unwrap_or_else(|| {
                     fallback_fields.push(index);
                     Cow::Borrowed(self.config.default_segment.as_str())
@@ -299,6 +345,7 @@ fn segment_text(slot: Slot<'_>) -> Result<Option<Cow<'_, str>>> {
 #[allow(clippy::expect_used)]
 mod tests {
     use super::*;
+    use crate::config::Config;
 
     fn make_message(topic: &str, payload: &str) -> KafkaMessage {
         KafkaMessage::for_test(payload.as_bytes().to_vec(), topic, 0, 0)
@@ -829,6 +876,101 @@ mod tests {
             by_topic.with_max_destination(11).topic_destination(&topic),
             "default"
         );
+    }
+
+    /// However long the values ahead of it, a record's org keeps its folder and
+    /// the last of them to fit gives way.
+    #[test]
+    fn a_long_value_ahead_of_the_org_never_takes_its_folder() {
+        const ORG: &str = "7b1f6c1e-9a53-4a0e-8d53-0c2f4f1f7a10";
+        let long = "v".repeat(MAX_SEGMENT_BYTES);
+        for (prefix, ahead) in [
+            (0, 1),
+            (0, 3),
+            (0, 4),
+            (200, 2),
+            (200, 3),
+            (450, 1),
+            (450, 2),
+        ] {
+            let mut config = Config::default();
+            config.archive.destination = format!("s3://bucket/{}", "p".repeat(prefix));
+            let limit = config.max_destination_bytes();
+            let names: Vec<String> = (0..ahead).map(|index| format!("f{index}")).collect();
+            let router = Router::new(RoutingConfig {
+                mode: "expression".to_string(),
+                expression_fields: Some([names.clone(), vec![ORG_FIELD.to_string()]].concat()),
+                default_segment: "default".to_string(),
+            })
+            .with_max_destination(limit);
+            for (topic, last) in ["events", long.as_str()]
+                .into_iter()
+                .flat_map(|topic| (1..=MAX_SEGMENT_BYTES).map(move |last| (topic, last)))
+            {
+                let label = format!("prefix {prefix}, {ahead} ahead, the last {last} bytes");
+                let mut record = serde_json::Map::new();
+                for (index, name) in names.iter().enumerate() {
+                    let bytes = if index + 1 == ahead { last } else { long.len() };
+                    record.insert(name.clone(), long[..bytes].into());
+                }
+                record.insert(ORG_FIELD.to_string(), ORG.into());
+                let payload = serde_json::Value::Object(record).to_string();
+
+                let outcome = router.route(&make_message(topic, &payload)).expect("route");
+                assert_eq!(outcome.destination.rsplit('/').next(), Some(ORG), "{label}");
+                assert!(!outcome.fallback_fields.contains(&ahead), "{label}");
+                assert!(outcome.destination.len() <= limit, "{label}");
+            }
+        }
+    }
+
+    /// An org too long for the layout keeps no room from the values ahead of it.
+    #[test]
+    fn an_org_that_can_never_fit_leaves_the_others_their_folders() {
+        let router = Router::new(RoutingConfig {
+            mode: "expression".to_string(),
+            expression_fields: Some(vec!["a".to_string(), ORG_FIELD.to_string()]),
+            default_segment: "none".to_string(),
+        })
+        .with_max_destination(20);
+        for (org, expected, fallbacks) in [
+            // One byte short of the topic, the value and the org.
+            ("acme-corp", "abcd/acme-corp", vec![]),
+            ("acme-corporation-pty-ltd", "events/abcd/none", vec![1]),
+            (" ", "events/abcd/none", vec![1]),
+        ] {
+            let payload = format!(r#"{{"a":"abcd","{ORG_FIELD}":"{org}"}}"#);
+            let outcome = router
+                .route(&make_message("events", &payload))
+                .expect("route");
+            assert_eq!(outcome.destination.as_str(), expected, "{org}");
+            assert_eq!(outcome.fallback_fields, fallbacks, "{org}");
+        }
+    }
+
+    /// An object store writes each byte of a non-ASCII `default_segment` as three.
+    #[test]
+    fn a_default_segment_counts_as_an_object_store_writes_it() {
+        let router = |limit| {
+            Router::new(RoutingConfig {
+                mode: "expression".to_string(),
+                expression_fields: Some(vec!["a".to_string(), "b".to_string()]),
+                default_segment: "\u{e9}".to_string(),
+            })
+            .with_max_destination(limit)
+        };
+        let payload = format!(r#"{{"b":"{}"}}"#, "b".repeat(20));
+        for limit in 13..=40 {
+            let outcome = router(limit)
+                .route(&make_message("events", &payload))
+                .expect("route");
+            assert!(encoded_len(&outcome.destination) <= limit, "limit {limit}");
+            assert_eq!(
+                outcome.fallback_fields,
+                if limit < 34 { vec![0, 1] } else { vec![0] },
+                "limit {limit}"
+            );
+        }
     }
 
     /// The estimate covers what the encoder and an object store write.

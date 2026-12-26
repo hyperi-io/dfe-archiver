@@ -30,7 +30,7 @@ Each combination of values gets a file of its own, so pick fields with few disti
 
 On `grpc` the topic is the push's routing key, and dfe-receiver sends none, so there is no topic folder. With the default fields `{"_source": "cisco_ios.log", "_org_id": "acme"}` lands under `cisco_ios.log/acme`. Under `mode: topic` a record with no key lands under `routing.default_segment`.
 
-A number keeps its text as written, so `1.50` stays `1.50`. A field the record lacks, or holds as null, blank, an object or an array, takes `routing.default_segment`, which is `default`, the id dfe-receiver gives the default org. So does a value past 255 bytes once encoded, or one that would take the whole key past the 1,024 bytes a store accepts. Each is counted in `routing_fallback_total{field}` and warned at most once a minute.
+A number keeps its text as written, so `1.50` stays `1.50`. A field the record lacks, or holds as null, blank, an object or an array, takes `routing.default_segment`, which is `default`, the id dfe-receiver gives the default org. So does a value past 255 bytes once encoded, or one that would take the whole key past the 1,024 bytes a store accepts. `_org_id`'s room is kept from the values ahead of it. Each is counted in `routing_fallback_total{field}` and warned at most once a minute.
 
 A record that is not a JSON object, or is malformed before its last routing field, goes under its topic, or `routing.default_segment` when it has none, counted in `routing_errors_total`. A topic too long by the same limits counts as none.
 
