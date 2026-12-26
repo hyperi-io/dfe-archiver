@@ -679,14 +679,14 @@ pub struct Archiver {
     /// Closes of LRU-evicted writers, each returning what its file settled.
     /// Collected every cycle and awaited at drain, so an evicted file's
     /// offsets are released once it completes and never before.
-    evictions: parking_lot::Mutex<JoinSet<Settled>>,
+    evictions: SettledTasks,
     /// Local disk where object-store files wait for their upload.
     staging: Staging,
     /// The destination's backends, every writer's on the one store client.
     backends: BackendFactory,
     /// Uploads of staged files, each returning what its file settled.
     /// Collected every cycle and waited on, with a limit, at drain.
-    uploads: parking_lot::Mutex<JoinSet<Settled>>,
+    uploads: SettledTasks,
     /// What every upload task shares, its slots bounding the uploads running
     /// at once and with them upload memory.
     uploader: Arc<Uploader>,
@@ -978,10 +978,60 @@ fn spawn_dlq(config: &Config) -> Result<Dlq> {
     Ok(dlq)
 }
 
-/// What an ended upload task settled.
+/// Background tasks that each return what a file settled.
+#[derive(Default)]
+struct SettledTasks(parking_lot::Mutex<JoinSet<Settled>>);
+
+impl SettledTasks {
+    fn spawn(&self, task: impl Future<Output = Settled> + Send + 'static) {
+        self.0.lock().spawn(task);
+    }
+
+    /// What the tasks that ended settled, without waiting on the others.
+    fn collect(&self) -> Settled {
+        let mut settled = Settled::default();
+        let mut tasks = self.0.lock();
+        while let Some(joined) = tasks.try_join_next() {
+            settled.absorb(settled_by(joined));
+        }
+        settled
+    }
+
+    /// Wait for the next task to end, and return what it settled. With none
+    /// running this waits for ever, and the loop spawns between waits.
+    async fn next(&self) -> Settled {
+        std::future::poll_fn(|cx| match self.0.lock().poll_join_next(cx) {
+            Poll::Ready(Some(joined)) => Poll::Ready(settled_by(joined)),
+            Poll::Ready(None) | Poll::Pending => Poll::Pending,
+        })
+        .await
+    }
+
+    /// Wait for every task, up to `limit` when there is one, and return what
+    /// they settled and how many were still running and are stopped.
+    async fn wait(&self, limit: Option<Duration>) -> (Settled, usize) {
+        let mut running = std::mem::take(&mut *self.0.lock());
+        let mut settled = Settled::default();
+        let ended = async {
+            while let Some(joined) = running.join_next().await {
+                settled.absorb(settled_by(joined));
+            }
+        };
+        match limit {
+            Some(limit) => {
+                let _ = tokio::time::timeout(limit, ended).await;
+            }
+            None => ended.await,
+        }
+        // Dropping the set stops what it still runs.
+        (settled, running.len())
+    }
+}
+
+/// What an ended task settled.
 fn settled_by(joined: std::result::Result<Settled, JoinError>) -> Settled {
     joined.unwrap_or_else(|e| {
-        error!(error = %e, "An upload task did not finish; its records are read again after a restart");
+        error!(error = %e, "A task closing or uploading a file did not finish; its records are read again after a restart");
         Settled::default()
     })
 }
@@ -1215,10 +1265,10 @@ impl Archiver {
             buffer,
             metrics,
             writers,
-            evictions: parking_lot::Mutex::new(JoinSet::new()),
+            evictions: SettledTasks::default(),
             staging,
             backends,
-            uploads: parking_lot::Mutex::new(JoinSet::new()),
+            uploads: SettledTasks::default(),
             uploader,
             held_records,
             held_refreshed: parking_lot::Mutex::new(Instant::now()),
@@ -1349,14 +1399,14 @@ impl Archiver {
                     // Runs after the aged batches so an active destination rolls
                     // through the write path, leaving only idle files here.
                     let mut settled = self.close_aged_writers(Busy::Wait).await;
-                    settled.absorb(self.collect_evictions());
-                    settled.absorb(self.collect_uploads());
+                    settled.absorb(self.evictions.collect());
+                    settled.absorb(self.uploads.collect());
                     self.release_settled(settled).await;
                     self.staging.retry_removals().await;
                 }
 
-                mut settled = self.next_upload(), if spooled => {
-                    settled.absorb(self.collect_uploads());
+                mut settled = self.uploads.next(), if spooled => {
+                    settled.absorb(self.uploads.collect());
                     self.release_settled(settled).await;
                 }
 
@@ -1418,7 +1468,7 @@ impl Archiver {
             "Completing every open file"
         );
         self.write_staged(batches).await;
-        let mut settled = self.await_evictions().await;
+        let (mut settled, _) = self.evictions.wait(None).await;
         settled.absorb(self.close_all_writers().await);
         settled
     }
@@ -1453,8 +1503,8 @@ impl Archiver {
 
         // Phase 3: release the offsets of durable files -- the at-least-once
         // release point.
-        let mut settled = self.collect_evictions();
-        settled.absorb(self.collect_uploads());
+        let mut settled = self.evictions.collect();
+        settled.absorb(self.uploads.collect());
         self.release_settled(settled).await;
 
         self.metrics.set_last_batch_timestamp();
@@ -1763,57 +1813,13 @@ impl Archiver {
         if files.is_empty() {
             return settled;
         }
-        let mut uploads = self.uploads.lock();
         for file in files {
             let in_flight = UploadInFlight::new(&self.metrics, self.staging.bytes());
             let uploader = Arc::clone(&self.uploader);
-            uploads.spawn(async move {
+            self.uploads.spawn(async move {
                 let _in_flight = in_flight;
                 upload_until_settled(file, uploader).await
             });
-        }
-        settled
-    }
-
-    /// What the uploads that finished settled, without waiting on the ones
-    /// still running.
-    fn collect_uploads(&self) -> Settled {
-        let mut settled = Settled::default();
-        let mut uploads = self.uploads.lock();
-        while let Some(joined) = uploads.try_join_next() {
-            settled.absorb(settled_by(joined));
-        }
-        settled
-    }
-
-    /// Wait for the next upload to end, and return what it settled. With none
-    /// running this waits for ever, and the loop dispatches between waits.
-    async fn next_upload(&self) -> Settled {
-        std::future::poll_fn(|cx| match self.uploads.lock().poll_join_next(cx) {
-            Poll::Ready(Some(joined)) => Poll::Ready(settled_by(joined)),
-            Poll::Ready(None) | Poll::Pending => Poll::Pending,
-        })
-        .await
-    }
-
-    /// Wait up to `limit` for the uploads still running, and return what they
-    /// settled. The ones still running then are stopped, and their records are
-    /// read again after the restart.
-    async fn await_uploads(&self, limit: Duration) -> Settled {
-        let mut running = std::mem::take(&mut *self.uploads.lock());
-        let mut settled = Settled::default();
-        let waited = tokio::time::timeout(limit, async {
-            while let Some(joined) = running.join_next().await {
-                settled.absorb(settled_by(joined));
-            }
-        })
-        .await;
-        if waited.is_err() {
-            warn!(
-                uploads = running.len(),
-                "Uploads still running at shutdown are stopped; their records are read again after the restart"
-            );
-            running.abort_all();
         }
         settled
     }
@@ -1934,8 +1940,8 @@ impl Archiver {
     async fn release_finished(&self, rolled: Settled) {
         let mut settled = rolled;
         settled.absorb(self.close_aged_writers(Busy::Skip).await);
-        settled.absorb(self.collect_evictions());
-        settled.absorb(self.collect_uploads());
+        settled.absorb(self.evictions.collect());
+        settled.absorb(self.uploads.collect());
         self.release_settled(settled).await;
         self.refresh_stale_gauges();
     }
@@ -2159,12 +2165,9 @@ impl Archiver {
     }
 
     /// Close an LRU-evicted writer in the background, holding its `slot`
-    /// until the close finishes. The task returns what the file settled, which
-    /// [`collect_evictions`](Self::collect_evictions) and
-    /// [`await_evictions`](Self::await_evictions) release. The writer's own
-    /// Mutex is held during close, and a write to the same destination
-    /// meanwhile goes to a fresh writer, whose file names never collide with
-    /// this one's.
+    /// until the close finishes. The writer's own Mutex is held during close,
+    /// and a write to the same destination meanwhile goes to a fresh writer,
+    /// whose file names never collide with this one's.
     fn spawn_evicted_writer_close(
         &self,
         destination: String,
@@ -2174,7 +2177,7 @@ impl Archiver {
         let metrics = Arc::clone(&self.metrics);
         debug!(destination = %destination, "Evicting LRU archive writer");
         metrics.record_writer_eviction();
-        self.evictions.lock().spawn(async move {
+        self.evictions.spawn(async move {
             let mut writer = writer_arc.lock().await;
             let closed = writer.close().await;
             let settled = settle_close(&metrics, &destination, &mut writer, "evicted", closed);
@@ -2182,38 +2185,6 @@ impl Archiver {
             drop(slot);
             settled
         });
-    }
-
-    /// What the evicted writers that finished closing settled, without
-    /// waiting on the ones still closing.
-    fn collect_evictions(&self) -> Settled {
-        let mut settled = Settled::default();
-        let mut closing = self.evictions.lock();
-        while let Some(joined) = closing.try_join_next() {
-            match joined {
-                Ok(closed) => settled.absorb(closed),
-                Err(e) => {
-                    error!(error = %e, "An evicted writer's close did not finish; its offsets stay held until a restart");
-                }
-            }
-        }
-        settled
-    }
-
-    /// Wait for every evicted writer still closing, and return what they
-    /// settled.
-    async fn await_evictions(&self) -> Settled {
-        let mut closing = std::mem::take(&mut *self.evictions.lock());
-        let mut settled = Settled::default();
-        while let Some(joined) = closing.join_next().await {
-            match joined {
-                Ok(closed) => settled.absorb(closed),
-                Err(e) => {
-                    error!(error = %e, "An evicted writer's close did not finish; its offsets stay held until a restart");
-                }
-            }
-        }
-        settled
     }
 
     /// Create a new archive writer for a destination.
@@ -2269,7 +2240,13 @@ impl Archiver {
         info!(received, "Draining buffers");
         let settled = self.complete_files().await;
         self.release_settled(settled).await;
-        let uploaded = self.await_uploads(DRAIN_UPLOAD_LIMIT).await;
+        let (uploaded, stopped) = self.uploads.wait(Some(DRAIN_UPLOAD_LIMIT)).await;
+        if stopped > 0 {
+            warn!(
+                uploads = stopped,
+                "Uploads still running at shutdown are stopped; their records are read again after the restart"
+            );
+        }
         self.release_settled(uploaded).await;
         self.transport.finish(DRAIN_SPOOL_LIMIT).await;
 
@@ -3695,7 +3672,7 @@ mod tests {
         let dir = tempfile::TempDir::new().expect("temp dir");
         let archiver = unconnected(dir.path(), TRANSPORT_KAFKA, 2, &metrics).await;
         std::fs::write(dir.path().join("archive"), b"").expect("block the archive directory");
-        archiver.uploads.lock().spawn(async {
+        archiver.uploads.spawn(async {
             super::Settled {
                 delivered_records: 3,
                 ..super::Settled::default()
