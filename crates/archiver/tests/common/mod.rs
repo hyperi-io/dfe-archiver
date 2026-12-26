@@ -1110,6 +1110,19 @@ pub fn free_low_port(taken: &[u16]) -> u16 {
 const S3_STORE_USER: &str = "test";
 const S3_STORE_PASSWORD: &str = "test";
 
+/// The archiver's `minio` section for `bucket` at `endpoint`.
+fn minio_section(endpoint: &str, bucket: String) -> dfe_archiver::config::MinioConfig {
+    dfe_archiver::config::MinioConfig {
+        endpoint: endpoint.to_string(),
+        access_key: S3_STORE_USER.to_string(),
+        secret_key: dfe_archiver::config::sensitive::SensitiveString::from(
+            S3_STORE_PASSWORD.to_string(),
+        ),
+        bucket,
+        use_ssl: false,
+    }
+}
+
 /// This test's view of the run's shared `LocalStack`. The archiver reaches it
 /// through its `minio://` destination, the S3 client for an endpoint of the
 /// operator's choosing. Every method takes a bucket by its short name and uses
@@ -1130,15 +1143,7 @@ impl S3StoreFixture {
     /// The archiver's `minio` section for `bucket` on this store.
     #[must_use]
     pub fn config(&self, bucket: &str) -> dfe_archiver::config::MinioConfig {
-        dfe_archiver::config::MinioConfig {
-            endpoint: self.endpoint.clone(),
-            access_key: S3_STORE_USER.to_string(),
-            secret_key: dfe_archiver::config::sensitive::SensitiveString::from(
-                S3_STORE_PASSWORD.to_string(),
-            ),
-            bucket: self.name(bucket),
-            use_ssl: false,
-        }
+        minio_section(&self.endpoint, self.name(bucket))
     }
 
     /// A signed S3 client, for the bucket, listing and read calls
@@ -1280,21 +1285,97 @@ impl RefusingProxy {
     /// The archiver's `minio` section for `bucket`, through this proxy.
     #[must_use]
     pub fn config(&self, bucket: &str) -> dfe_archiver::config::MinioConfig {
-        dfe_archiver::config::MinioConfig {
-            endpoint: self.endpoint.clone(),
-            access_key: S3_STORE_USER.to_string(),
-            secret_key: dfe_archiver::config::sensitive::SensitiveString::from(
-                S3_STORE_PASSWORD.to_string(),
-            ),
-            bucket: scoped(bucket, &self.test),
-            use_ssl: false,
-        }
+        minio_section(&self.endpoint, scoped(bucket, &self.test))
     }
 }
 
 impl Drop for RefusingProxy {
     fn drop(&mut self) {
         self.task.abort();
+    }
+}
+
+/// A store that reads each upload and answers none until it is released. It
+/// stops when this is dropped.
+pub struct HeldStore {
+    endpoint: String,
+    released: tokio::sync::watch::Sender<bool>,
+    stored: std::sync::Arc<parking_lot::Mutex<Vec<u8>>>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl HeldStore {
+    pub async fn start() -> Self {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind the held store");
+        let endpoint = format!("http://{}", listener.local_addr().expect("its address"));
+        let (released, open) = tokio::sync::watch::channel(false);
+        let stored = std::sync::Arc::<parking_lot::Mutex<Vec<u8>>>::default();
+        let task = tokio::spawn({
+            let stored = std::sync::Arc::clone(&stored);
+            async move {
+                // Dropped with the accept loop, which ends every open connection.
+                let mut connections = tokio::task::JoinSet::new();
+                while let Ok((socket, _)) = listener.accept().await {
+                    let stored = std::sync::Arc::clone(&stored);
+                    connections.spawn(store_once_released(socket, open.clone(), stored));
+                }
+            }
+        });
+        Self {
+            endpoint,
+            released,
+            stored,
+            task,
+        }
+    }
+
+    /// The archiver's `minio` section for this store.
+    #[must_use]
+    pub fn config(&self) -> dfe_archiver::config::MinioConfig {
+        minio_section(&self.endpoint, "archive".to_string())
+    }
+
+    /// Answer every upload from now on, the waiting ones included.
+    pub fn release(&self) {
+        self.released.send_replace(true);
+    }
+
+    /// Every line of the uploads answered.
+    #[must_use]
+    pub fn lines(&self) -> Vec<String> {
+        String::from_utf8_lossy(&self.stored.lock())
+            .lines()
+            .map(str::to_string)
+            .collect()
+    }
+}
+
+impl Drop for HeldStore {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+/// Serve one client connection of a [`HeldStore`].
+async fn store_once_released(
+    socket: tokio::net::TcpStream,
+    mut released: tokio::sync::watch::Receiver<bool>,
+    stored: std::sync::Arc<parking_lot::Mutex<Vec<u8>>>,
+) {
+    use tokio::io::AsyncWriteExt;
+
+    let mut conn = tokio::io::BufReader::new(socket);
+    while let Some(request) = read_request(&mut conn).await {
+        if released.wait_for(|released| *released).await.is_err() {
+            return;
+        }
+        stored.lock().extend(request.body);
+        let answer = b"HTTP/1.1 200 OK\r\nETag: \"stored\"\r\nContent-Length: 0\r\n\r\n";
+        if conn.get_mut().write_all(answer).await.is_err() {
+            return;
+        }
     }
 }
 

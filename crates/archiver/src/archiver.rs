@@ -108,6 +108,16 @@ const HELD_RECORDS_MEMORY_SHARE: u64 = 4;
 /// together before the largest flush.
 const HOT_BUFFER_MEMORY_SHARE: u64 = 4;
 
+/// The share of the memory limit waiting uploads may take before intake pauses.
+const WAITING_UPLOADS_MEMORY_SHARE: u64 = 4;
+
+/// The memory one waiting upload is budgeted: its task, its paths and its
+/// block lengths.
+const WAITING_UPLOAD_BYTES: u64 = 4 * 1024;
+
+/// The fewest waiting uploads that pause intake, memory permitting.
+const MIN_WAITING_UPLOAD_CAP: u64 = 2048;
+
 /// How often the held-record count is taken for the inbound brake.
 const HELD_REFRESH: Duration = Duration::from_millis(250);
 
@@ -118,6 +128,25 @@ const GAUGE_REFRESH: Duration = Duration::from_secs(1);
 /// at [`HELD_OFFSET_BYTES`] a record.
 fn held_record_cap(memory_limit_bytes: u64) -> u64 {
     (memory_limit_bytes / HELD_RECORDS_MEMORY_SHARE / HELD_OFFSET_BYTES).max(1)
+}
+
+/// Waiting uploads past which intake pauses: two for each of `max_writers`, so
+/// every file rolling at once never reaches it, within a quarter of
+/// `memory_limit_bytes` at [`WAITING_UPLOAD_BYTES`] each.
+fn waiting_upload_cap(max_writers: usize, memory_limit_bytes: u64) -> u64 {
+    let rolls = u64::try_from(max_writers)
+        .unwrap_or(u64::MAX)
+        .saturating_mul(2);
+    let memory = memory_limit_bytes / WAITING_UPLOADS_MEMORY_SHARE / WAITING_UPLOAD_BYTES;
+    rolls.max(MIN_WAITING_UPLOAD_CAP).min(memory).max(1)
+}
+
+/// The counts that pause intake, each at its cap.
+#[derive(Debug, Clone, Copy)]
+struct IntakeCaps {
+    held_records: u64,
+    staged_bytes: u64,
+    waiting_uploads: u64,
 }
 
 /// The wait before retry `attempt` of an upload (0-based): its doubled step
@@ -183,18 +212,18 @@ fn report_guarantee(
     );
 }
 
-/// Pause intake as held records or staged bytes near their caps. The staged
-/// cap has to stay under the spool volume's size limit, because kubelet evicts
-/// a pod whose `emptyDir` passes it.
+/// Pause intake as held records, staged bytes or waiting uploads near `caps`.
+/// The staged cap has to stay under the spool volume's size limit, because
+/// kubelet evicts a pod whose `emptyDir` passes it.
 ///
-/// Both are HARD sources on the latch that pauses the Kafka partitions, so a
+/// Each is a HARD source on the latch that pauses the Kafka partitions, so a
 /// store outage turns into consumer lag, not memory or disk.
 fn attach_intake_caps(
     governor: Option<&SelfRegulationGovernor>,
-    memory_guard: &MemoryGuard,
+    caps: IntakeCaps,
     held_records: &Arc<AtomicU64>,
+    waiting_uploads: &Arc<AtomicU64>,
     staging: &Staging,
-    staged_bytes_cap: u64,
 ) {
     let Some(governor) = governor else {
         warn!(
@@ -202,21 +231,20 @@ fn attach_intake_caps(
         );
         return;
     };
-    let record_cap = held_record_cap(memory_guard.limit_bytes());
     let pressure = governor.pressure();
-    pressure.attach_source(Arc::new(AckHeldSource::new(
-        Arc::clone(held_records),
-        record_cap,
-    )));
-    pressure.attach_source(Arc::new(AckHeldSource::new(
-        staging.bytes(),
-        staged_bytes_cap,
-    )));
+    for (count, cap) in [
+        (Arc::clone(held_records), caps.held_records),
+        (staging.bytes(), caps.staged_bytes),
+        (Arc::clone(waiting_uploads), caps.waiting_uploads),
+    ] {
+        pressure.attach_source(Arc::new(AckHeldSource::new(count, cap)));
+    }
     info!(
-        held_record_cap = record_cap,
-        staged_byte_cap = staged_bytes_cap,
+        held_record_cap = caps.held_records,
+        staged_byte_cap = caps.staged_bytes,
+        waiting_upload_cap = caps.waiting_uploads,
         staging = %staging.dir().display(),
-        "Intake pauses when held records or staged bytes near their caps"
+        "Intake pauses when held records, staged bytes or waiting uploads near their caps"
     );
 }
 
@@ -302,18 +330,26 @@ impl Uploader {
     }
 }
 
-/// One upload task in `uploads_pending`, from its dispatch until it ends or is
-/// stopped. Its end publishes `staged_bytes`, which the upload has just moved.
+/// One upload task in `uploads_pending` and in the count that pauses intake,
+/// from its dispatch until it ends or is stopped. Its end publishes
+/// `staged_bytes`, which the upload has just moved.
 struct UploadInFlight {
     metrics: Arc<ArchiverMetrics>,
+    waiting_uploads: Arc<AtomicU64>,
     staged_bytes: Arc<AtomicU64>,
 }
 
 impl UploadInFlight {
-    fn new(metrics: &Arc<ArchiverMetrics>, staged_bytes: Arc<AtomicU64>) -> Self {
+    fn new(
+        metrics: &Arc<ArchiverMetrics>,
+        waiting_uploads: &Arc<AtomicU64>,
+        staged_bytes: Arc<AtomicU64>,
+    ) -> Self {
         metrics.upload_started();
+        waiting_uploads.fetch_add(1, Ordering::Relaxed);
         Self {
             metrics: Arc::clone(metrics),
+            waiting_uploads: Arc::clone(waiting_uploads),
             staged_bytes,
         }
     }
@@ -321,6 +357,7 @@ impl UploadInFlight {
 
 impl Drop for UploadInFlight {
     fn drop(&mut self) {
+        self.waiting_uploads.fetch_sub(1, Ordering::Relaxed);
         self.metrics.upload_ended();
         self.metrics
             .set_staged_bytes(self.staged_bytes.load(Ordering::Relaxed));
@@ -694,10 +731,10 @@ pub struct Archiver {
     held_records: Arc<AtomicU64>,
     /// When `held_records` was last counted.
     held_refreshed: parking_lot::Mutex<Instant>,
-    /// The held records that pause intake.
-    held_record_cap: u64,
-    /// The staged bytes that pause intake.
-    staged_bytes_cap: u64,
+    /// Upload tasks not yet ended, read by the inbound brake.
+    waiting_uploads: Arc<AtomicU64>,
+    /// What each count pauses intake at.
+    intake_caps: IntakeCaps,
     /// When the gauges were last refreshed.
     gauges_refreshed: parking_lot::Mutex<Instant>,
     /// Records released `Errored`: written nowhere, and read again only after
@@ -1234,12 +1271,21 @@ impl Archiver {
         let recovered = recover_staging(&staging, transport.redelivers_staged(), &metrics)?;
         staging.ensure_room(spool_limits.min_free_spool_bytes, transport.has_backlog())?;
         let held_records = Arc::new(AtomicU64::new(0));
+        let waiting_uploads = Arc::new(AtomicU64::new(0));
+        let intake_caps = IntakeCaps {
+            held_records: held_record_cap(memory_guard.limit_bytes()),
+            staged_bytes: spool_limits.staged_bytes_cap,
+            waiting_uploads: waiting_upload_cap(
+                config.archive.max_writers,
+                memory_guard.limit_bytes(),
+            ),
+        };
         attach_intake_caps(
             governor,
-            &memory_guard,
+            intake_caps,
             &held_records,
+            &waiting_uploads,
             &staging,
-            spool_limits.staged_bytes_cap,
         );
 
         let sink = Arc::new(SinkCircuit {
@@ -1264,8 +1310,8 @@ impl Archiver {
             uploader,
             held_records,
             held_refreshed: parking_lot::Mutex::new(Instant::now()),
-            held_record_cap: held_record_cap(memory_guard.limit_bytes()),
-            staged_bytes_cap: spool_limits.staged_bytes_cap,
+            waiting_uploads,
+            intake_caps,
             gauges_refreshed: parking_lot::Mutex::new(Instant::now()),
             withheld: AtomicU64::new(0),
             cancel,
@@ -1368,6 +1414,8 @@ impl Archiver {
             self.refresh_held_records();
             // No batch arrives while intake is paused or idle, and the uploads and buffers still move.
             self.refresh_stale_gauges();
+            // The listener queued records before the pause, which wait there for an upload to end.
+            let full = self.uploads_fill_the_cap();
             tokio::select! {
                 biased; // Prioritise shutdown over data processing
 
@@ -1397,7 +1445,7 @@ impl Archiver {
                     self.staging.retry_removals().await;
                 }
 
-                mut settled = self.uploads.next(), if spooled => {
+                mut settled = self.uploads.next(), if spooled || full => {
                     settled.absorb(self.uploads.collect());
                     self.release_settled(settled).await;
                 }
@@ -1408,7 +1456,7 @@ impl Archiver {
                     let result = self.transport.recv(batch_size).await;
                     self.metrics.record_recv_duration(recv_start.elapsed().as_secs_f64());
                     result
-                } => {
+                }, if !full => {
                     // Push the per-pod Kafka inbound scaling signal each poll
                     // (mirrors dfe-loader). position_lag() sums records past THIS
                     // pod's read position -- scale-invariant.
@@ -1434,6 +1482,14 @@ impl Archiver {
                 }
             }
         }
+    }
+
+    /// Whether as many uploads wait as may, on the direct transport. A paused
+    /// Kafka consumer hands out nothing, and has to be polled to stay in its
+    /// group.
+    fn uploads_fill_the_cap(&self) -> bool {
+        self.startup_config.is_direct()
+            && self.waiting_uploads.load(Ordering::Relaxed) >= self.intake_caps.waiting_uploads
     }
 
     /// Route, write and release one received block.
@@ -1806,7 +1862,8 @@ impl Archiver {
             return settled;
         }
         for file in files {
-            let in_flight = UploadInFlight::new(&self.metrics, self.staging.bytes());
+            let in_flight =
+                UploadInFlight::new(&self.metrics, &self.waiting_uploads, self.staging.bytes());
             let uploader = Arc::clone(&self.uploader);
             self.uploads.spawn(async move {
                 let _in_flight = in_flight;
@@ -1848,19 +1905,19 @@ impl Archiver {
     }
 
     /// What the inbound brake counts over its caps, as the `buffer_depth`
-    /// scaling term reads it: the larger of held records and staged bytes,
-    /// because either one pauses intake. A pod holding no offsets counts no
-    /// held records.
+    /// scaling term reads it: the largest of held records, staged bytes and
+    /// waiting uploads, because any one pauses intake. A pod holding no offsets
+    /// counts no held records.
     fn intake_depth(&self) -> f64 {
-        let over = |counted: u64, cap: u64| counted as f64 / cap.max(1) as f64;
-        over(
-            self.held_records.load(Ordering::Relaxed),
-            self.held_record_cap,
-        )
-        .max(over(
-            self.staging.bytes().load(Ordering::Relaxed),
-            self.staged_bytes_cap,
-        ))
+        let caps = self.intake_caps;
+        [
+            (&self.held_records, caps.held_records),
+            (&self.staging.bytes(), caps.staged_bytes),
+            (&self.waiting_uploads, caps.waiting_uploads),
+        ]
+        .into_iter()
+        .map(|(count, cap)| count.load(Ordering::Relaxed) as f64 / cap.max(1) as f64)
+        .fold(0.0, f64::max)
     }
 
     /// Refresh the gauges when no batch has for [`GAUGE_REFRESH`].
@@ -2505,7 +2562,7 @@ mod tests {
         buffer_message, dead_letter_refused_file, held_record_cap, leased_bytes, publish_kafka_lag,
         received_bytes, record_files_opened, record_rolls, record_routing_fallbacks,
         restart_required_changes, sampled_reason, sink_confirmation, spawn_dlq, upload_retry_delay,
-        upload_until_settled,
+        upload_until_settled, waiting_upload_cap,
     };
     use crate::config::{SharedConfig, validate_config};
     use crate::metrics::ArchiverMetrics;
@@ -2540,6 +2597,27 @@ mod tests {
     fn the_held_record_cap_is_a_quarter_of_memory_at_32_bytes_a_record() {
         assert_eq!(held_record_cap(1024 * 1024 * 1024), 8 * 1024 * 1024);
         assert_eq!(held_record_cap(0), 1, "a zero limit still caps");
+    }
+
+    /// Waiting uploads are capped at two for each writer, at least 2,048, and
+    /// never at more than a quarter of the memory limit holds at 4 KiB each.
+    #[test]
+    fn the_waiting_upload_cap_follows_the_writers_within_memory() {
+        const GIB: u64 = 1024 * 1024 * 1024;
+        for (max_writers, memory, cap) in [
+            (1024, GIB, 2048),
+            (1, GIB, 2048),
+            (5000, GIB, 10_000),
+            (1_000_000, GIB, 65_536),
+            (1024, 16 * 1024 * 1024, 1024),
+            (1024, 0, 1),
+        ] {
+            assert_eq!(
+                waiting_upload_cap(max_writers, memory),
+                cap,
+                "{max_writers} writers, {memory} bytes"
+            );
+        }
     }
 
     /// Retries back off to a ceiling, each within 20% either side of its
@@ -3670,8 +3748,9 @@ mod tests {
         );
     }
 
-    /// The `buffer_depth` term is the larger of held records and staged bytes
-    /// over their caps, full where the inbound brake pauses intake.
+    /// The `buffer_depth` term is the largest of held records, staged bytes and
+    /// waiting uploads over their caps, full where the inbound brake pauses
+    /// intake.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn the_buffer_depth_term_reads_what_the_inbound_brake_counts() {
         let manager = scalo::metrics::MetricsManager::with_config(
@@ -3689,29 +3768,36 @@ mod tests {
                 reason = "a fraction of a cap is a count between zero and the cap"
             )]
             let paused_at = |cap: u64| (cap as f64 * pause_above) as u64;
-            let records = paused_at(archiver.held_record_cap);
-            let bytes = paused_at(archiver.staged_bytes_cap);
+            let records = paused_at(archiver.intake_caps.held_records);
+            let bytes = paused_at(archiver.intake_caps.staged_bytes);
+            let uploads = paused_at(archiver.intake_caps.waiting_uploads);
             // A direct listener holds no offsets, so it never counts held records.
             let rows = if transport == TRANSPORT_KAFKA {
                 vec![
-                    (0, bytes, 30.0),
-                    (records / 2, 0, 15.0),
-                    (records, 0, 30.0),
-                    (records / 2, bytes, 30.0),
+                    (0, bytes, 0, 30.0),
+                    (records / 2, 0, 0, 15.0),
+                    (records, 0, 0, 30.0),
+                    (records / 2, bytes, 0, 30.0),
+                    (records / 2, 0, uploads, 30.0),
                 ]
             } else {
-                vec![(0, bytes / 2, 15.0), (0, bytes, 30.0)]
+                vec![
+                    (0, bytes / 2, 0, 15.0),
+                    (0, bytes, 0, 30.0),
+                    (0, bytes / 2, uploads, 30.0),
+                ]
             };
 
             let staged = archiver.staging.bytes();
-            for (held, staged_bytes, points) in rows {
+            for (held, staged_bytes, waiting, points) in rows {
                 archiver.held_records.store(held, Ordering::Relaxed);
                 staged.store(staged_bytes, Ordering::Relaxed);
+                archiver.waiting_uploads.store(waiting, Ordering::Relaxed);
                 archiver.refresh_gauges();
                 let composite = archiver.scaling.calculate();
                 assert!(
                     (composite - points).abs() < 0.5,
-                    "{transport} holding {held} records and {staged_bytes} bytes: \
+                    "{transport} holding {held} records, {staged_bytes} bytes and {waiting} uploads: \
                      the composite reads {composite}"
                 );
             }

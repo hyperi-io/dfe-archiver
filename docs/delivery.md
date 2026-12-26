@@ -125,15 +125,21 @@ The consumer records every offset it hands out, and the writer holds each record
 
 Default routing on `_org_id` sends one partition's records to several files that complete at different times, so a partition commits up to its lowest offset not yet released. `kafka.acknowledgements.enabled: false` commits each batch at receipt instead, and a kill then loses what the buffers and open files held.
 
-An object-store file is written to `<buffer.spool_dir>/uploads` and uploaded whole once it closes, in a background task the loop collects each cycle, so the loop never waits on the store. A failed upload keeps the staged file and its held offsets and tries again. The waits double from 0.5 s to a 60 s ceiling, each within 20% either side of its step so uploads that failed together spread out. Every attempt is a fresh multipart upload from the staged copy, so its signature is never stale. A failed attempt aborts its upload.
+An object-store file is written to `<buffer.spool_dir>/uploads` and uploaded whole once it closes, in a background task the loop collects each cycle, so the loop never waits on the store. A failed upload keeps the staged file and its held offsets and tries again. The waits double from 0.5 s to a 60 s ceiling, each within 20% either side of its step so uploads that failed together spread out. Every attempt is a fresh upload from the staged copy, so its signature is never stale. A failed attempt aborts its multipart upload.
 
-A staged copy that can't be read back, because it is missing, unreadable by permission or shorter than the bytes staged, moves to `<buffer.spool_dir>/uploads/quarantine` and its offsets are released `Errored`. Any other read error, EIO included, is retried.
+A staged copy that can't be read back, because it is missing, unreadable by permission or not the length staged, moves to `<buffer.spool_dir>/uploads/quarantine` and its offsets are released `Errored`. Any other read error, EIO included, is retried.
 
 ### Holding costs memory
 
 A held record costs about 32 bytes until its file is durable. At 10,000 records a second that is 96 MB over a 300 s roll and 1.15 GB over an hour, so when offsets are held an unset `archive.roll_interval_secs` is 300 s rather than 3600 s. One set above 900 logs a startup warning with the cost.
 
-As uploads fail, held records and staged bytes grow, so both are pressure sources on the self-regulation latch. Held records read against a quarter of the memory limit at 32 bytes each, and staged bytes against `buffer.staged_bytes_cap`. Past the latch's `pause_above` (0.8 by default) the consumer pauses its partitions and the Push listener sheds pushes with `Unavailable`, so a store outage turns into lag rather than memory or disk growth. With self-regulation off nothing pauses, and the archiver logs that at startup.
+As uploads fail or run slowly, three counts grow, each a pressure source on the self-regulation latch:
+
+- held records, against a quarter of the memory limit
+- staged bytes, against `buffer.staged_bytes_cap`
+- waiting uploads, against twice `archive.max_writers` and at least 2,048, within a quarter of the memory limit at 4 KiB each
+
+Past the latch's `pause_above` (0.8 by default) the consumer pauses its partitions and the Push listener sheds pushes with `Unavailable`, so an outage turns into lag, not memory or disk growth. A batch already received still becomes files past the cap, and what the listener queued waits. With self-regulation off nothing pauses, and the archiver logs that at startup.
 
 ## On `grpc` a disk spool holds each record
 

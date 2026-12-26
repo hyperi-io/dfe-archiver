@@ -241,8 +241,8 @@ The image is the same everywhere. What changes is the transport and the destinat
 ## Why it's built this way
 
 - Release on a durable file, not on write. A file is an upload in progress until it rolls, and a kill abandons it. Committing at write would lose what the open file held.
-- Stage, then upload whole. A multipart upload read from the staged copy signs its requests afresh on every attempt, however long the store was down, and the loop never waits on the store.
-- Pressure pauses intake. Held records and staged bytes feed the self-regulation latch, so a store outage turns into lag rather than memory or disk growth.
+- Stage, then upload whole. An upload read from the staged copy signs its requests afresh on every attempt, however long the store was down, and the loop never waits on the store.
+- Pressure pauses intake. Held records, staged bytes and waiting uploads feed the self-regulation latch, so a store outage turns into lag rather than memory or disk growth.
 - A unique writer id in every key. A staged file is never checked against the store. Without it two replicas could pick one key and the later upload would replace the earlier object.
 - `_land` over `_load` on discovery. The archive keeps the record as it arrived. dfe-loader keeps `_load`.
 

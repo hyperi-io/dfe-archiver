@@ -9,7 +9,7 @@
 // GCS is the backend that CANNOT have its write path emulated, and this is the
 // evidence rather than an #[ignore] that reads as routine.
 //
-// `ObjectStoreBackend::create` calls `object_store`'s `put_multipart`, which on
+// A file past one part goes through `object_store`'s `put_multipart`, which on
 // GCS is implemented ONLY as the XML multipart API -- `POST /<bucket>/<object>
 // ?uploads=` then `PUT ?uploadId=` (object_store 0.14 gcp/client.rs, no
 // resumable-upload alternative and no switch). fsouza/fake-gcs-server 1.55.1,

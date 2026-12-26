@@ -1527,6 +1527,113 @@ async fn the_push_listener_refuses_pushes_while_the_governor_holds_intake() {
     );
 }
 
+/// Uploads that wait on a store that answers nothing pause intake at their cap,
+/// whatever their size, and every record answered is archived once it recovers.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn waiting_uploads_pause_intake_until_the_store_answers() {
+    if common::in_own_process(module_path!(), scalo::test_name!()).await {
+        return;
+    }
+    init_logs();
+    let store = common::HeldStore::start().await;
+    let spool = tempfile::TempDir::new().expect("spool");
+    let listen = format!("127.0.0.1:{}", common::free_low_port(&[]));
+    let mut config = Config::default();
+    config.archive.destination = "minio://archive/archive".to_string();
+    config.archive.minio = Some(store.config());
+    config.archive.max_writers = 16;
+    config.compression = Compression::NONE;
+    // A file for each record.
+    config.routing.expression_fields = Some(vec!["id".to_string()]);
+    config.buffer.flush_age_secs = 1;
+    config.buffer.spool_dir = spool.path().display().to_string();
+    config.dlq.enabled = false;
+    config.transport = TRANSPORT_GRPC.to_string();
+    config.grpc.listen = Some(listen.clone());
+    config.kafka.batch_size = 10;
+    // A quarter of 4 MiB at 4 KiB an upload, then what one batch, the 64 hot
+    // buffers and the open writers still turn into files.
+    let most_waiting = 256 + 10 + 64 + 16;
+    let (manager, metrics) = metrics();
+    let reserving = |limit_bytes| {
+        Arc::new(MemoryGuard::with_usage_source(
+            MemoryGuardConfig {
+                limit_bytes,
+                ..MemoryGuardConfig::default()
+            },
+            UsageSource::Reservations,
+        ))
+    };
+    let governor = SelfRegulationConfig::default()
+        .build(reserving(0))
+        .expect("self-regulation is on by default");
+    let archiver = Arc::new(
+        Archiver::new(
+            SharedConfig::new(config),
+            Arc::clone(&metrics),
+            reserving(4 * 1024 * 1024),
+            Some(&governor),
+            None,
+        )
+        .await
+        .expect("archiver"),
+    );
+    let running = tokio::spawn({
+        let archiver = Arc::clone(&archiver);
+        async move { archiver.run().await }
+    });
+    let sender = GrpcTransport::new(&GrpcConfig {
+        endpoint: Some(format!("http://{listen}")),
+        ..GrpcConfig::default()
+    })
+    .await
+    .expect("sender");
+
+    // The id of each push the listener answered, `None` for one it refused.
+    let push = |id: u64| {
+        let sender = &sender;
+        async move {
+            let sent = sender.send("traffic", padded(id, 8).into()).await;
+            matches!(sent, SendResult::Ok).then_some(id)
+        }
+    };
+    wait_until("the listener takes pushes", || async {
+        push(0).await.is_some()
+    })
+    .await;
+    let mut answered = vec![0];
+    // At once, so the listener queues more than the loop has written.
+    let sent = futures::future::join_all((1..3000).map(push)).await;
+    answered.extend(sent.into_iter().flatten());
+    let waiting = || gauge(&manager, "uploads_pending").unwrap_or(0.0);
+    let mut later = 3000..3400;
+    while let Some(id) = push(later.next().expect("waiting uploads never paused intake")).await {
+        answered.push(id);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert!(
+        (0.8 * 256.0..=f64::from(most_waiting)).contains(&waiting()),
+        "{} uploads wait, and the cap allows {most_waiting}",
+        waiting()
+    );
+
+    store.release();
+    wait_until("intake resumes once the uploads land", || async {
+        push(3400).await.is_some()
+    })
+    .await;
+    answered.push(3400);
+    stop(&archiver, running).await;
+
+    let mut stored = ids(&store.lines());
+    stored.dedup();
+    assert_eq!(
+        stored, answered,
+        "every record the listener answered, and no other"
+    );
+}
+
 /// The signal a write past `RLIMIT_FSIZE` raises on Linux, which kills the
 /// process unless it is caught.
 const SIGXFSZ: i32 = 25;
