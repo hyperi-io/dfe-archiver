@@ -31,7 +31,9 @@ use crate::metrics::{ArchiverMetrics, DropReason, QuarantineReason, RemovalReaso
 use crate::spool_limits::SpoolLimits;
 use crate::spool_paths::report_left_behind;
 use crate::writers::{Closing, Lookup, SharedWriter, WriterCache};
-use dfe_archiver_core::archive::{ArchiveWriter, FlushStats, PendingFile, RollingPolicy, Settled};
+use dfe_archiver_core::archive::{
+    ArchiveWriter, CloseStats, FlushStats, PendingFile, RollingPolicy, Settled,
+};
 use dfe_archiver_core::buffer::{StagedBatch, TieredBufferManager};
 use dfe_archiver_core::compression::{Compression, decompress_block};
 use dfe_archiver_core::config::{ArchiveConfig, HELD_OFFSET_BYTES};
@@ -811,6 +813,40 @@ fn record_rolls(metrics: &ArchiverMetrics, writer: &mut ArchiveWriter, destinati
         }
         metrics.record_file_closed(stats.compressed_bytes);
     }
+}
+
+/// Count and log what closing `destination`'s writer came to, `why` it was
+/// closed, and return what the writer settled.
+fn settle_close(
+    metrics: &ArchiverMetrics,
+    destination: &str,
+    writer: &mut ArchiveWriter,
+    why: &'static str,
+    closed: Result<Option<CloseStats>>,
+) -> Settled {
+    // A write that errored after rolling left its stats undrained.
+    record_rolls(metrics, writer, destination);
+    match closed {
+        Ok(Some(stats)) => {
+            debug!(
+                destination,
+                why,
+                trigger = stats.trigger,
+                compressed_bytes = stats.compressed_bytes,
+                "Closed an archive file"
+            );
+            if let Some(trigger) = stats.trigger {
+                metrics.record_archive_roll(trigger);
+            }
+            metrics.record_file_closed(stats.compressed_bytes);
+        }
+        Ok(None) => {}
+        Err(e) => {
+            error!(error = %e, destination, why, "Failed to close an archive file");
+            metrics.record_error();
+        }
+    }
+    writer.take_settled()
 }
 
 /// Count the expression-routing fields a record did not carry, and warn once
@@ -2110,27 +2146,14 @@ impl Archiver {
                     Err(_) => continue,
                 },
             };
-            match writer.close_if_aged().await {
-                Ok(Some(close_stats)) => {
-                    debug!(
-                        destination = %dest,
-                        trigger = close_stats.trigger.unwrap_or("age"),
-                        compressed_bytes = close_stats.compressed_bytes,
-                        "Closed aged archive file (timer)"
-                    );
-                    if let Some(trigger) = close_stats.trigger {
-                        self.metrics.record_archive_roll(trigger);
-                    }
-                    self.metrics
-                        .record_file_closed(close_stats.compressed_bytes);
-                }
-                Ok(None) => {}
-                Err(e) => {
-                    error!(error = %e, destination = %dest, "Failed to close aged writer");
-                    self.metrics.record_error();
-                }
-            }
-            settled.absorb(writer.take_settled());
+            let closed = writer.close_if_aged().await;
+            settled.absorb(settle_close(
+                &self.metrics,
+                &dest,
+                &mut writer,
+                "aged",
+                closed,
+            ));
         }
         settled
     }
@@ -2153,26 +2176,8 @@ impl Archiver {
         metrics.record_writer_eviction();
         self.evictions.lock().spawn(async move {
             let mut writer = writer_arc.lock().await;
-            // A write that errored after rolling left its stats undrained.
-            record_rolls(&metrics, &mut writer, &destination);
-            match writer.close().await {
-                Ok(Some(close_stats)) => {
-                    debug!(
-                        destination = %destination,
-                        compressed_bytes = close_stats.compressed_bytes,
-                        "Closed evicted writer"
-                    );
-                    metrics.record_file_closed(close_stats.compressed_bytes);
-                }
-                Ok(None) => {
-                    debug!(destination = %destination, "Closed empty evicted writer");
-                }
-                Err(e) => {
-                    error!(error = %e, destination = %destination, "Failed to close evicted writer");
-                    metrics.record_error();
-                }
-            }
-            let settled = writer.take_settled();
+            let closed = writer.close().await;
+            let settled = settle_close(&metrics, &destination, &mut writer, "evicted", closed);
             drop(writer);
             drop(slot);
             settled
@@ -2314,25 +2319,8 @@ impl Archiver {
                 let metrics = &self.metrics;
                 async move {
                     let mut writer = writer_arc.lock().await;
-                    // A write that errored after rolling left its stats undrained.
-                    record_rolls(metrics, &mut writer, &dest);
-                    match writer.close().await {
-                        Ok(Some(close_stats)) => {
-                            debug!(
-                                destination = %dest,
-                                compressed_bytes = close_stats.compressed_bytes,
-                                "Closed archive writer"
-                            );
-                            metrics.record_file_closed(close_stats.compressed_bytes);
-                        }
-                        Ok(None) => {
-                            debug!(destination = %dest, "Closed empty archive writer");
-                        }
-                        Err(e) => {
-                            error!(error = %e, destination = %dest, "Failed to close writer");
-                        }
-                    }
-                    writer.take_settled()
+                    let closed = writer.close().await;
+                    settle_close(metrics, &dest, &mut writer, "every file", closed)
                 }
             }))
             .buffer_unordered(self.startup_config.archive.max_concurrent_writes)
@@ -3778,6 +3766,31 @@ mod tests {
         drop(locked);
         closing.await;
         assert_eq!(closed(), 5);
+    }
+
+    /// A file that fails to close as every file closes is counted, and its
+    /// records are settled to be read again.
+    #[tokio::test]
+    async fn a_close_that_fails_at_shutdown_is_counted() {
+        let manager = scalo::metrics::MetricsManager::with_config(
+            scalo::metrics::MetricsConfig::offline("archiver"),
+        );
+        let metrics = Arc::new(ArchiverMetrics::register(&manager, "test"));
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let archiver = unconnected(dir.path(), TRANSPORT_KAFKA, 2, &metrics).await;
+        archiver.write_staged(a_batch_each(&archiver, 1)).await;
+        std::fs::remove_dir_all(dir.path().join("archive")).expect("lose the open file");
+
+        let settled = archiver.close_all_writers().await;
+
+        assert_eq!(settled.errored_records, 1);
+        let rendered = manager.render();
+        assert!(
+            rendered
+                .lines()
+                .any(|line| line == "archiver_archive_errors_total 1"),
+            "the failed close was not counted:\n{rendered}"
+        );
     }
 
     /// The `buffer_depth` term is the larger of held records and staged bytes

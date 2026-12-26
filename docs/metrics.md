@@ -14,7 +14,7 @@ The metrics listener, `0.0.0.0:9090` by default, serves `/metrics`, `/livez`, `/
 
 ## Counters
 
-Every counter starts at 0 with the process. `archive_errors_total` leaves out a close that fails when every file closes, at shutdown or as the intake spool replays on a full disk. Each one is logged.
+Every counter starts at 0 with the process.
 
 | Metric | What it counts |
 |---|---|
