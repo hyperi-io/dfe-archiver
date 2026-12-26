@@ -43,7 +43,7 @@ scalo = { workspace = true, features = [
     # kafka and grpc are the only transports `validate_config` accepts.
     "transport-kafka", "transport-grpc", "tiered-sink",
     # dlq-kafka: the file DLQ is a no-op on the charts' read-only rootfs.
-    "scaling", "governor", "expression", "deployment", "config-schema", "cli-service", "memory", "health", "shutdown", "dlq", "dlq-kafka", "version-check",
+    "scaling", "governor", "expression", "deployment", "config-schema", "cli-service", "memory", "health", "shutdown", "dlq", "dlq-kafka", "version-check", "runtime",
 ] }
 
 tokio = { workspace = true }
