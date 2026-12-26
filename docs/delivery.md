@@ -147,9 +147,11 @@ A file the store rejects is read back a block at a time, each block one flush, d
 
 A batch the codec rejects as it is written goes to the DLQ through scalo's confirming write, one entry per record, and a record's offset is released `Rejected` once the DLQ confirms its write.
 
-Before any write, `Dlq::refusal` screens each entry. The Kafka backend is the one with a ceiling, the producer's `message.max.bytes`, against the entry as written: a JSON object goes in as itself and anything else as text or base64. A file backend beside Kafka, as under the default `dlq.mode: cascade`, takes what Kafka rejects, so a DLQ rejects an entry when Kafka is its one backend. A record no backend can hold is released `Dropped`, counted and logged, and the rest still go. A broker or topic ceiling below the producer's is not seen there, and fails the write instead.
+Before any write, `Dlq::refusal` screens each entry. The Kafka backend is the one with a ceiling, the producer's `message.max.bytes`, against the entry as written: a JSON object goes in as itself and anything else as text or base64. A file backend beside Kafka, as under the default `dlq.mode: cascade`, takes what Kafka rejects, so a DLQ rejects an entry when Kafka is its one backend. A record no backend can hold is released `Dropped`, counted and logged, and the rest still go.
 
-With the DLQ off, as it always is on `grpc`, a rejected batch or file is released `Dropped` with its reason. A failed DLQ write is released `Errored`, because it can clear. Inbound-filter dead letters are screened the same way, and one no backend can hold is dropped, because the filter routed it out of the archive by policy.
+A broker or topic ceiling below the producer's shows at the write. With Kafka the one backend, an entry over the producer's `batch.size` that the broker rejects for its size is released `Dropped` the same way. A smaller one reads as a failed write.
+
+With the DLQ off, as it always is on `grpc`, a rejected batch or file is released `Dropped` with its reason. A failed DLQ write can clear, so it is retried for 10 s past `dlq.kafka.send_timeout_ms`, and its records are then released `Errored`.
 
 Every dropped record is counted in `messages_dropped_total` under one `reason` ([metrics.md](metrics.md#reason-labels)).
 
@@ -177,7 +179,7 @@ What each failure costs on `kafka`:
 | Local file can't complete or be cut back | Released `Errored`, process restarts | Duplicates |
 | Codec rejects a batch, DLQ confirms | Released `Rejected` | In the DLQ |
 | Rejected, no DLQ backend can hold the record | Released `Dropped`, counted, the rest go to the DLQ | Dropped |
-| Rejected, DLQ write fails | Released `Errored`, process restarts | Duplicates |
+| Rejected, DLQ write keeps failing | Released `Errored`, process restarts | Duplicates |
 
 Duplicates run to one roll interval plus the pending uploads.
 

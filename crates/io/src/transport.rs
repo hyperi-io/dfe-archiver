@@ -15,10 +15,9 @@
 
 use dfe_archiver_core::Result;
 use dfe_archiver_core::config::Config;
-use dfe_archiver_core::types::{KafkaMessage, KafkaOffset};
+use dfe_archiver_core::types::KafkaMessage;
 use scalo::SelfRegulationGovernor;
 use scalo::transport::ack::{DeliveryGuarantee, GuaranteeReason};
-use scalo::transport::filter::FilteredDlqEntry;
 use scalo::transport::{DeliveryStatus, KafkaToken, SinkConfirmation};
 use std::time::Duration;
 
@@ -27,30 +26,21 @@ use crate::kafka::TransportAdapter;
 use crate::spool::SpoolStats;
 use crate::storage::Redelivers;
 
-/// A received block: the passing messages plus any inbound-filter DLQ entries.
-///
-/// The DLQ entries are surfaced (never silently dropped) so the orchestrator
-/// can route them onward. The archiver configures no inbound scalo filters, so
-/// `dlq_entries` and `filtered` are empty in practice -- but the no-silent-drop
-/// contract is honoured regardless.
+/// A received block of records.
 #[derive(Default)]
 pub struct ReceivedBatch {
-    /// Passing messages, each carrying its own commit token.
+    /// The records, each carrying its own commit token.
     pub messages: Vec<KafkaMessage>,
-    /// Offsets of records an inbound filter removed, still to be released.
-    pub filtered: Vec<KafkaOffset>,
-    /// Inbound-filter DLQ entries carried forward from the transport.
-    pub dlq_entries: Vec<FilteredDlqEntry>,
     /// Complete the files these records go into now, not at the next roll:
     /// the spool replays nothing more until they are released.
     pub complete_files: bool,
 }
 
 impl ReceivedBatch {
-    /// Whether the block carries nothing to process, dead-letter or release.
+    /// Whether the block carries no record.
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.messages.is_empty() && self.filtered.is_empty() && self.dlq_entries.is_empty()
+        self.messages.is_empty()
     }
 }
 

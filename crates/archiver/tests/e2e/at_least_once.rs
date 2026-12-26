@@ -808,6 +808,63 @@ async fn a_refused_batch_drops_only_the_record_no_dlq_can_hold() {
     );
 }
 
+/// A dead letter only the DLQ topic's own size limit rules out is dropped and
+/// counted as too large, and the records beside it reach the DLQ intact: the
+/// broker refuses it on every retry, so holding it would restart the archiver
+/// for ever.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_dead_letter_the_broker_refuses_for_its_size_is_dropped() {
+    if common::in_own_process(module_path!(), scalo::test_name!()).await {
+        return;
+    }
+    init_logs();
+    let Some(kafka) = common::acquire_kafka("dlq_topic_limit").await else {
+        return;
+    };
+    let Some(store) = common::acquire_s3_store("dlq_topic_limit").await else {
+        return;
+    };
+    store.create_bucket(BUCKET).await;
+    kafka.create_topic("events", &[]).await;
+    // Under the DLQ producer's ceiling, so the broker is the one to refuse.
+    kafka
+        .create_topic("dlq", &[("max.message.bytes", "1048576")])
+        .await;
+
+    let spool = tempfile::TempDir::new().expect("spool");
+    let mut config = kafka_to(&kafka, &store, spool.path(), "events");
+    // Past the 1024-byte object key limit, so every file's key is refused.
+    config.archive.path_template = format!("{}/{{year}}", "k".repeat(1100));
+    // Long enough that the small records wait for the large one, which flushes
+    // the buffer as one batch.
+    config.buffer.flush_age_secs = 10;
+    dead_letter_to(&mut config, &kafka.name("dlq"));
+    config.dlq.max_payload_bytes = None;
+    let (manager, metrics) = metrics();
+
+    kafka.produce("events", &records(0..20)).await;
+    kafka.produce("events", &[padded(20, 3_000_000)]).await;
+    let archiver = archiver(&config, &metrics).await;
+    let running = tokio::spawn({
+        let archiver = Arc::clone(&archiver);
+        async move { archiver.run().await }
+    });
+    wait_until("the commit moved past every record", || async {
+        assert!(
+            !running.is_finished(),
+            "a dead letter the broker will never take ended the loop"
+        );
+        kafka.committed(GROUP, "events") == Some(21)
+    })
+    .await;
+    stop(&archiver, running).await;
+
+    assert_eq!(dropped(&manager, "dlq_too_large"), 1);
+    assert_eq!(counter(&manager, "messages_dropped_total"), 1);
+    assert_eq!(counter(&manager, "messages_dlq_total"), 20);
+    assert_dead_letters_are(&kafka.read_all("dlq"), &kafka.name("events"), 0..20);
+}
+
 /// A local write that fails in a way that can clear holds its batch and
 /// retries it: nothing is dead-lettered, dropped or committed, the loop keeps
 /// running, and once the disk recovers every record lands once and the commit

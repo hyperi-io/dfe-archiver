@@ -45,13 +45,12 @@ use dfe_archiver_io::{
 use futures::StreamExt as _;
 use rayon::prelude::*;
 use scalo::backoff::Backoff;
-use scalo::dlq::{Dlq, DlqEntry, DlqSource};
+use scalo::dlq::{Dlq, DlqEntry, DlqSource, Placement, PlacementEnd};
 use scalo::logger::helpers::{log_debounced, log_sampled, log_state_change};
 use scalo::memory::MemoryGuard;
 use scalo::parse_guard::MAX_PARSE_DEPTH;
 use scalo::scaling::ScalingPressure;
-use scalo::transport::filter::FilteredDlqEntry;
-use scalo::transport::{DeadLetterReason, DeliveryStatus, KafkaToken, SinkConfirmation};
+use scalo::transport::{DeliveryStatus, KafkaToken, SinkConfirmation};
 use scalo::{AckHeldSource, SelfRegulationGovernor};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -95,6 +94,10 @@ const WRITE_RETRY_MAX: Duration = Duration::from_secs(5);
 /// from the first failure. A batch still failing then is withheld: read again
 /// after the restart.
 const DRAIN_WRITE_RETRY_LIMIT: Duration = Duration::from_secs(10);
+
+/// How long a DLQ write that fails in a way that can clear is retried. Records
+/// it still can't take are withheld, which ends the loop.
+const DLQ_RETRY_LIMIT: Duration = Duration::from_secs(10);
 
 /// The share of the memory limit held offsets may take before intake pauses.
 const HELD_RECORDS_MEMORY_SHARE: u64 = 4;
@@ -250,6 +253,51 @@ struct Uploader {
     compression: Compression,
     /// The most a refused file's block may decompress to: `Config::max_block_bytes`.
     block_limit: usize,
+    /// `dlq.kafka.send_timeout_ms`, the wait for a broker's answer, which every
+    /// placement allows on top of its retries so a slow answer is heard.
+    dlq_answer_wait: Duration,
+    /// The last placement gave up, so the next tries once and doesn't retry.
+    dlq_gave_up: AtomicBool,
+}
+
+impl Uploader {
+    fn new(config: &Config, sink: &Arc<SinkCircuit>, dlq: &Arc<Dlq>) -> Self {
+        Self {
+            slots: upload_slots(config),
+            sink: Arc::clone(sink),
+            metrics: Arc::clone(&sink.metrics),
+            backend: config.archive.backend_name(),
+            dlq: Arc::clone(dlq),
+            compression: config.compression,
+            block_limit: config.max_block_bytes(),
+            dlq_answer_wait: Duration::from_millis(config.dlq.kafka.send_timeout_ms),
+            dlq_gave_up: AtomicBool::new(false),
+        }
+    }
+
+    /// Place `entries` in the DLQ, retrying for [`DLQ_RETRY_LIMIT`] a write
+    /// that fails in a way that can clear. `None` when it is still failing
+    /// then, and the DLQ may hold some of the entries.
+    async fn place<T>(
+        &self,
+        entries: impl IntoIterator<Item = (DlqEntry, T)>,
+    ) -> Option<Placement<T>> {
+        let retry_for = if self.dlq_gave_up.load(Ordering::Relaxed) {
+            Duration::ZERO
+        } else {
+            DLQ_RETRY_LIMIT
+        };
+        // Past what an `Instant` holds, a configured wait is no deadline.
+        let give_up =
+            tokio::time::Instant::now().checked_add(self.dlq_answer_wait.saturating_add(retry_for));
+        let placement = self
+            .dlq
+            .place_confirmed(entries, give_up, std::future::pending())
+            .await;
+        let settled = placement.end == PlacementEnd::Settled;
+        self.dlq_gave_up.store(!settled, Ordering::Relaxed);
+        settled.then_some(placement)
+    }
 }
 
 /// One upload task in `uploads_pending`, from its dispatch until it ends or is
@@ -448,7 +496,6 @@ async fn dead_letter_refused_file(
 
     let mut written: u64 = 0;
     let mut too_large: u64 = 0;
-    let mut too_large_reason = None;
     for index in 0.. {
         let plain = match file.block(index, uploader).await {
             Ok(Some(plain)) => plain,
@@ -460,7 +507,7 @@ async fn dead_letter_refused_file(
                 .with_destination(file.destination);
             (entry, lines)
         };
-        let entries = if whole_blocks {
+        let entries: Vec<(DlqEntry, u64)> = if whole_blocks {
             let block_lines = line_count(&plain);
             vec![entry(plain, block_lines)]
         } else {
@@ -469,25 +516,20 @@ async fn dead_letter_refused_file(
                 .map(|line| entry(line.strip_suffix(b"\n").unwrap_or(line).to_vec(), 1))
                 .collect()
         };
-        let Screened { writable, refused } = screen_dead_letters(&uploader.dlq, entries);
-        if let Some((why, _)) = refused.first() {
-            too_large_reason.get_or_insert_with(|| why.to_string());
-        }
-        too_large += refused.iter().map(|(_, lines)| lines).sum::<u64>();
-        if writable.is_empty() {
-            continue;
-        }
-        let (writable, counts): (Vec<DlqEntry>, Vec<u64>) = writable.into_iter().unzip();
-        if let Err(dlq_err) = uploader.dlq.write_confirmed(writable).await {
+        let Some(placement) = uploader.place(entries).await else {
             error!(
                 path,
                 records = file.records,
-                error = %dlq_err,
                 "The DLQ could not take the records of a file the store refused; a restart writes them again"
             );
             return Settled::errored(offsets, file.records);
-        }
-        written += counts.iter().sum::<u64>();
+        };
+        written += placement.placed.iter().map(|(_, lines)| lines).sum::<u64>();
+        too_large += placement
+            .dropped
+            .iter()
+            .map(|dropped| dropped.tag)
+            .sum::<u64>();
     }
 
     file.upload.discard().await;
@@ -500,10 +542,10 @@ async fn dead_letter_refused_file(
     // Lines stand in for records, and a whole block of them holds more lines than records.
     let dropped = too_large.min(records);
     let mut settled = Settled::default();
-    if let Some(why) = too_large_reason {
+    if too_large > 0 {
         settled.too_large_records = dropped;
         settled.dropped_reason = Some(format!(
-            "{}, and no DLQ backend can hold them: {why}",
+            "{}, and no DLQ backend can hold them",
             file.refusal
         ));
     }
@@ -853,52 +895,15 @@ fn publish_kafka_lag(lag: Option<i64>, metrics: &ArchiverMetrics, scaling: &Scal
     scaling.set_component("kafka_lag", lag as f64);
 }
 
-/// Dead letters split by whether a DLQ backend can hold them, each kept with
-/// its tag.
-struct Screened<T> {
-    writable: Vec<(DlqEntry, T)>,
-    refused: Vec<(DeadLetterReason, T)>,
-}
-
-/// Split `entries` into those a backend of `dlq` can hold, and the reasons no
-/// backend can ever hold the rest.
-fn screen_dead_letters<T>(dlq: &Dlq, entries: Vec<(DlqEntry, T)>) -> Screened<T> {
-    let mut writable = Vec::with_capacity(entries.len());
-    let mut refused = Vec::new();
-    for (entry, tag) in entries {
-        let entry = dlq.cap(entry);
-        match dlq.refusal(&entry) {
-            Some(reason) => refused.push((reason, tag)),
-            None => writable.push((entry, tag)),
-        }
-    }
-    Screened { writable, refused }
-}
-
-/// One DLQ entry per record of `batch`, each with its offset, or the offsets
-/// alone when the batch's records and offsets disagree.
-fn record_dead_letters(
-    batch: StagedBatch,
-    reason: &str,
-) -> std::result::Result<Vec<(DlqEntry, KafkaOffset)>, Vec<KafkaOffset>> {
-    let payloads: Vec<Vec<u8>> = batch.records().map(<[u8]>::to_vec).collect();
-    let StagedBatch {
-        destination,
-        offsets,
-        ..
-    } = batch;
-    if payloads.len() != offsets.len() {
-        return Err(offsets);
-    }
-    Ok(payloads
-        .into_iter()
-        .zip(offsets)
-        .map(|(payload, offset)| {
-            let entry = DlqEntry::new("dfe-archiver", reason, payload)
-                .with_destination(destination.as_str());
-            (entry, offset)
+/// One DLQ entry per record of `batch`, in the order of its offsets.
+fn record_dead_letters(batch: &StagedBatch, reason: &str) -> Vec<DlqEntry> {
+    batch
+        .records()
+        .map(|payload| {
+            DlqEntry::new("dfe-archiver", reason, payload.to_vec())
+                .with_destination(batch.destination.as_str())
         })
-        .collect())
+        .collect()
 }
 
 /// What a completed archive file proves: a completion the object store
@@ -1126,7 +1131,6 @@ impl Archiver {
         let router = Router::new(config.effective_routing());
 
         let buffer = hot_buffers(&config, memory_guard.limit_bytes());
-        let slots = upload_slots(&config);
 
         // Thresholds come from the `scaling` cascade section (`DFE_ARCHIVER_SCALING__*`).
         let scaling = scaling.unwrap_or_else(|| {
@@ -1172,15 +1176,7 @@ impl Archiver {
             scaling: Arc::clone(&scaling),
             metrics: Arc::clone(&metrics),
         });
-        let uploader = Arc::new(Uploader {
-            slots,
-            sink: Arc::clone(&sink),
-            metrics: Arc::clone(&metrics),
-            backend: config.archive.backend_name(),
-            dlq: Arc::clone(&dlq),
-            compression: config.compression,
-            block_limit: config.max_block_bytes(),
-        });
+        let uploader = Arc::new(Uploader::new(&config, &sink, &dlq));
 
         let archiver = Self {
             startup_config: config,
@@ -1373,11 +1369,8 @@ impl Archiver {
     async fn handle_batch(&self, batch: ReceivedBatch) {
         let ReceivedBatch {
             messages,
-            filtered,
-            dlq_entries,
             complete_files,
         } = batch;
-        self.route_filter_dlq(dlq_entries, filtered).await;
         if !messages.is_empty() {
             self.process_messages(messages).await;
         }
@@ -2361,139 +2354,91 @@ impl Archiver {
     }
 
     /// Dead-letter a batch refused for good, one entry per record, and release
-    /// each record's offset: `Rejected` once the DLQ confirms it holds the
-    /// record. A record no DLQ backend can ever hold is `Dropped` with the
-    /// reason, and so is every record with the DLQ off, because the same
-    /// records are refused on every retry. A DLQ write that fails withholds the
-    /// whole batch, since that failure can clear.
+    /// each record's offset as [`settle_dead_letters`](Self::settle_dead_letters)
+    /// does. With the DLQ off every record is `Dropped` with the reason, because
+    /// the same records are refused on every retry.
     ///
     /// Only a refusal reaches here: a write that fails in a way that can clear
     /// is held and retried in [`write_batch`](Self::write_batch).
     async fn dead_letter(&self, batch: StagedBatch, error: &Error) {
-        if !self.dlq.is_enabled() {
-            self.settle_without_dlq(batch, error).await;
-            return;
-        }
         let records = batch.record_count as u64;
         let destination = batch.destination.clone();
-        debug!(
-            destination = %destination,
-            data_bytes = batch.data.len(),
-            records,
-            error = %error,
-            "Sending a refused batch to the DLQ"
-        );
-        let entries = match record_dead_letters(batch, &format!("storage_write_failed: {error}")) {
-            Ok(entries) => entries,
-            Err(offsets) => {
-                // An offset with no record could never be released, and would hold the commit silently.
-                error!(
-                    records,
-                    offsets = offsets.len(),
-                    destination = %destination,
-                    "A batch's records and offsets disagree; a restart writes it again"
-                );
-                self.withhold(
-                    tokens_of(offsets),
-                    records,
-                    "its records and offsets disagree",
-                )
-                .await;
-                return;
-            }
-        };
-        let Screened { writable, refused } = screen_dead_letters(&self.dlq, entries);
-        let (entries, written): (Vec<DlqEntry>, Vec<KafkaOffset>) = writable.into_iter().unzip();
-        let outcome = if entries.is_empty() {
-            Ok(())
-        } else {
-            self.dlq.write_confirmed(entries).await
-        };
-        if let Err(dlq_err) = outcome {
-            error!(
-                error = %dlq_err,
-                destination = %destination,
+        let reason = error.to_string();
+        if !self.dlq.is_enabled() {
+            self.drop_without_dlq(
+                tokens_of(batch.offsets),
                 records,
-                "The DLQ could not take a refused batch; a restart writes it again"
+                DropReason::Refused,
+                &reason,
+                Some(destination.as_str()),
+            )
+            .await;
+            return;
+        }
+        let entries = record_dead_letters(&batch, &format!("storage_write_failed: {reason}"));
+        // The entries hold their own copy, so the batch's leaves memory before the DLQ write.
+        drop(batch.data);
+        let tokens = tokens_of(batch.offsets);
+        if entries.len() != tokens.len() {
+            // An offset with no record could never be released, and would hold the commit silently.
+            error!(
+                records,
+                offsets = tokens.len(),
+                destination = %destination,
+                "A batch's records and offsets disagree; a restart writes it again"
             );
-            let all = written
-                .into_iter()
-                .chain(refused.into_iter().map(|(_, offset)| offset))
-                .collect();
-            self.withhold(tokens_of(all), records, "the DLQ could not take them")
+            self.withhold(tokens, records, "its records and offsets disagree")
                 .await;
             return;
         }
-        if !written.is_empty() {
-            self.metrics.record_dlq(written.len() as u64);
-            self.security_dlq_event(
-                "storage_write_failed",
-                &error.to_string(),
-                Some(destination.as_str()),
-            );
-            self.release(tokens_of(written), DeliveryStatus::Rejected)
-                .await;
-        }
-        if let Some((why, _)) = refused.first() {
-            self.metrics
-                .record_dropped(refused.len() as u64, DropReason::DlqTooLarge);
-            error!(
-                records = refused.len(),
-                destination = %destination,
-                reason = %why,
-                error = %error,
-                "Dropped records refused for good that the DLQ can never hold"
-            );
-            let dropped = refused.into_iter().map(|(_, offset)| offset).collect();
-            self.release(tokens_of(dropped), DeliveryStatus::Dropped)
-                .await;
-        }
+        self.settle_dead_letters(
+            "storage_write_failed",
+            &reason,
+            Some(destination.as_str()),
+            entries,
+            tokens,
+        )
+        .await;
     }
 
-    /// Release a batch refused for good while the DLQ is off: `Dropped`,
-    /// counted, with the reason.
-    async fn settle_without_dlq(&self, batch: StagedBatch, error: &Error) {
-        self.metrics
-            .record_dropped(batch.record_count as u64, DropReason::Refused);
+    /// Release records refused for good while the DLQ is off: `Dropped`,
+    /// counted under `counted_as`, with the reason.
+    async fn drop_without_dlq(
+        &self,
+        tokens: Vec<KafkaToken>,
+        records: u64,
+        counted_as: DropReason,
+        reason: &str,
+        destination: Option<&str>,
+    ) {
+        self.metrics.record_dropped(records, counted_as);
         error!(
-            records = batch.record_count,
-            destination = %batch.destination,
-            reason = %error,
-            "Dropped records refused for good, with no DLQ to take them"
+            records,
+            destination, reason, "Dropped records refused for good, with no DLQ to take them"
         );
-        self.release(tokens_of(batch.offsets), DeliveryStatus::Dropped)
-            .await;
+        self.release(tokens, DeliveryStatus::Dropped).await;
     }
 
     /// Dead-letter the records routing refused for nesting past
     /// [`MAX_PARSE_DEPTH`], one entry each under its topic.
     ///
-    /// The same bytes are refused on every attempt, so a record is released
-    /// `Rejected` once the DLQ confirms it, and `Dropped`, counted, with the
-    /// DLQ off or when no DLQ backend can hold it. A DLQ write that fails
-    /// withholds them, which ends the loop so a restart refuses them again.
+    /// The same bytes are refused on every attempt, so with the DLQ off they are
+    /// released `Dropped`, counted.
     async fn dead_letter_too_deep(&self, records: Vec<KafkaMessage>) {
         if records.is_empty() {
             return;
         }
-        let count = records.len();
         let reason = Error::TooDeep {
             max: MAX_PARSE_DEPTH,
         }
         .to_string();
         // The records leave memory whether the DLQ takes them or not.
         self.memory_guard.release(received_bytes(&records));
+        let tokens: Vec<KafkaToken> = records.iter().map(|m| m.token().clone()).collect();
 
         if !self.dlq.is_enabled() {
-            self.metrics
-                .record_dropped(count as u64, DropReason::TooDeep);
-            error!(
-                records = count,
-                reason = %reason,
-                "Dropped records nested too deep to route, with no DLQ to take them"
-            );
-            let offsets = records.iter().map(KafkaOffset::from).collect();
-            self.release(tokens_of(offsets), DeliveryStatus::Dropped)
+            let count = tokens.len() as u64;
+            self.drop_without_dlq(tokens, count, DropReason::TooDeep, &reason, None)
                 .await;
             return;
         }
@@ -2504,119 +2449,61 @@ impl Archiver {
                 let source =
                     DlqSource::kafka(message.topic.as_str(), message.partition, message.offset);
                 let destination = message.topic.to_string();
-                let (payload, offset) = message.into_parts();
-                let entry = DlqEntry::new("dfe-archiver", reason.as_str(), Vec::from(payload))
+                let (payload, _) = message.into_parts();
+                DlqEntry::new("dfe-archiver", reason.as_str(), Vec::from(payload))
                     .with_destination(destination)
-                    .with_source(source);
-                (entry, offset)
+                    .with_source(source)
             })
             .collect();
-        let Screened { writable, refused } = screen_dead_letters(&self.dlq, entries);
-        let (entries, written): (Vec<DlqEntry>, Vec<KafkaOffset>) = writable.into_iter().unzip();
-        let outcome = if entries.is_empty() {
-            Ok(())
-        } else {
-            self.dlq.write_confirmed(entries).await
-        };
-        if let Err(dlq_err) = outcome {
-            error!(
-                error = %dlq_err,
-                records = count,
-                "The DLQ could not take records nested too deep to route; a restart refuses them again"
-            );
-            let all = written
-                .into_iter()
-                .chain(refused.into_iter().map(|(_, offset)| offset))
-                .collect();
-            self.withhold(tokens_of(all), count as u64, "the DLQ could not take them")
-                .await;
-            return;
-        }
-        if !written.is_empty() {
-            self.metrics.record_dlq(written.len() as u64);
-            self.security_dlq_event("routing", &reason, None);
-            self.release(tokens_of(written), DeliveryStatus::Rejected)
-                .await;
-        }
-        if let Some((why, _)) = refused.first() {
-            self.metrics
-                .record_dropped(refused.len() as u64, DropReason::DlqTooLarge);
-            error!(
-                records = refused.len(),
-                reason = %why,
-                "Dropped records nested too deep to route that the DLQ can never hold"
-            );
-            let dropped = refused.into_iter().map(|(_, offset)| offset).collect();
-            self.release(tokens_of(dropped), DeliveryStatus::Dropped)
-                .await;
-        }
+        self.settle_dead_letters("routing", &reason, None, entries, tokens)
+            .await;
     }
 
-    /// Route inbound-filter DLQ entries surfaced by the transport, then release
-    /// the offsets of the records the filter removed with the outcome.
-    ///
-    /// These are records the scalo inbound filter took out before they reached
-    /// the archiver. The archiver configures no inbound filters, so both are
-    /// normally empty -- but the no-silent-drop contract means we route any
-    /// entries that do arrive, and a held source waits on every offset it
-    /// handed out.
-    ///
-    /// An entry no DLQ backend can ever hold is dropped, counted and logged. A
-    /// DLQ write that can clear withholds every filtered offset, which ends the
-    /// loop so a restart routes the block again.
-    async fn route_filter_dlq(&self, entries: Vec<FilteredDlqEntry>, filtered: Vec<KafkaOffset>) {
-        if entries.is_empty() && filtered.is_empty() {
+    /// Place `entries` in the DLQ and release the tokens paired with them:
+    /// `Rejected` once the DLQ confirms it holds the entry, and `Dropped`,
+    /// counted, when no backend ever can. A DLQ that is still failing when
+    /// [`Uploader::place`] gives up withholds every one, which ends the loop so
+    /// a restart reads them again.
+    async fn settle_dead_letters(
+        &self,
+        action: &str,
+        reason: &str,
+        destination: Option<&str>,
+        entries: Vec<DlqEntry>,
+        tokens: Vec<KafkaToken>,
+    ) {
+        // A placement that gives up returns no tag, so the tokens to withhold stay here.
+        let tagged = entries.into_iter().zip(tokens.iter().cloned());
+        let Some(placement) = self.uploader.place(tagged).await else {
+            let records = tokens.len() as u64;
+            error!(
+                records,
+                destination,
+                reason,
+                "The DLQ could not take records refused for good; a restart reads them again"
+            );
+            self.withhold(tokens, records, "the DLQ could not take them")
+                .await;
             return;
-        }
-        let status = if entries.is_empty() {
-            // Only a drop filter matched: removed by policy, not lost.
-            DeliveryStatus::Dropped
-        } else {
-            let dead_letters = entries
-                .into_iter()
-                .map(|entry| {
-                    let destination = entry.key.as_deref().unwrap_or("filter").to_string();
-                    let dead_letter = DlqEntry::new("dfe-archiver", entry.reason, entry.payload)
-                        .with_destination(&destination);
-                    (dead_letter, ())
-                })
-                .collect();
-            let Screened { writable, refused } = screen_dead_letters(&self.dlq, dead_letters);
-            let written = writable.len() as u64;
-            let outcome = if writable.is_empty() {
-                Ok(())
-            } else {
-                let writable = writable.into_iter().map(|(entry, ())| entry).collect();
-                self.dlq.write_confirmed(writable).await
-            };
-            if let Err(dlq_err) = outcome {
-                error!(
-                    error = %dlq_err,
-                    "The DLQ could not take inbound-filter dead letters; a restart routes them again"
-                );
-                let records = filtered.len() as u64;
-                self.withhold(tokens_of(filtered), records, "the DLQ could not take them")
-                    .await;
-                return;
-            }
-            if let Some((reason, ())) = refused.first() {
-                self.metrics
-                    .record_dropped(refused.len() as u64, DropReason::DlqTooLarge);
-                error!(
-                    records = refused.len(),
-                    reason = %reason,
-                    "Dropped inbound-filter dead letters the DLQ can never hold"
-                );
-            }
-            if written > 0 && self.dlq.is_enabled() {
-                self.metrics.record_dlq(written);
-                DeliveryStatus::Rejected
-            } else {
-                // A disabled DLQ counts what it drops in dlq_dropped_total.
-                DeliveryStatus::Dropped
-            }
         };
-        self.release(tokens_of(filtered), status).await;
+        if !placement.placed.is_empty() {
+            self.metrics.record_dlq(placement.placed.len() as u64);
+            self.security_dlq_event(action, reason, destination);
+            let placed = placement.placed.into_iter().map(|(_, token)| token);
+            self.release(placed.collect(), DeliveryStatus::Rejected)
+                .await;
+        }
+        if !placement.dropped.is_empty() {
+            self.metrics
+                .record_dropped(placement.dropped.len() as u64, DropReason::DlqTooLarge);
+            error!(
+                records = placement.dropped.len(),
+                destination, reason, "Dropped records refused for good that the DLQ can never hold"
+            );
+            let dropped = placement.dropped.into_iter().map(|dropped| dropped.tag);
+            self.release(dropped.collect(), DeliveryStatus::Dropped)
+                .await;
+        }
     }
 
     /// Get metrics handle
@@ -2665,12 +2552,12 @@ impl Archiver {
 mod tests {
     use super::Archiver;
     use super::{
-        Backoff, DRAIN_WRITE_RETRY_LIMIT, RefusedFile, Screened, SinkCircuit, UPLOAD_RETRY_FIRST,
+        Backoff, DRAIN_WRITE_RETRY_LIMIT, RefusedFile, SinkCircuit, UPLOAD_RETRY_FIRST,
         UPLOAD_RETRY_MAX, Uploader, WRITE_RETRY_FIRST, WRITE_RETRY_MAX, buffer_config,
         buffer_message, dead_letter_refused_file, held_record_cap, leased_bytes, publish_kafka_lag,
         received_bytes, record_files_opened, record_rolls, record_routing_fallbacks,
-        restart_required_changes, sampled_reason, screen_dead_letters, sink_confirmation,
-        spawn_dlq, upload_retry_delay, upload_slots, upload_until_settled,
+        restart_required_changes, sampled_reason, sink_confirmation, spawn_dlq, upload_retry_delay,
+        upload_until_settled,
     };
     use crate::config::{SharedConfig, validate_config};
     use crate::metrics::ArchiverMetrics;
@@ -2689,7 +2576,7 @@ mod tests {
     use dfe_archiver_core::types::KafkaMessage;
     use dfe_archiver_io::Staging;
     use dfe_archiver_io::storage::create_backend;
-    use scalo::dlq::{Dlq, DlqConfig, DlqEntry, DlqMode, FileDlqConfig, KafkaDlqConfig};
+    use scalo::dlq::{Dlq, DlqConfig, DlqEntry, DlqMode, FileDlqConfig};
     use scalo::memory::{MemoryGuard, MemoryGuardConfig, UsageSource};
     use scalo::scaling::{ScalingPressure, ScalingPressureConfig};
     use scalo::transport::{DeadLetterReason, SinkConfirmation};
@@ -2916,6 +2803,19 @@ mod tests {
         unreachable!("the offsets never run out")
     }
 
+    /// What an upload task shares on `config`, over `dlq`.
+    fn uploader(config: &Config, metrics: &Arc<ArchiverMetrics>, dlq: &Arc<Dlq>) -> Uploader {
+        let sink = Arc::new(SinkCircuit {
+            open: AtomicBool::new(false),
+            scaling: Arc::new(ScalingPressure::new(
+                ScalingPressureConfig::default(),
+                crate::scaling_components(),
+            )),
+            metrics: Arc::clone(metrics),
+        });
+        Uploader::new(config, &sink, dlq)
+    }
+
     /// An upload that takes a while and records the most running at once.
     struct CountedUpload {
         running: Arc<AtomicUsize>,
@@ -2983,24 +2883,8 @@ mod tests {
             scalo::metrics::MetricsConfig::offline("archiver"),
         );
         let metrics = Arc::new(ArchiverMetrics::register(&manager, "test"));
-        let sink = Arc::new(SinkCircuit {
-            open: AtomicBool::new(false),
-            scaling: Arc::new(ScalingPressure::new(
-                ScalingPressureConfig::default(),
-                crate::scaling_components(),
-            )),
-            metrics: Arc::clone(&metrics),
-        });
         let most_at_once = async |config: Config| {
-            let uploader = Arc::new(Uploader {
-                slots: upload_slots(&config),
-                sink: Arc::clone(&sink),
-                metrics: Arc::clone(&metrics),
-                backend: "memory",
-                dlq: Arc::new(Dlq::disabled()),
-                compression: config.compression,
-                block_limit: config.max_block_bytes(),
-            });
+            let uploader = Arc::new(uploader(&config, &metrics, &Arc::new(Dlq::disabled())));
             let running = Arc::new(AtomicUsize::new(0));
             let most = Arc::new(AtomicUsize::new(0));
             let mut uploads = tokio::task::JoinSet::new();
@@ -3115,22 +2999,8 @@ mod tests {
             scalo::metrics::MetricsConfig::offline("archiver"),
         );
         let metrics = Arc::new(ArchiverMetrics::register(&manager, "test"));
-        let uploader = Arc::new(Uploader {
-            slots: upload_slots(&Config::default()),
-            sink: Arc::new(SinkCircuit {
-                open: AtomicBool::new(false),
-                scaling: Arc::new(ScalingPressure::new(
-                    ScalingPressureConfig::default(),
-                    crate::scaling_components(),
-                )),
-                metrics: Arc::clone(&metrics),
-            }),
-            metrics,
-            backend: "memory",
-            dlq: Arc::new(Dlq::disabled()),
-            compression: Config::default().compression,
-            block_limit: Config::default().max_block_bytes(),
-        });
+        let dlq = Arc::new(Dlq::disabled());
+        let uploader = Arc::new(uploader(&Config::default(), &metrics, &dlq));
         let attempts = Arc::new(AtomicUsize::new(0));
         let quarantined = Arc::new(AtomicBool::new(false));
         let file = PendingFile {
@@ -3312,20 +3182,8 @@ mod tests {
             discarded: AtomicBool::new(false),
         };
         let uploader = Uploader {
-            slots: upload_slots(&Config::default()),
-            sink: Arc::new(SinkCircuit {
-                open: AtomicBool::new(false),
-                scaling: Arc::new(ScalingPressure::new(
-                    ScalingPressureConfig::default(),
-                    crate::scaling_components(),
-                )),
-                metrics: Arc::clone(&metrics),
-            }),
-            metrics,
-            backend: "memory",
-            dlq: Arc::clone(&dlq),
-            compression,
             block_limit,
+            ..uploader(&Config::default(), &metrics, &dlq)
         };
         let refusal = Error::refused("the store refused the object");
         let file = RefusedFile {
@@ -3659,76 +3517,6 @@ mod tests {
         );
     }
 
-    /// An entry over the only backend's ceiling is screened out before any
-    /// write, with its reason, and the entries around it still go to the write.
-    #[tokio::test]
-    async fn a_dead_letter_no_backend_can_hold_is_screened_out_with_its_reason() {
-        let mut kafka = scalo::transport::KafkaConfig {
-            brokers: vec!["127.0.0.1:1".to_string()],
-            group: String::new(),
-            ..scalo::transport::KafkaConfig::default()
-        };
-        kafka.sizing.producer.message_max_bytes = Some(4096);
-        let config = DlqConfig {
-            mode: DlqMode::KafkaOnly,
-            file: FileDlqConfig {
-                enabled: false,
-                ..FileDlqConfig::default()
-            },
-            kafka: KafkaDlqConfig {
-                enabled: true,
-                ..KafkaDlqConfig::default()
-            },
-            ..DlqConfig::default()
-        };
-        let dlq = Dlq::spawn(
-            &config,
-            "dfe-archiver",
-            Some(&kafka),
-            CancellationToken::new(),
-        )
-        .expect("dlq");
-        let entry =
-            |bytes: usize| DlqEntry::new("dfe-archiver", "storage_write_failed", vec![b'x'; bytes]);
-
-        let Screened { writable, refused } = screen_dead_letters(
-            &dlq,
-            vec![(entry(100), 0), (entry(8192), 1), (entry(200), 2)],
-        );
-
-        assert_eq!(
-            writable.iter().map(|(_, tag)| *tag).collect::<Vec<_>>(),
-            vec![0, 2],
-            "the entries under the ceiling are written, each with its tag"
-        );
-        assert!(
-            matches!(
-                refused.as_slice(),
-                [(DeadLetterReason::TooLarge { bytes, limit }, 1)] if *limit == 4096 - 128 && bytes > limit
-            ),
-            "{refused:?}"
-        );
-
-        // Ten records over the ceiling together, each well under it alone.
-        let whole = screen_dead_letters(&dlq, vec![(entry(10 * 1000), ())]);
-        assert_eq!(whole.refused.len(), 1, "the batch as one entry is refused");
-        let per_record = screen_dead_letters(&dlq, (0..10).map(|i| (entry(1000), i)).collect());
-        assert_eq!(
-            per_record.writable.len(),
-            10,
-            "every record fits on its own"
-        );
-        assert!(per_record.refused.is_empty(), "{:?}", per_record.refused);
-
-        assert!(
-            screen_dead_letters(&Dlq::disabled(), vec![(entry(8192), ())])
-                .refused
-                .is_empty(),
-            "a disabled DLQ refuses nothing"
-        );
-        dlq.shutdown().await.expect("dlq shutdown");
-    }
-
     /// `kafka.librdkafka_overrides` in the config file reaches the DLQ
     /// producer, the archiver's only producer, so a deployment on a managed
     /// broker can lower its record ceiling to the topic's: an entry the topic
@@ -3774,17 +3562,14 @@ mod tests {
         let dlq = spawn_dlq(&config).expect("dlq");
         let payload = vec![b'x'; 600 * 1024];
 
-        let Screened { writable, refused } = screen_dead_letters(
-            &dlq,
-            vec![(
-                DlqEntry::new("dfe-archiver", "storage_write_failed", payload.clone()),
-                (),
-            )],
-        );
+        let screened = dlq.screen([(
+            DlqEntry::new("dfe-archiver", "storage_write_failed", payload.clone()),
+            (),
+        )]);
 
-        assert!(refused.is_empty(), "{refused:?}");
-        assert_eq!(writable.len(), 1, "one entry to write");
-        let (entry, ()) = &writable[0];
+        assert!(screened.refused.is_empty(), "{:?}", screened.refused);
+        assert_eq!(screened.writable.len(), 1, "one entry to write");
+        let (entry, ()) = &screened.writable[0];
         assert!(
             !entry.truncated && entry.payload == payload,
             "the DLQ copy is {} of {} bytes, truncated: {}",

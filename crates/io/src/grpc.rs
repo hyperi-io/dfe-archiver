@@ -169,7 +169,6 @@ impl PushTransportAdapter {
 
         debug!(
             count = batch.records.len(),
-            dlq = batch.dlq_entries.len(),
             "Received batch from the Push listener"
         );
 
@@ -188,10 +187,8 @@ impl PushTransportAdapter {
             })
             .collect();
 
-        // The listener answered at enqueue, so no filtered token waits for a release.
         Ok(ReceivedBatch {
             messages,
-            dlq_entries: batch.dlq_entries,
             ..ReceivedBatch::default()
         })
     }
@@ -484,7 +481,6 @@ impl Intake {
         let batch = ReceivedBatch {
             messages,
             complete_files: in_place,
-            ..ReceivedBatch::default()
         };
         self.hand_on(Ok(batch)).await.then_some(true)
     }
@@ -496,17 +492,13 @@ impl Intake {
         let WorkBatch {
             records,
             commit_tokens,
-            dlq_entries,
             ..
         } = batch;
         let (first, stored) = self.spool.append(&records).await;
-        // Tokens past the records are of ones an inbound filter took out.
-        let (tokens, filtered) = commit_tokens.split_at(records.len().min(commit_tokens.len()));
-        let (kept, refused) = tokens.split_at(stored.min(tokens.len()));
+        let (kept, refused) = commit_tokens.split_at(stored.min(commit_tokens.len()));
         for (tokens, status) in [
             (kept, DeliveryStatus::Delivered),
             (refused, DeliveryStatus::Errored),
-            (filtered, DeliveryStatus::Delivered),
         ] {
             if !tokens.is_empty()
                 && let Err(e) = self.transport.release(tokens, status).await
@@ -529,7 +521,6 @@ impl Intake {
             .collect();
         let batch = ReceivedBatch {
             messages,
-            dlq_entries,
             ..ReceivedBatch::default()
         };
         batch.is_empty() || self.hand_on(Ok(batch)).await
