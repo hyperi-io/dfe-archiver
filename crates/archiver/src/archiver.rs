@@ -1457,9 +1457,8 @@ impl Archiver {
                     self.push_kafka_lag_signal();
                     match result {
                         Ok(batch) if !batch.is_empty() => self.handle_batch(batch).await,
-                        Ok(_) => {
-                            // Empty batch -- no messages available (or partitions paused)
-                        }
+                        // Nothing to read, or partitions paused until these offsets are released.
+                        Ok(_) => self.release_uploaded().await,
                         Err(Error::Shutdown) => {
                             info!("The inbound transport closed, exiting main loop");
                             return Ok(());
@@ -3671,6 +3670,34 @@ mod tests {
                 .is_err(),
             "the write is still held"
         );
+        let rendered = manager.render();
+        assert!(
+            rendered
+                .lines()
+                .any(|line| line == "archiver_messages_archived_total 3"),
+            "the finished upload was not released:\n{rendered}"
+        );
+    }
+
+    /// A consumer that receives nothing, paused or idle, still releases an
+    /// upload as it ends, not at the next flush tick a minute away.
+    #[tokio::test]
+    async fn a_finished_upload_is_released_while_nothing_arrives() {
+        let manager = scalo::metrics::MetricsManager::with_config(
+            scalo::metrics::MetricsConfig::offline("archiver"),
+        );
+        let metrics = Arc::new(ArchiverMetrics::register(&manager, "test"));
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let archiver = unconnected(dir.path(), TRANSPORT_KAFKA, 2, &metrics).await;
+        archiver.uploads.spawn(async {
+            super::Settled {
+                delivered_records: 3,
+                ..super::Settled::default()
+            }
+        });
+
+        let running = tokio::time::timeout(Duration::from_secs(5), archiver.run()).await;
+        assert!(running.is_err(), "the loop ended: {running:?}");
         let rendered = manager.render();
         assert!(
             rendered
