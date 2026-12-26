@@ -168,7 +168,7 @@ impl Deployment {
 
     /// Start once more with the store up, wait until the archiver holds
     /// nothing, and compare what it answered with what landed.
-    async fn account(&self, store: &S3StoreFixture) -> Account {
+    async fn tally(&self, store: &S3StoreFixture) -> Tally {
         let process = self.start(None).await;
         process
             .wait_until_empty(self.config.grpc.spool.enabled)
@@ -177,7 +177,7 @@ impl Deployment {
         self.compare(store).await
     }
 
-    async fn compare(&self, store: &S3StoreFixture) -> Account {
+    async fn compare(&self, store: &S3StoreFixture) -> Tally {
         let landed: Vec<u64> = store
             .lines(self.bucket)
             .await
@@ -190,7 +190,7 @@ impl Deployment {
             })
             .collect();
         let distinct: BTreeSet<u64> = landed.iter().copied().collect();
-        Account {
+        Tally {
             answered: self.answered.len(),
             missing: self.answered.difference(&distinct).count(),
             repeated: landed.len() - distinct.len(),
@@ -199,13 +199,13 @@ impl Deployment {
 }
 
 /// What became of the records an archiver answered.
-struct Account {
+struct Tally {
     answered: usize,
     missing: usize,
     repeated: usize,
 }
 
-impl std::fmt::Display for Account {
+impl std::fmt::Display for Tally {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let Self {
             answered,
@@ -219,7 +219,7 @@ impl std::fmt::Display for Account {
     }
 }
 
-impl Account {
+impl Tally {
     /// Fail unless every answered record landed. `test` heads the line of counts.
     fn assert_complete(&self, test: &str) {
         println!("KILL {test}: {self}");
@@ -379,7 +379,7 @@ fn complete_staged_records(volume: &Path) -> usize {
 
 /// Kill the archiver ten times under traffic, at a different age each time, so
 /// files are open, closing and uploading and a replay is running.
-async fn kill_under_traffic(store: &S3StoreFixture, spool: Spool) -> Account {
+async fn kill_under_traffic(store: &S3StoreFixture, spool: Spool) -> Tally {
     store.create_bucket(BUCKET).await;
     let mut deployment = Deployment::new(store, BUCKET, spool);
     for round in 0..10 {
@@ -387,7 +387,7 @@ async fn kill_under_traffic(store: &S3StoreFixture, spool: Spool) -> Account {
         let age = Duration::from_millis(150 + round * 211 % 1700);
         deployment.push_and_kill(process, age).await;
     }
-    deployment.account(store).await
+    deployment.tally(store).await
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -407,9 +407,9 @@ async fn the_same_kills_lose_records_with_the_spool_off() {
     let Some(store) = common::acquire_s3_store("spool_kill_control").await else {
         return;
     };
-    let account = kill_under_traffic(&store, Spool::Off).await;
-    println!("KILL control, spool off: {account}");
-    assert!(account.missing > 0, "the kills reached no open file");
+    let tally = kill_under_traffic(&store, Spool::Off).await;
+    println!("KILL control, spool off: {tally}");
+    assert!(tally.missing > 0, "the kills reached no open file");
 }
 
 /// With the store down, records wait in staged files and in the spool. Kills
@@ -440,7 +440,7 @@ async fn a_backlog_survives_kills_with_the_store_down_and_during_its_replay() {
     println!("KILL records replayed before each kill: {replayed:?}");
     store.create_bucket(BUCKET).await;
     deployment
-        .account(&store)
+        .tally(&store)
         .await
         .assert_complete("store down, then during replay");
 }
@@ -472,7 +472,7 @@ async fn an_archiver_killed_with_its_spool_full_loses_nothing_and_takes_pushes_a
     deployment.push(200).await;
     process.kill();
     deployment
-        .account(&store)
+        .tally(&store)
         .await
         .assert_complete("spool at its cap");
 }
@@ -559,7 +559,7 @@ async fn a_staged_file_the_spool_does_not_hold_is_uploaded_after_a_second_kill()
                 .await;
         }
         store.create_bucket(case).await;
-        deployment.account(&store).await.assert_complete(case);
+        deployment.tally(&store).await.assert_complete(case);
     }
 }
 
