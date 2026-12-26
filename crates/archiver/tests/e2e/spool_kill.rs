@@ -635,7 +635,8 @@ async fn a_disk_filled_while_the_store_is_down_frees_itself() {
         let mut process = deployment.start().await;
         let traffic = deployment.traffic();
         let small = deployment.small.as_ref().expect("a small volume");
-        wait_until("the disk is full", || async { small.free_kib() == 0 }).await;
+        // A write that does not fit leaves a page or two free, so rarely 0.
+        wait_until("the disk is full", || async { small.free_kib() < 64 }).await;
         // Past the flush age, so an archive write has met the full disk too.
         tokio::time::sleep(Duration::from_secs(2)).await;
         let full = small.free_kib();
