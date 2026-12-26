@@ -407,10 +407,9 @@ fn live_azure(container: &str) -> Option<AzureFixture> {
 /// An Azure Blob target for `test`, writing into a blob container of its own
 /// named after `container`.
 ///
-/// A live account wins when `AZURE_STORAGE_ACCOUNT` names one that ANSWERS;
-/// otherwise the run's shared Azurite. Azurite is what makes the Azure backend
-/// testable with no Azure subscription: `new_azure` talks to it over the same
-/// `object_store` client it uses against Azure Blob.
+/// A live account wins when `AZURE_STORAGE_ACCOUNT` names one that answers, and
+/// the run's shared Azurite serves otherwise, through the same `object_store`
+/// client.
 ///
 /// Returns `None` when neither is available -- having failed the run in CI,
 /// where a skip would be a green job that tested nothing.
@@ -642,9 +641,6 @@ impl S3Fixture {
 /// on its own is not evidence of access, and the repo's `.env` sets one with no
 /// keys, which is exactly the case that has to fall through to the emulator.
 ///
-/// `LocalStack` rather than the dev-stack `MinIO` because the rest of the fleet
-/// already standardises on it (dfe-fetcher, dfe-receiver) and because the run
-/// removes its own container, which a shared compose service cannot.
 /// The at-least-once tests cover `minio://`, on the same store.
 ///
 /// Returns `None` when neither is available -- having failed the run in CI.

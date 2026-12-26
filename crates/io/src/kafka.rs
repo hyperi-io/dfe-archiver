@@ -218,14 +218,9 @@ impl TransportAdapter {
 /// Public because the DLQ producer rides the SAME conversion as the consumer
 /// transport -- dead-letters must land on the broker the data came from.
 pub fn convert_config(config: &KafkaConfig) -> scalo::transport::KafkaConfig {
-    // Force librdkafka statistics on so `position_lag()` populates -- the
-    // unified ScalingPressure's Kafka inbound term and the
-    // `dfe_archiver_kafka_lag` gauge both read it, and the same statistics
-    // callback publishes the `rdkafka_*` gauges. scalo
-    // already defaults this to 5000ms when unset, but we set it EXPLICITLY (as
-    // a highest-priority override) so a future profile/default change can never
-    // silently flip it to 0 and zero the lag signal. Only an operator's own
-    // `kafka.librdkafka_overrides` entry for it replaces the 5000.
+    // `position_lag()`, and so the `kafka_lag` scaling term, and the `rdkafka_*`
+    // gauges read 0 with librdkafka's statistics off, so the interval is set
+    // here whatever scalo's default is. An operator's own entry replaces it.
     let mut librdkafka_overrides = config.librdkafka_overrides.clone();
     librdkafka_overrides
         .entry("statistics.interval.ms".to_string())

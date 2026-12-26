@@ -7,10 +7,8 @@
 // Copyright:    (c) 2026 HYPERI PTY LIMITED
 
 //! `tests/fixtures/archive-blocks` holds four flushes per codec, written by the
-//! archiver's own compressors before compression moved to scalo's stream form.
-//! An archive already in a store was written that way, so it has to read back
-//! through scalo's decoders, and what the writer appends now has to read the
-//! same.
+//! compressors of v1.7.56 and earlier. An archive in a store can hold them, so
+//! scalo's decoders have to read them, alone and beside the writer's own blocks.
 
 use dfe_archiver::compression::{Codec, Compression, compress_block, decompress_block};
 use std::io::Read;
@@ -85,8 +83,7 @@ fn an_old_object_reads_whole_through_scalos_decoder() {
     }
 }
 
-/// What the writer appends now reads back the same, and old blocks and a new
-/// one read together, so a file begun before the swap and finished after it is
+/// Old blocks and one of the writer's own, appended end to end, read back as
 /// one object.
 #[test]
 fn old_and_new_blocks_read_as_one_object() {

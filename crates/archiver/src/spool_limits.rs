@@ -176,8 +176,8 @@ mod tests {
         }
     }
 
-    /// The contract's 10Gi volume gives the same 8 / 1 / 1 GiB the literals
-    /// held, and a resized volume moves all three.
+    /// The contract's 10Gi volume gives 8, 1 and 1 GiB, and a resized volume
+    /// moves all three.
     #[test]
     fn a_declared_volume_limit_sets_all_three_as_shares_of_its_budget() {
         let cases = [

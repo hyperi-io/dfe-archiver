@@ -603,9 +603,8 @@ mod tests {
         }
     }
 
-    /// The compression block takes `codec` and `level` and nothing else, and
-    /// reads the codec in lower case, so a key the setting no longer has or a
-    /// spelling it doesn't know stops the load at that name.
+    /// The compression block takes `codec`, in lower case, and `level`. Any
+    /// other key or spelling stops the load at that name.
     #[test]
     fn a_compression_block_with_an_unknown_key_or_codec_fails_the_load() {
         let dir = tempfile::TempDir::new().expect("temp dir");
@@ -629,8 +628,7 @@ mod tests {
         }
     }
 
-    /// An unset level takes the codec's default, so a file that names only a
-    /// codec gets gzip 6 where it once got 3.
+    /// An unset level takes the named codec's default, not zstd's.
     #[test]
     fn a_compression_block_naming_only_a_codec_takes_the_codecs_default_level() {
         let dir = tempfile::TempDir::new().expect("temp dir");

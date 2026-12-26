@@ -768,9 +768,8 @@ pub struct Archiver {
     /// `ServiceApp::scaling_components` and the archiver's loops drive their
     /// values directly (`kafka_lag` from the consumer's position lag,
     /// `buffer_depth` from [`intake_depth`](Self::intake_depth), `memory` from
-    /// the cgroup guard)
-    /// plus the circuit gate. The runtime's engine, or a standalone one for a
-    /// caller with no runtime.
+    /// the cgroup guard) plus the circuit gate. The runtime's engine, or a
+    /// standalone one for a caller with no runtime.
     scaling: Arc<ScalingPressure>,
     /// Sink circuit latch driving `ScalingPressure::set_circuit_open`: opened
     /// by a failed upload, or for a local destination by a write cycle that

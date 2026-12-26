@@ -75,7 +75,7 @@ A boolean variable takes `true`, `1`, `yes`, `false`, `0` or `no`, and anything 
 | `DFE_ARCHIVER_DLQ_TOPIC` | `dlq.kafka.common_topic`, one topic for every entry | `dfe_archiver_dlq` |
 | `DFE_ARCHIVER_DESTINATION` | `archive.destination` | unset, so the archiver idles |
 | `DFE_ARCHIVER_PATH_TEMPLATE` | `archive.path_template` | `{year}/{month}/{day}/{hour}` |
-| `DFE_ARCHIVER_COMPRESSION_CODEC` | `compression.codec`: `none`, `zstd`, `lz4`, `snappy` or `gzip`, in any case. Any other value stops startup | `zstd` |
+| `DFE_ARCHIVER_COMPRESSION_CODEC` | `compression.codec`, any case. An unknown one stops startup | `zstd` |
 | `DFE_ARCHIVER_FLUSH_BYTES` | `buffer.flush_bytes` | `1048576` |
 | `DFE_ARCHIVER_FLUSH_INTERVAL_SECS` | `buffer.flush_age_secs` | `60` |
 | `DFE_ARCHIVER_MULTIPART_CHUNK_SIZE` | `archive.multipart_chunk_size` | `8388608` |
