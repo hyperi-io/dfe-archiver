@@ -6,8 +6,8 @@
 // License:      BUSL-1.1
 // Copyright:    (c) 2026 HYPERI PTY LIMITED
 
-// A file past one part goes through `object_store`'s `put_multipart`, which on
-// GCS is the XML multipart API alone. fake-gcs-server doesn't have that API, so
+// fake-gcs-server takes neither of `object_store`'s uploads: it answers a whole
+// object's PUT with 400 "invalid uploadType" and has no XML multipart API. So
 // the write tests are #[ignore]d and need a real bucket. The credential and
 // base-URL wiring, and the exists, list and delete paths, run on the emulator
 // against objects the fixture seeds.
@@ -144,14 +144,14 @@ async fn test_create_backend_gcs_url() {
 
 /// Test GCS backend basic operations (create, append, close, exists, delete)
 #[tokio::test]
-#[ignore = "write path needs GCS credentials: object_store uses the XML multipart API and fake-gcs-server does not implement it"]
+#[ignore = "needs a real GCS bucket: fake-gcs-server refuses object_store's uploads, whole or in parts"]
 async fn test_gcs_basic_operations() {
     let (_staging_dir, staging) = common::staging();
     let Some(gcs) = common::acquire_gcs("test_gcs_basic_operations", "archive-test").await else {
         return;
     };
     if !gcs.can_write() {
-        return; // the emulator cannot serve GCS multipart; reason printed
+        return;
     }
 
     let backend = ObjectStoreBackend::new_gcs(
@@ -181,7 +181,7 @@ async fn test_gcs_basic_operations() {
 
 /// Test GCS multipart upload with large file
 #[tokio::test]
-#[ignore = "write path needs GCS credentials: object_store uses the XML multipart API and fake-gcs-server does not implement it"]
+#[ignore = "needs a real GCS bucket: fake-gcs-server refuses object_store's uploads, whole or in parts"]
 async fn test_gcs_multipart_large_file() {
     let (_staging_dir, staging) = common::staging();
     let Some(gcs) = common::acquire_gcs("test_gcs_multipart_large_file", "archive-test").await
@@ -228,7 +228,7 @@ async fn test_gcs_multipart_large_file() {
 
 /// Test GCS with full archive writer and compression
 #[tokio::test]
-#[ignore = "write path needs GCS credentials: object_store uses the XML multipart API and fake-gcs-server does not implement it"]
+#[ignore = "needs a real GCS bucket: fake-gcs-server refuses object_store's uploads, whole or in parts"]
 async fn test_gcs_archive_roundtrip() {
     use dfe_archiver::archive::{ArchiveWriter, RollingPolicy};
     use dfe_archiver::compression::{Codec, Compression};
@@ -287,7 +287,7 @@ async fn test_gcs_archive_roundtrip() {
 
 /// Test GCS rolling by size
 #[tokio::test]
-#[ignore = "write path needs GCS credentials: object_store uses the XML multipart API and fake-gcs-server does not implement it"]
+#[ignore = "needs a real GCS bucket: fake-gcs-server refuses object_store's uploads, whole or in parts"]
 async fn test_gcs_rolling_by_size() {
     use dfe_archiver::archive::{ArchiveWriter, RollingPolicy};
     use dfe_archiver::compression::Compression;

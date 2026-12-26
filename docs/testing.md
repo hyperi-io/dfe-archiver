@@ -25,7 +25,7 @@ Core covers at-least-once delivery against Kafka and an S3 store, SIGKILLs of th
 
 ## What full leaves out
 
-Full adds the ignored tests, and in CI it skips the GCS write tests again (`test.full.rust.skip` in `.hyperi-ci.yaml`). They need a live bucket and credentials (`GCS_BUCKET` with `GCS_SERVICE_ACCOUNT_KEY` or `GOOGLE_APPLICATION_CREDENTIALS`), because fake-gcs-server lacks the XML multipart API `object_store` uploads with. Run them by hand with those in place.
+Full adds the ignored tests, and in CI it skips the GCS write tests again (`test.full.rust.skip` in `.hyperi-ci.yaml`). They need a live bucket and credentials (`GCS_BUCKET` with `GCS_SERVICE_ACCOUNT_KEY` or `GOOGLE_APPLICATION_CREDENTIALS`), because fake-gcs-server refuses `object_store`'s uploads: a whole object with 400 `invalid uploadType`, and it lacks the XML multipart API. Run them by hand with those in place.
 
 ## Test containers
 

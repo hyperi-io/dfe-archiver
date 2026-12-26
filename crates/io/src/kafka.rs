@@ -82,8 +82,9 @@ impl TransportAdapter {
     /// The transport's tokens pair 1:1 with its records, in order, because
     /// [`convert_config`] sets no inbound filter to remove any.
     ///
-    /// With acknowledgements off, the whole batch is committed here, before the
-    /// caller sees it.
+    /// Safe to drop at any point, since nothing is awaited once the batch is
+    /// taken. With acknowledgements off, the caller then commits it with
+    /// [`commit_receipt`](Self::commit_receipt).
     ///
     /// # Errors
     /// [`Error::Shutdown`] once the transport is closed, or a transport error
@@ -99,17 +100,6 @@ impl TransportAdapter {
             })?;
 
         debug!(count = batch.records.len(), "Received batch from Kafka");
-
-        if !self.held
-            && !batch.commit_tokens.is_empty()
-            && let Err(e) = self
-                .transport
-                .release(&batch.commit_tokens, DeliveryStatus::Delivered)
-                .await
-        {
-            // The records are in hand, and a missed commit only re-reads them after a restart.
-            warn!(error = %e, "Commit at receipt failed");
-        }
 
         let messages: Vec<KafkaMessage> = batch
             .records
@@ -131,6 +121,23 @@ impl TransportAdapter {
             messages,
             ..ReceivedBatch::default()
         })
+    }
+
+    /// With acknowledgements off, commit the batch the caller holds. Held, this
+    /// does nothing, because each record commits once it is released.
+    pub async fn commit_receipt(&self, messages: &[KafkaMessage]) {
+        if self.held || messages.is_empty() {
+            return;
+        }
+        let tokens: Vec<KafkaToken> = messages.iter().map(|m| m.token().clone()).collect();
+        // A missed commit only re-reads the records after a restart.
+        if let Err(e) = self
+            .transport
+            .release(&tokens, DeliveryStatus::Delivered)
+            .await
+        {
+            warn!(error = %e, "Commit at receipt failed");
+        }
     }
 
     /// Release the records `tokens` names with `status`.

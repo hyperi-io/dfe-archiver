@@ -62,6 +62,7 @@ use std::task::Poll;
 use std::time::{Duration, Instant};
 use tokio::sync::{Mutex, OwnedMutexGuard, Semaphore};
 use tokio::task::{JoinError, JoinSet};
+use tokio::time::MissedTickBehavior;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, instrument, trace, warn};
 
@@ -1416,8 +1417,10 @@ impl Archiver {
         let mut flush_interval = tokio::time::interval(Duration::from_secs(flush_age_secs.max(1)));
         // Consume the immediate first tick so we don't flush at startup
         flush_interval.tick().await;
+        flush_interval.set_missed_tick_behavior(MissedTickBehavior::Delay);
         // An idle gRPC receive can wait longer than the gauges may go stale.
         let mut gauge_interval = tokio::time::interval(GAUGE_REFRESH);
+        gauge_interval.set_missed_tick_behavior(MissedTickBehavior::Delay);
 
         // An upload that ends can free the spool's disk, and on a full one the next block waits for it.
         let spooled = self.transport.spool_stats().is_some();
@@ -1521,6 +1524,7 @@ impl Archiver {
             messages,
             complete_files,
         } = batch;
+        self.transport.commit_receipt(&messages).await;
         if !messages.is_empty() {
             self.process_messages(messages).await;
         }
@@ -3093,6 +3097,7 @@ mod tests {
     struct BlockUpload {
         blocks: Vec<Vec<u8>>,
         discarded: AtomicBool,
+        quarantined: AtomicBool,
     }
 
     #[async_trait]
@@ -3116,17 +3121,29 @@ mod tests {
         async fn discard(&self) {
             self.discarded.store(true, Ordering::SeqCst);
         }
+
+        async fn quarantine(&self) -> bool {
+            self.quarantined.store(true, Ordering::SeqCst);
+            true
+        }
+    }
+
+    /// How a refused file left the spool.
+    #[derive(Debug, PartialEq, Eq)]
+    enum Left {
+        Deleted,
+        Quarantined,
     }
 
     /// Dead-letter a refused file of `records` records in plain `blocks`, each
     /// allowed `block_limit` bytes, through a file DLQ. Returns what it settled,
-    /// the entries the DLQ holds and whether the file left the spool.
+    /// the entries the DLQ holds and how the file left the spool.
     async fn dead_letter_blocks(
         blocks: &[&[u8]],
         records: u64,
         record_ends: &RecordEnds,
         block_limit: usize,
-    ) -> (Settled, Vec<DlqEntry>, bool) {
+    ) -> (Settled, Vec<DlqEntry>, Left) {
         let manager = scalo::metrics::MetricsManager::with_config(
             scalo::metrics::MetricsConfig::offline("archiver"),
         );
@@ -3155,6 +3172,7 @@ mod tests {
                 .map(|block| compress_block(compression, block).expect("compress"))
                 .collect(),
             discarded: AtomicBool::new(false),
+            quarantined: AtomicBool::new(false),
         };
         let uploader = Uploader {
             block_limit,
@@ -3182,7 +3200,15 @@ mod tests {
                 entries.push(serde_json::from_str::<DlqEntry>(line).expect("a DLQ entry"));
             }
         }
-        (settled, entries, upload.discarded.load(Ordering::SeqCst))
+        let deleted = upload.discarded.load(Ordering::SeqCst);
+        let quarantined = upload.quarantined.load(Ordering::SeqCst);
+        assert_ne!(deleted, quarantined, "the file leaves the spool one way");
+        let left = if deleted {
+            Left::Deleted
+        } else {
+            Left::Quarantined
+        };
+        (settled, entries, left)
     }
 
     /// A refused file goes to the DLQ a record at a time, carrying the
@@ -3220,7 +3246,7 @@ mod tests {
             ),
         ];
         for (case, records, record_ends, expected) in cases {
-            let (settled, entries, discarded) = dead_letter_blocks(
+            let (settled, entries, left) = dead_letter_blocks(
                 &[&first, &second],
                 records,
                 &record_ends,
@@ -3246,7 +3272,11 @@ mod tests {
             let settles = if records == 0 { 6 } else { records };
             assert_eq!(settled.rejected_records, settles, "{case}");
             assert_eq!(settled.dropped_records, 0, "{case}");
-            assert!(discarded, "{case}: the DLQ holds it, so the copy goes");
+            assert_eq!(
+                left,
+                Left::Deleted,
+                "{case}: the DLQ holds it, so the copy goes"
+            );
         }
     }
 
@@ -3264,7 +3294,7 @@ mod tests {
             (block.len() + 1, true),
         ];
         for (limit, read_back) in cases {
-            let (settled, entries, discarded) =
+            let (settled, entries, left) =
                 dead_letter_blocks(&[block], 2, &RecordEnds::new(), limit).await;
             assert_eq!(
                 entries.len(),
@@ -3273,10 +3303,12 @@ mod tests {
             );
             assert_eq!(settled.rejected_records, if read_back { 2 } else { 0 });
             assert_eq!(settled.errored_records, if read_back { 0 } else { 2 });
-            assert!(
-                discarded,
-                "limit {limit}: the file leaves the spool either way"
-            );
+            let expected = if read_back {
+                Left::Deleted
+            } else {
+                Left::Quarantined
+            };
+            assert_eq!(left, expected, "limit {limit}");
         }
     }
 

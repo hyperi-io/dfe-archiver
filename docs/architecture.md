@@ -105,7 +105,7 @@ flowchart LR
 
 ## How data flows
 
-1. Receive takes up to `kafka.batch_size` records a call, 10,000 by default, from a Kafka consumer group or the scalo Push listener. Nothing after it knows which transport delivered them.
+1. Receive takes up to `kafka.batch_size` records a call, 10,000 by default, from a Kafka consumer group or the scalo Push listener. With the intake spool on, it takes one spooled block. Nothing after it knows which transport delivered them.
 2. Route picks each record's destination: its topic, then the value of each routing field, `_org_id` by default on `kafka` and `_source` then `_org_id` on `grpc`.
 3. Buffer holds records in memory per destination and flushes by size, count or age.
 4. Write compresses each flush into that destination's open file. A file rolls at 1 GiB compressed or at the roll interval.

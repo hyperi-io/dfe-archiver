@@ -2311,6 +2311,7 @@ mod tests {
 
     /// The staging total is the disk the files and their manifests take, not
     /// the bytes in them, and a restart counts the same.
+    #[cfg(unix)]
     #[tokio::test]
     async fn the_staging_total_is_the_disk_its_files_take() {
         use std::os::unix::fs::MetadataExt as _;

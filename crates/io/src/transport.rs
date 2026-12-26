@@ -93,6 +93,14 @@ impl SourceTransport {
         }
     }
 
+    /// Commit a received batch where offsets aren't held until release. Call it
+    /// with the batch in hand, outside any `select!` that could drop it.
+    pub async fn commit_receipt(&self, messages: &[KafkaMessage]) {
+        if let Self::Bus(a) = self {
+            a.commit_receipt(messages).await;
+        }
+    }
+
     /// Release the records `tokens` names with `status`.
     ///
     /// On the bus this is the offset commit, up to each partition's lowest

@@ -16,7 +16,7 @@ A record arrives on Kafka or the scalo Push listener, is routed to a destination
 
 Each step is a part in [architecture.md](architecture.md) Figure 2. Here is where each lives in the code.
 
-- Receive (`crates/io/src/transport.rs`) takes up to `kafka.batch_size` records a call, 10,000 by default.
+- Receive (`crates/io/src/transport.rs`) takes up to `kafka.batch_size` records a call, 10,000 by default. With the intake spool on, it takes one spooled block, which holds up to `grpc.recv_buffer_size` records.
 - Route (`crates/core/src/routing/`) picks each record's destination ([Routing](storage.md#routing)).
 - Buffer (`crates/core/src/buffer/`) holds records in memory per destination ([Buffers and writers](#buffers-and-writers)).
 - Write (`crates/core/src/archive/`, `crates/core/src/compression.rs`) compresses each flush into the open file and rolls it.

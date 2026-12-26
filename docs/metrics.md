@@ -50,7 +50,7 @@ Every counter starts at 0 with the process.
 
 ## Gauges
 
-`kafka_lag` isn't inflated by the commit an open file holds. The `intake_spool_*` series are set with `grpc.spool.enabled` alone, and a held record there is one handed on whose archive file isn't complete. Records an earlier process left and this one hasn't replayed show in `intake_spool_backlog_bytes`. The buffer, upload, scaling and rate gauges are set after each batch and about once a second without one. While a failed local write is retried, the retry loop sets them, at most about 5 s apart. A `grpc.recv_timeout_ms` above 1000 slows an idle listener to the shorter of that timeout and `buffer.flush_age_secs`.
+`kafka_lag` isn't inflated by the commit an open file holds. The `intake_spool_*` series are set with `grpc.spool.enabled` alone, and a held record there is one handed on whose archive file isn't complete. Records an earlier process left and this one hasn't replayed show in `intake_spool_backlog_bytes`. The buffer, upload, scaling and rate gauges are set after each batch and about once a second without one. While a failed local write is retried, the retry loop sets them, at most about 5 s apart.
 
 | Metric | What it holds |
 |---|---|
