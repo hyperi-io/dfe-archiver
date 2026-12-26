@@ -1551,7 +1551,7 @@ async fn waiting_uploads_pause_intake_until_the_store_answers() {
     config.transport = TRANSPORT_GRPC.to_string();
     config.grpc.listen = Some(listen.clone());
     config.kafka.batch_size = 10;
-    // A quarter of 4 MiB at 4 KiB an upload, then what one batch, the 64 hot
+    // A quarter of 8 MiB at 8 KiB an upload, then what one batch, the 64 hot
     // buffers and the open writers still turn into files.
     let most_waiting = 256 + 10 + 64 + 16;
     let (manager, metrics) = metrics();
@@ -1571,7 +1571,7 @@ async fn waiting_uploads_pause_intake_until_the_store_answers() {
         Archiver::new(
             SharedConfig::new(config),
             Arc::clone(&metrics),
-            reserving(4 * 1024 * 1024),
+            reserving(8 * 1024 * 1024),
             Some(&governor),
             None,
         )

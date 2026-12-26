@@ -111,9 +111,9 @@ const HOT_BUFFER_MEMORY_SHARE: u64 = 4;
 /// The share of the memory limit waiting uploads may take before intake pauses.
 const WAITING_UPLOADS_MEMORY_SHARE: u64 = 4;
 
-/// The memory one waiting upload is budgeted: its task, its paths and its
-/// block lengths.
-const WAITING_UPLOAD_BYTES: u64 = 4 * 1024;
+/// The memory one waiting upload is budgeted: its task, its paths, its block
+/// lengths and the allocator's rounding.
+const WAITING_UPLOAD_BYTES: u64 = 8 * 1024;
 
 /// The fewest waiting uploads that pause intake, memory permitting.
 const MIN_WAITING_UPLOAD_CAP: u64 = 2048;
@@ -2600,7 +2600,7 @@ mod tests {
     }
 
     /// Waiting uploads are capped at two for each writer, at least 2,048, and
-    /// never at more than a quarter of the memory limit holds at 4 KiB each.
+    /// never at more than a quarter of the memory limit holds at 8 KiB each.
     #[test]
     fn the_waiting_upload_cap_follows_the_writers_within_memory() {
         const GIB: u64 = 1024 * 1024 * 1024;
@@ -2608,8 +2608,8 @@ mod tests {
             (1024, GIB, 2048),
             (1, GIB, 2048),
             (5000, GIB, 10_000),
-            (1_000_000, GIB, 65_536),
-            (1024, 16 * 1024 * 1024, 1024),
+            (1_000_000, GIB, 32_768),
+            (1024, 32 * 1024 * 1024, 1024),
             (1024, 0, 1),
         ] {
             assert_eq!(

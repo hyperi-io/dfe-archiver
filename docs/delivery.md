@@ -137,7 +137,7 @@ As uploads fail or run slowly, three counts grow, each a pressure source on the 
 
 - held records, against a quarter of the memory limit
 - staged bytes, against `buffer.staged_bytes_cap`
-- waiting uploads, against twice `archive.max_writers` and at least 2,048, within a quarter of the memory limit at 4 KiB each
+- waiting uploads, against twice `archive.max_writers` and at least 2,048, within a quarter of the memory limit at 8 KiB each
 
 Past the latch's `pause_above` (0.8 by default) the consumer pauses its partitions and the Push listener sheds pushes with `Unavailable`, so an outage turns into lag, not memory or disk growth. A batch already received still becomes files past the cap, and what the listener queued waits. With self-regulation off nothing pauses, and the archiver logs that at startup.
 
