@@ -45,17 +45,9 @@ async fn produce(broker: &TlsBroker, count: u64) {
     }
 }
 
-/// The records a consumer in `group` reads from [`TOPIC`] within `limit`,
-/// stopping at `want`, built with `SSL_CERT_FILE` naming `ca_file` and
-/// `OPENSSL_CONF` naming `floor`.
-async fn consume(
-    broker: &TlsBroker,
-    group: &str,
-    ca_file: &str,
-    floor: &Path,
-    want: usize,
-    limit: Duration,
-) -> usize {
+/// A consumer of [`TOPIC`] in `group`, built with `SSL_CERT_FILE` naming
+/// `ca_file` and `OPENSSL_CONF` naming `floor`.
+fn consumer(broker: &TlsBroker, group: &str, ca_file: &str, floor: &Path) -> TransportAdapter {
     let config = KafkaConfig {
         brokers: vec![broker.tls.clone()],
         group_id: group.to_string(),
@@ -68,13 +60,16 @@ async fn consume(
         ("SSL_CERT_FILE", Some(OsStr::new(ca_file))),
         ("OPENSSL_CONF", Some(floor.as_os_str())),
     ];
-    let transport = tokio::task::block_in_place(|| {
+    tokio::task::block_in_place(|| {
         temp_env::with_vars(vars, || {
             tokio::runtime::Handle::current().block_on(TransportAdapter::new(&config, None))
         })
     })
-    .expect("transport");
+    .expect("transport")
+}
 
+/// The records `transport` reads within `limit`, stopping at `want`.
+async fn consume(transport: &TransportAdapter, want: usize, limit: Duration) -> usize {
     let deadline = Instant::now() + limit;
     let mut read = 0;
     while read < want && Instant::now() < deadline {
@@ -89,7 +84,6 @@ async fn consume(
             .await
             .expect("release");
     }
-    transport.close().await.expect("close");
     read
 }
 
@@ -130,32 +124,24 @@ async fn a_consumer_trusts_the_broker_ca_named_by_ssl_cert_file() {
     let ca = broker.pki.file("ca.crt");
     // OpenSSL reads the floor file once, when the process first starts it, so
     // a scalo client writes the file before the producer below starts OpenSSL.
-    consume(&broker, "tls-floor", &ca, &floor, 0, Duration::ZERO).await;
+    let trusted = consumer(&broker, "tls-trusted", &ca, &floor);
+    let rogue = broker.pki.file("rogue-ca.crt");
+    let untrusted = consumer(&broker, "tls-untrusted", &rogue, &floor);
     produce(&broker, 20).await;
 
-    let rogue = broker.pki.file("rogue-ca.crt");
-    let read = consume(
-        &broker,
-        "tls-untrusted",
-        &rogue,
-        &floor,
-        1,
-        Duration::from_secs(10),
-    )
-    .await;
+    // Side by side, so the untrusted one has the time a consumer needs on this host.
+    let limit = Duration::from_secs(60);
+    let mut stray = 0;
+    let read = tokio::select! {
+        read = consume(&trusted, 20, limit) => read,
+        read = consume(&untrusted, 1, limit * 2) => { stray = read; 0 }
+    };
+    stray += consume(&untrusted, 1, Duration::from_secs(2)).await;
     assert_eq!(
-        read, 0,
+        stray, 0,
         "a CA that did not sign the broker's certificate verified it"
     );
-
-    let read = consume(
-        &broker,
-        "tls-trusted",
-        &ca,
-        &floor,
-        20,
-        Duration::from_secs(60),
-    )
-    .await;
     assert_eq!(read, 20, "the consumer did not read every record over TLS");
+    trusted.close().await.expect("close");
+    untrusted.close().await.expect("close");
 }
