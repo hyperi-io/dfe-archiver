@@ -223,7 +223,8 @@ impl Router {
         }
 
         let fields = self.expression_fields();
-        let mut destination = String::new();
+        // A path of up to 24 bytes takes no allocation.
+        let mut destination = CompactString::default();
         // A record pushed with no routing key, or an over-long one, has no topic folder.
         if let Some(folder) = self.topic_folder(message, fields.len()) {
             destination.push_str(&folder);
@@ -253,7 +254,7 @@ impl Router {
         })?;
 
         Ok(Routed {
-            destination: CompactString::from(destination),
+            destination,
             fallback_fields,
         })
     }
