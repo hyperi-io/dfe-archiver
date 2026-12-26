@@ -133,7 +133,7 @@ fn reports_guarantee(manager: &MetricsManager, guarantee: &str, reason: &str) ->
 }
 
 /// Poll `condition` every 100 ms until it holds, failing after 45 s.
-async fn wait_until<F, Fut>(what: &str, mut condition: F)
+pub(crate) async fn wait_until<F, Fut>(what: &str, mut condition: F)
 where
     F: FnMut() -> Fut,
     Fut: std::future::Future<Output = bool>,

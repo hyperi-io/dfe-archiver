@@ -16,6 +16,7 @@ How dfe-archiver is built, and how to run it.
 - [How the archiver works](internals.md) -- the pipeline, buffers and writers, rolling and scaling
 - [Where records land](storage.md) -- routing, compression and the storage backends
 - [Delivery](delivery.md) -- at-least-once delivery, the DLQ, shutdown, restart and disk protection
+- [The intake spool](intake-spool.md) -- how `grpc` keeps pushed records on disk, how to size it and how to recover a damaged one
 - [Configuration reference](configuration.md) -- the config cascade and every environment variable
 - [Metrics reference](metrics.md) -- every metric the archiver records itself
 - [dfe-archiver architecture](architecture.md) -- the parts, how a record flows through them, and why

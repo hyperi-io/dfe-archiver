@@ -1336,6 +1336,7 @@ dependencies = [
  "temp-env",
  "tempfile",
  "tokio",
+ "tokio-util",
  "tracing",
  "zstd",
 ]

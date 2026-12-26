@@ -7,8 +7,9 @@
 // Copyright:    (c) 2026 HYPERI PTY LIMITED
 
 use dfe_archiver_core::archive::{PATH_TEMPLATE_PLACEHOLDERS, unknown_placeholders};
-use dfe_archiver_core::config::{Config, ENV_PREFIX, TRANSPORT_GRPC, TRANSPORT_KAFKA};
+use dfe_archiver_core::config::{Config, ENV_PREFIX, GrpcConfig, TRANSPORT_GRPC, TRANSPORT_KAFKA};
 use dfe_archiver_core::{Error, Result};
+use dfe_archiver_io::MAX_SPOOLED_RECORD_BYTES;
 use scalo::compression::{Accepts, Codec};
 use tracing::info;
 
@@ -121,6 +122,7 @@ pub fn validate_config(config: &Config) -> Result<()> {
                     .to_string(),
             ));
         }
+        require_spool(&config.grpc)?;
     } else {
         if config.kafka.brokers.is_empty() {
             return Err(Error::Config("kafka.brokers cannot be empty".to_string()));
@@ -216,6 +218,35 @@ pub fn validate_config(config: &Config) -> Result<()> {
     Ok(())
 }
 
+/// Refuse an intake spool that could take no push, or would answer a push it
+/// had not kept.
+fn require_spool(grpc: &GrpcConfig) -> Result<()> {
+    let spool = &grpc.spool;
+    if !spool.enabled {
+        return Ok(());
+    }
+    let fault = if !grpc.acknowledgements.enabled {
+        "grpc.spool.enabled needs grpc.acknowledgements.enabled: a push is answered once the spool holds it"
+            .to_string()
+    } else if spool
+        .path
+        .as_ref()
+        .is_some_and(|path| path.trim().is_empty())
+    {
+        "grpc.spool.path cannot be empty: leave it unset for the default".to_string()
+    } else if spool.max_bytes == Some(0) {
+        "grpc.spool.max_bytes must be greater than 0: pushes are refused once the spool reaches it"
+            .to_string()
+    } else if grpc.max_message_size > MAX_SPOOLED_RECORD_BYTES {
+        format!(
+            "grpc.max_message_size cannot pass {MAX_SPOOLED_RECORD_BYTES} with grpc.spool.enabled: a larger record does not fit one spool entry"
+        )
+    } else {
+        return Ok(());
+    };
+    Err(Error::Config(fault))
+}
+
 /// Refuse a zero for a count the pipeline cannot run at zero.
 /// `kafka.batch_size` is read by the receive loop on both transports.
 fn require_counts(config: &Config) -> Result<()> {
@@ -243,7 +274,7 @@ fn require_counts(config: &Config) -> Result<()> {
         (
             config.archive.max_concurrent_writes,
             "archive.max_concurrent_writes",
-            "how many batches are written at once, and files closed at once on shutdown",
+            "how many batches are written at once, and files closed at once when every file closes",
         ),
     ] {
         if value == 0 {
@@ -698,6 +729,64 @@ mod tests {
         assert_eq!(config.grpc.listen_tls, None, "no section serves plaintext");
     }
 
+    /// A spool that could take no push, or whose pushes are answered before it
+    /// holds them, is refused with the key to change.
+    #[test]
+    fn an_intake_spool_that_cannot_keep_a_push_is_refused() {
+        let cases = [
+            ("spool: {enabled: true}", None),
+            (
+                "spool: {enabled: true, path: /data/intake, max_bytes: 1}",
+                None,
+            ),
+            ("spool: {enabled: true}, max_message_size: 66060288", None),
+            (
+                "spool: {enabled: true}, max_message_size: 66060289",
+                Some("grpc.max_message_size"),
+            ),
+            (
+                "spool: {enabled: true}, acknowledgements: {enabled: false}",
+                Some("grpc.acknowledgements.enabled"),
+            ),
+            ("spool: {enabled: true, path: ' '}", Some("grpc.spool.path")),
+            (
+                "spool: {enabled: true, max_bytes: 0}",
+                Some("grpc.spool.max_bytes"),
+            ),
+            // Off, none of it is read.
+            (
+                "spool: {max_bytes: 0}, acknowledgements: {enabled: false}",
+                None,
+            ),
+        ];
+        for (grpc, refused) in cases {
+            let config: Config = scalo::yaml::from_str(
+                &format!("transport: grpc\ngrpc: {{{grpc}}}\n"),
+                "config.yaml",
+                scalo::yaml::Profile::Config,
+            )
+            .expect(grpc);
+            match (validate_config(&config), refused) {
+                (Ok(()), None) => {}
+                (Err(e), Some(key)) => assert!(e.to_string().contains(key), "{grpc}: {e}"),
+                (got, _) => panic!("{grpc}: {got:?}"),
+            }
+        }
+    }
+
+    /// The spool is `intake` beside the staged files unless a path is set.
+    #[test]
+    fn the_intake_spool_lives_beside_the_staged_files_by_default() {
+        let mut config = Config::default();
+        config.buffer.spool_dir = "/data".to_string();
+        assert_eq!(
+            config.intake_spool_dir(),
+            std::path::Path::new("/data/intake")
+        );
+        config.grpc.spool.path = Some("/other".to_string());
+        assert_eq!(config.intake_spool_dir(), std::path::Path::new("/other"));
+    }
+
     /// A `grpc.listen_tls` section loads into scalo's server TLS config.
     #[test]
     fn test_direct_transport_listen_tls_loads() {
@@ -1043,6 +1132,12 @@ mod tests {
             None,
             "no offset is held on the direct transport, so nothing to warn about"
         );
+
+        // The spool holds each record until its file completes, as Kafka does.
+        let mut spooled = configured;
+        spooled.grpc.spool.enabled = true;
+        assert!(spooled.holds_offsets());
+        assert_eq!(spooled.long_held_roll_interval(), Some(3600));
     }
 
     /// An operator's roll interval is respected even with offsets held, and a

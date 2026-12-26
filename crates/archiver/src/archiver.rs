@@ -23,7 +23,8 @@
 //! with backoff and jitter until the store takes it, so an outage costs disk
 //! and consumer lag, never records. On Kafka the armed consumer commits each
 //! partition up to its lowest offset not yet released, so one destination's
-//! roll never commits past a record another destination still holds.
+//! roll never commits past a record another destination still holds. The
+//! direct transport's spool drops a block of records on the same rule.
 
 use crate::config::{Config, SharedConfig};
 use crate::metrics::{ArchiverMetrics, DropReason, QuarantineReason, RemovalReason};
@@ -32,12 +33,14 @@ use crate::writers::{Closing, Lookup, SharedWriter, WriterCache};
 use dfe_archiver_core::archive::{ArchiveWriter, FlushStats, PendingFile, RollingPolicy, Settled};
 use dfe_archiver_core::buffer::{StagedBatch, TieredBufferManager};
 use dfe_archiver_core::compression::{Compression, decompress_block};
-use dfe_archiver_core::config::{ArchiveConfig, BufferConfig, HELD_OFFSET_BYTES};
+use dfe_archiver_core::config::{ArchiveConfig, HELD_OFFSET_BYTES};
 use dfe_archiver_core::routing::Router;
 use dfe_archiver_core::storage::{PendingUpload, RecoveredFile, probe_sink};
 use dfe_archiver_core::types::{KafkaMessage, KafkaOffset, OffsetSet};
 use dfe_archiver_core::{Error, Result};
-use dfe_archiver_io::{BackendFactory, ReceivedBatch, SourceTransport, Staging};
+use dfe_archiver_io::{
+    BackendFactory, PushSpool, ReceivedBatch, SourceTransport, SpoolSettings, Staging,
+};
 use futures::StreamExt as _;
 use rayon::prelude::*;
 use scalo::backoff::Backoff;
@@ -52,9 +55,10 @@ use scalo::{AckHeldSource, SelfRegulationGovernor};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
+use std::task::Poll;
 use std::time::{Duration, Instant};
 use tokio::sync::Semaphore;
-use tokio::task::JoinSet;
+use tokio::task::{JoinError, JoinSet};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, instrument, trace, warn};
 
@@ -65,6 +69,10 @@ const DRAIN_IDLE_LIMIT: Duration = Duration::from_secs(5);
 /// How long the shutdown drain waits for staged files to upload. What is still
 /// uploading then is read again after the restart.
 const DRAIN_UPLOAD_LIMIT: Duration = Duration::from_secs(20);
+
+/// How long the shutdown drain waits for the intake spool to drop what was
+/// released and close. What it still holds is archived again after the restart.
+const DRAIN_SPOOL_LIMIT: Duration = Duration::from_secs(5);
 
 /// The directory under `buffer.spool_dir` where object-store files are staged.
 const STAGING_DIR: &str = "uploads";
@@ -114,9 +122,9 @@ fn upload_retry_delay(attempt: u32) -> Duration {
 
 /// Open staging under `buffer.spool_dir` with the spool limits that config and
 /// the volume's size limit give.
-fn open_staging(buffer: &BufferConfig) -> Result<(Staging, SpoolLimits)> {
-    let spool_dir = Path::new(&buffer.spool_dir);
-    let limits = SpoolLimits::from_env(buffer, spool_dir);
+fn open_staging(config: &Config) -> Result<(Staging, SpoolLimits)> {
+    let spool_dir = Path::new(&config.buffer.spool_dir);
+    let limits = SpoolLimits::from_env(config);
     info!(
         staged_bytes_cap = limits.staged_bytes_cap,
         min_free_spool_bytes = limits.min_free_spool_bytes,
@@ -125,6 +133,47 @@ fn open_staging(buffer: &BufferConfig) -> Result<(Staging, SpoolLimits)> {
     );
     let staging = Staging::open(spool_dir.join(STAGING_DIR), limits.quarantine_bytes_cap)?;
     Ok((staging, limits))
+}
+
+/// The intake spool `config` asks for, or `None` with `grpc.spool` off.
+fn push_spool(
+    config: &Config,
+    limits: SpoolLimits,
+    memory_guard: &Arc<MemoryGuard>,
+) -> Option<PushSpool> {
+    if !(config.is_direct() && config.grpc.spool.enabled) {
+        return None;
+    }
+    let settings = SpoolSettings {
+        path: config.intake_spool_dir(),
+        max_bytes: limits.intake_bytes_cap,
+        min_free_bytes: limits.min_free_spool_bytes,
+        block_bytes: config.buffer.flush_bytes,
+    };
+    info!(
+        path = %settings.path.display(),
+        max_bytes = settings.max_bytes,
+        "Each pushed record is kept on disk until its archive file completes"
+    );
+    Some(PushSpool {
+        settings,
+        memory_guard: Arc::clone(memory_guard),
+    })
+}
+
+/// Log and publish the delivery guarantee `transport` gives with this archive.
+fn report_guarantee(
+    transport: &SourceTransport,
+    archive: &ArchiveConfig,
+    metrics: &ArchiverMetrics,
+) {
+    let (guarantee, reason) = transport.guarantee(sink_confirmation(archive));
+    metrics.set_delivery_guarantee(guarantee.as_str(), reason.as_str());
+    info!(
+        guarantee = guarantee.as_str(),
+        reason = reason.as_str(),
+        "pipeline delivery guarantee"
+    );
 }
 
 /// Pause intake as held records or staged bytes near their caps. The staged
@@ -893,6 +942,14 @@ fn spawn_dlq(config: &Config) -> Result<Dlq> {
     Ok(dlq)
 }
 
+/// What an ended upload task settled.
+fn settled_by(joined: std::result::Result<Settled, JoinError>) -> Settled {
+    joined.unwrap_or_else(|e| {
+        error!(error = %e, "An upload task did not finish; its records are read again after a restart");
+        Settled::default()
+    })
+}
+
 /// The tiered buffer on `config`, capped by `memory_limit_bytes`.
 fn hot_buffers(config: &Config, memory_limit_bytes: u64) -> TieredBufferManager {
     let buffer_config = buffer_config(config, memory_limit_bytes);
@@ -1048,7 +1105,7 @@ impl Archiver {
     ///
     /// # Errors
     ///
-    /// Returns an error when the transport, the hot buffers, the dead-letter queue, the staging directory or the destination's store client cannot be set up, or the spool volume has less than `buffer.min_free_spool_bytes` free and staging holds nothing to upload.
+    /// Returns an error when the transport, the hot buffers, the dead-letter queue, the staging directory or the destination's store client cannot be set up, or the spool volume has less than `buffer.min_free_spool_bytes` free with nothing on it to upload or archive.
     pub async fn new(
         shared_config: SharedConfig<Config>,
         metrics: Arc<ArchiverMetrics>,
@@ -1057,15 +1114,11 @@ impl Archiver {
         scaling: Option<Arc<ScalingPressure>>,
     ) -> Result<Self> {
         let config = shared_config.get();
-        let transport = SourceTransport::from_config(&config, governor).await?;
+        let (staging, spool_limits) = open_staging(&config)?;
+        let spool = push_spool(&config, spool_limits, &memory_guard);
+        let transport = SourceTransport::from_config(&config, governor, spool).await?;
 
-        let (guarantee, reason) = transport.guarantee(sink_confirmation(&config.archive));
-        metrics.set_delivery_guarantee(guarantee.as_str(), reason.as_str());
-        info!(
-            guarantee = guarantee.as_str(),
-            reason = reason.as_str(),
-            "pipeline delivery guarantee"
-        );
+        report_guarantee(&transport, &config.archive, &metrics);
 
         let router = Router::new(config.effective_routing());
 
@@ -1099,10 +1152,9 @@ impl Archiver {
             .collect();
 
         let writers = Arc::new(WriterCache::new(config.archive.max_writers));
-        let (staging, spool_limits) = open_staging(&config.buffer)?;
         let backends = BackendFactory::new(&config.archive, &staging)?;
-        let recovered = recover_staging(&staging, transport.holds_offsets(), &metrics)?;
-        staging.ensure_room(spool_limits.min_free_spool_bytes)?;
+        let recovered = recover_staging(&staging, transport.redelivers_staged(), &metrics)?;
+        staging.ensure_room(spool_limits.min_free_spool_bytes, transport.has_backlog())?;
         let held_records = Arc::new(AtomicU64::new(0));
         attach_intake_caps(
             governor,
@@ -1216,16 +1268,21 @@ impl Archiver {
     /// [`Error::Withheld`] once a record could be written neither to local
     /// disk nor to the DLQ: its offset holds the commit below it and nothing
     /// short of a restart reads it again, so consuming on would only grow the
-    /// replay.
+    /// replay. [`Error::IntakeStopped`] once nothing answers pushes any more.
     #[instrument(skip(self))]
     pub async fn run(&self) -> Result<()> {
         info!("Starting archiver main loop");
+        // A gauge reads 0 until it is set, which would say the spool is empty.
+        self.refresh_gauges();
 
         // Aged batches flush on this timer, because process_messages runs only when data arrives.
         let flush_age_secs = self.shared_config.with(|c| c.buffer.flush_age_secs);
         let mut flush_interval = tokio::time::interval(Duration::from_secs(flush_age_secs.max(1)));
         // Consume the immediate first tick so we don't flush at startup
         flush_interval.tick().await;
+
+        // An upload that ends can free the spool's disk, and on a full one the next block waits for it.
+        let spooled = self.transport.spool_stats().is_some();
 
         // The governor's gate inside `recv` pauses intake under memory pressure.
         // The archive drain is never gated, because gating the sink would deadlock the pipeline.
@@ -1270,6 +1327,11 @@ impl Archiver {
                     self.staging.retry_removals().await;
                 }
 
+                mut settled = self.next_upload(), if spooled => {
+                    settled.absorb(self.collect_uploads());
+                    self.release_settled(settled).await;
+                }
+
                 result = async {
                     let batch_size = self.shared_config.with(|c| c.kafka.batch_size);
                     let recv_start = Instant::now();
@@ -1290,6 +1352,7 @@ impl Archiver {
                             info!("The inbound transport closed, exiting main loop");
                             return Ok(());
                         }
+                        Err(e @ Error::IntakeStopped) => return Err(e),
                         Err(e) => {
                             if log_debounced(&self.log_guards.recv_error_last, 5000) {
                                 error!(error = %e, "Failed to receive from the inbound transport (debounced, max 1/5s)");
@@ -1309,11 +1372,30 @@ impl Archiver {
             messages,
             filtered,
             dlq_entries,
+            complete_files,
         } = batch;
         self.route_filter_dlq(dlq_entries, filtered).await;
         if !messages.is_empty() {
             self.process_messages(messages).await;
         }
+        if complete_files {
+            let settled = self.complete_files().await;
+            self.release_settled(settled).await;
+        }
+    }
+
+    /// Write every buffer, complete every file, and return what that settled.
+    async fn complete_files(&self) -> Settled {
+        let batches = self.buffer.flush_all();
+        debug!(
+            batches = batches.len(),
+            total_bytes = batches.iter().map(|b| b.data.len()).sum::<usize>(),
+            "Completing every open file"
+        );
+        let mut settled = self.write_staged(batches).await;
+        settled.absorb(self.await_evictions().await);
+        settled.absorb(self.close_all_writers().await);
+        settled
     }
 
     /// Process a batch of messages: route -> write -> release -> update metrics.
@@ -1566,8 +1648,9 @@ impl Archiver {
     /// Withhold records written nowhere. A source that holds offsets releases
     /// them `Errored`, which keeps them below every later commit and ends the
     /// loop so the restart reads them again. A source that cannot deliver them
-    /// again -- the direct transport, or Kafka with acknowledgements off --
-    /// has already let them go, so they are counted dropped with the reason.
+    /// again -- the direct transport with no spool, or Kafka with
+    /// acknowledgements off -- has already let them go, so they are counted
+    /// dropped with the reason.
     async fn withhold(&self, tokens: Vec<KafkaToken>, records: u64, why: &str) {
         if self.transport.holds_offsets() {
             self.release(tokens, DeliveryStatus::Errored).await;
@@ -1668,14 +1751,19 @@ impl Archiver {
         let mut settled = Settled::default();
         let mut uploads = self.uploads.lock();
         while let Some(joined) = uploads.try_join_next() {
-            match joined {
-                Ok(done) => settled.absorb(done),
-                Err(e) => {
-                    error!(error = %e, "An upload task did not finish; its records are read again after a restart");
-                }
-            }
+            settled.absorb(settled_by(joined));
         }
         settled
+    }
+
+    /// Wait for the next upload to end, and return what it settled. With none
+    /// running this waits for ever, and the loop dispatches between waits.
+    async fn next_upload(&self) -> Settled {
+        std::future::poll_fn(|cx| match self.uploads.lock().poll_join_next(cx) {
+            Poll::Ready(Some(joined)) => Poll::Ready(settled_by(joined)),
+            Poll::Ready(None) | Poll::Pending => Poll::Pending,
+        })
+        .await
     }
 
     /// Wait up to `limit` for the uploads still running, and return what they
@@ -1686,12 +1774,7 @@ impl Archiver {
         let mut settled = Settled::default();
         let waited = tokio::time::timeout(limit, async {
             while let Some(joined) = running.join_next().await {
-                match joined {
-                    Ok(done) => settled.absorb(done),
-                    Err(e) => {
-                        error!(error = %e, "An upload task did not finish; its records are read again after a restart");
-                    }
-                }
+                settled.absorb(settled_by(joined));
             }
         })
         .await;
@@ -1771,6 +1854,9 @@ impl Archiver {
         );
         self.metrics
             .set_staged_bytes(self.staging.bytes().load(Ordering::Relaxed));
+        if let Some(spool) = self.transport.spool_stats() {
+            self.metrics.set_intake_spool(spool);
+        }
 
         self.metrics.set_unique_destinations(self.writers.len());
 
@@ -2182,19 +2268,19 @@ impl Archiver {
         }
         let received = self.drain_source().await;
 
-        let batches = self.buffer.flush_all();
-        info!(
-            received,
-            batches = batches.len(),
-            total_bytes = batches.iter().map(|b| b.data.len()).sum::<usize>(),
-            "Draining buffers"
-        );
-        let mut settled = self.write_staged(batches).await;
-        settled.absorb(self.await_evictions().await);
-        settled.absorb(self.close_all_writers().await);
+        info!(received, "Draining buffers");
+        let settled = self.complete_files().await;
         self.release_settled(settled).await;
         let uploaded = self.await_uploads(DRAIN_UPLOAD_LIMIT).await;
         self.release_settled(uploaded).await;
+        if tokio::time::timeout(DRAIN_SPOOL_LIMIT, self.transport.finish())
+            .await
+            .is_err()
+        {
+            warn!(
+                "The intake spool did not close in time; the restart may archive released records again"
+            );
+        }
 
         if let Err(e) = self.dlq.shutdown().await {
             warn!(error = %e, "DLQ shutdown failed");
@@ -2555,6 +2641,22 @@ impl Archiver {
         } else {
             scalo::health::HealthStatus::Healthy
         }
+    }
+
+    /// Intake-spool status for the `HealthRegistry` callback, or `None` with
+    /// the spool off.
+    ///
+    /// Degraded while it refuses pushes or cannot read its backlog. Never
+    /// Unhealthy, because senders retry a refused push here and only this
+    /// process can free the space.
+    pub fn intake_spool_health(&self) -> Option<scalo::health::HealthStatus> {
+        self.transport.spool_stats().map(|spool| {
+            if spool.degraded {
+                scalo::health::HealthStatus::Degraded
+            } else {
+                scalo::health::HealthStatus::Healthy
+            }
+        })
     }
 }
 

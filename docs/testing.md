@@ -21,7 +21,7 @@ CI runs the suite under nextest (`test.rust.nextest: true`). The metric tests re
 
 Core is everything not `#[ignore]`d in the three shipped crates: their unit tests, and in `crates/archiver/tests/` the smoke tests (`smoke.rs`), the integration tests (`integration/`) and the e2e tests (`e2e/`) against containers the run shares. The bench crate's tests run with `cargo nextest run -p dfe-archiver-bench`.
 
-Core covers at-least-once delivery against Kafka and an S3 store, the disk-full writes (capped with `prlimit`, from util-linux), Azure on Azurite, S3 on LocalStack, the GCS reads on fake-gcs-server, and the Kafka consumer over TLS. Docker is required: a missing daemon fails the run in CI and skips with the reason locally.
+Core covers at-least-once delivery against Kafka and an S3 store, SIGKILLs of the real binary with its intake spool on and off (`e2e/spool_kill.rs`), the disk-full writes (capped with `prlimit`, from util-linux), Azure on Azurite, S3 on LocalStack, the GCS reads on fake-gcs-server, and the Kafka consumer over TLS. Docker is required: a missing daemon fails the run in CI and skips with the reason locally.
 
 ## What full leaves out
 

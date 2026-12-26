@@ -160,6 +160,7 @@ impl TransportAdapter {
             messages,
             filtered,
             dlq_entries: batch.dlq_entries,
+            complete_files: false,
         })
     }
 

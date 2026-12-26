@@ -17,11 +17,12 @@ Delivery makes a closed file durable and only then releases its records, and is 
 | Repo | `hyperi-io/dfe-archiver` |
 | Code | `crates/archiver/src/archiver.rs` |
 | Store code | `crates/io/src/storage.rs` |
+| Spool code | `crates/io/src/spool.rs` |
 | Image | `ghcr.io/hyperi-io/dfe-archiver` |
 | Chart | Thin Helm chart, built from the deployment contract |
-| Config | `buffer.*`, `archive.*` ([reference](configuration.md)) |
+| Config | `buffer.*`, `archive.*`, `grpc.*` ([all](configuration.md)) |
 | Endpoints | `/readyz`, `/metrics` on port 9090 |
-| Metrics | `uploads_pending`, `staged_bytes` ([all](metrics.md)) |
+| Metrics | `staged_bytes`, `intake_spool_records` ([all](metrics.md)) |
 
 A record's offset is released only after its file is synced or uploaded.
 
@@ -116,7 +117,7 @@ flowchart TB
 
 On `kafka` with `kafka.acknowledgements.enabled` (the default) no record is lost as long as the topic holds it. A kill, a failed upload, a failing local disk or a store outage costs duplicates or consumer lag. Kafka's retention deletes records whether or not the archiver has read them, and a commit that falls below the log start resets to the earliest record left, so size retention for the longest outage you will ride out.
 
-One case drops a record: it is rejected for good, by the store, the codec or the nesting check, and no DLQ can take it. That record is counted. On `grpc` the archive copy is at-most-once, because the listener answers each push once its records are queued ([internals.md](internals.md#two-transports-one-pipeline)). How the pipeline gets a record into a file is [internals.md](internals.md).
+One case drops a record: it is rejected for good, by the store, the codec or the nesting check, and no DLQ can take it. That record is counted. On `grpc` the archive copy is at-most-once unless `grpc.spool.enabled` is on ([below](#on-grpc-a-disk-spool-holds-each-record)), because the listener otherwise answers each push once its records are queued in memory. How the pipeline gets a record into a file is [internals.md](internals.md).
 
 ## A record is released when its file is durable
 
@@ -124,15 +125,19 @@ The consumer records every offset it hands out, and the writer holds each record
 
 Default routing on `_org_id` sends one partition's records to several files that complete at different times, so a partition commits up to its lowest offset not yet released. `kafka.acknowledgements.enabled: false` commits each batch at receipt instead, and a kill then loses what the buffers and open files held.
 
-An object-store file is written to `<buffer.spool_dir>/uploads` and uploaded whole once it closes, in a background task the loop collects each cycle, so the loop never waits on the store. A failed upload keeps the staged file and its held offsets and tries again. The waits double from 0.5 s to a 60 s ceiling, each within 20% either side of its step so uploads that failed together spread out. Every attempt is a fresh multipart upload from the staged copy, so it signs its requests afresh however long the store has been down. A failed attempt aborts its upload.
+An object-store file is written to `<buffer.spool_dir>/uploads` and uploaded whole once it closes, in a background task the loop collects each cycle, so the loop never waits on the store. A failed upload keeps the staged file and its held offsets and tries again. The waits double from 0.5 s to a 60 s ceiling, each within 20% either side of its step so uploads that failed together spread out. Every attempt is a fresh multipart upload from the staged copy, so its signature is never stale. A failed attempt aborts its upload.
 
 A staged copy that can't be read back, because it is missing, unreadable by permission or shorter than the bytes staged, moves to `<buffer.spool_dir>/uploads/quarantine` and its offsets are released `Errored`. Any other read error, EIO included, is retried.
 
 ### Holding costs memory
 
-A held record costs about 32 bytes until its file is durable. At 10,000 records a second that is 96 MB over a 300 s roll and 1.15 GB over an hour, so when offsets are held an unset `archive.roll_interval_secs` is 300 s rather than 3600 s. A configured value always wins, and one above 900 logs a startup warning with the cost.
+A held record costs about 32 bytes until its file is durable. At 10,000 records a second that is 96 MB over a 300 s roll and 1.15 GB over an hour, so when offsets are held an unset `archive.roll_interval_secs` is 300 s rather than 3600 s. One set above 900 logs a startup warning with the cost.
 
 As uploads fail, held records and staged bytes grow, so both are pressure sources on the self-regulation latch. Held records read against a quarter of the memory limit at 32 bytes each, and staged bytes against `buffer.staged_bytes_cap`. Past the latch's `pause_above` (0.8 by default) the consumer pauses its partitions and the Push listener sheds pushes with `Unavailable`, so a store outage turns into lag rather than memory or disk growth. With self-regulation off nothing pauses, and the archiver logs that at startup.
+
+## On `grpc` a disk spool holds each record
+
+With `grpc.spool.enabled: true` the listener answers a push once its records are synced to the [intake spool](intake-spool.md). They stay there until the archive files holding them are durable. A restart archives what is left, so a kill costs duplicates.
 
 ## Rejected for good goes to the DLQ
 
@@ -146,7 +151,7 @@ Before any write, `Dlq::refusal` screens each entry. The Kafka backend is the on
 
 With the DLQ off, as it always is on `grpc`, a rejected batch or file is released `Dropped` with its reason. A failed DLQ write is released `Errored`, because it can clear. Inbound-filter dead letters are screened the same way, and one no backend can hold is dropped, because the filter routed it out of the archive by policy.
 
-Every dropped record is counted in `messages_dropped_total` under one `reason`: `refused` (the store or the codec, with the DLQ off), `dlq_too_large`, `too_deep` (nested past the parse depth, with the DLQ off) or `unreplayable`.
+Every dropped record is counted in `messages_dropped_total` under one `reason` ([metrics.md](metrics.md#reason-labels)).
 
 ## A local write that fails is held, never dropped
 
@@ -154,11 +159,11 @@ A local write that fails in a way that can clear, a full or failing disk or stag
 
 As it waits, a file the write rolled uploads at once, and another destination's file closes at its roll interval and uploads, because nothing but the store taking files frees a full staging disk. [Shutdown](#shutdown-and-restart) puts a deadline on the retries. A file that can't be cut back, or can't complete because its sync or staging failed, is given up, with its offsets `Errored`.
 
-Nothing reads an `Errored` span again short of a restart or rebalance, and scalo's consumer can't seek back to the commit floor, so the loop ends with `Error::Withheld`. The process drains, exits non-zero, and the restart reads again from the committed offset. A source that can't deliver the records again, `grpc` or `kafka` with acknowledgements off, let them go at receipt, so they are counted in `messages_dropped_total{reason="unreplayable"}` instead.
+Nothing reads an `Errored` span again short of a restart or rebalance, and scalo's consumer can't seek back to the commit floor, so the loop ends with `Error::Withheld`. The process drains, exits non-zero, and the restart reads again from the committed offset. On `grpc` the spool holds them the same way. A source that can't deliver the records again, `grpc` with no spool or `kafka` with acknowledgements off, let them go at receipt, so they are counted in `messages_dropped_total{reason="unreplayable"}` instead.
 
 ## Failures and what they cost
 
-What each failure does on `kafka`, and what happens to its records:
+What each failure costs on `kafka`:
 
 | Failure | Outcome | Records |
 |---|---|---|
@@ -180,22 +185,22 @@ Duplicates run to one roll interval plus the pending uploads.
 
 The run loop stops first. The drain then closes the source, so the Push listener stops answering and the Kafka consumer stops fetching but can still commit, and receives until the source reports it is empty, so every push answered before the drain is written. A source that returns nothing for 5 s without reporting empty ends the drain.
 
-Buffers flush into their files. Failing writes share one deadline, 10 s after the first failure since shutdown began. A batch still failing then is released `Errored`, or counted as `unreplayable` where the source can't deliver it again. Evicted writers finish closing, every open file completes and the uploads get 20 s. A file still uploading after that keeps its offsets unreleased and its staged copy on disk.
+Buffers flush into their files. Failing writes share one deadline, 10 s after the first failure since shutdown began. A batch still failing then is released `Errored`, or counted as `unreplayable` where the source can't deliver it again. Evicted writers finish closing, every open file completes and the uploads get 20 s. A file uploading after that keeps its offsets unreleased and its staged copy on disk. The intake spool then drops what was released and closes.
 
 A completed staged file has a manifest beside it, `<name>.part.json`, with its object path and the length of each block. At startup the staging directory is settled before anything further is staged:
 
 - On `kafka` with acknowledgements on, every staged file is removed, because its records are read again from the committed offset.
-- On `grpc`, or with acknowledgements off, nothing delivers those records again. A file with a manifest that matches its size is uploaded. One never completed, or with an unreadable manifest, moves to `<buffer.spool_dir>/uploads/quarantine` for an operator.
+- On `grpc`, or with acknowledgements off, a file can hold records nothing delivers again. A file with a manifest that matches its size is uploaded. One never completed, or with an unreadable manifest, moves to `<buffer.spool_dir>/uploads/quarantine` for an operator.
 
-Quarantine holds at most `buffer.quarantine_bytes_cap`, and a file past it is removed. Each outcome is counted in `staged_files_recovered_total`, `staged_files_quarantined_total{reason}` and `staged_files_removed_total{reason}`.
+Each outcome is counted in `staged_files_recovered_total`, `staged_files_quarantined_total{reason}` or `staged_files_removed_total{reason}`.
 
 ## Disk stays under the spool volume's limit
 
-Archive files on local disk are the open file of a local destination, and under `<buffer.spool_dir>/uploads` the staged copy of each object-store file until the store takes it, with the quarantine beside them. The DLQ's file backend also writes locally, under `/var/spool/dfe/dlq`, when `dlq.mode` uses it.
+Archive files on local disk are the open file of a local destination, and under `<buffer.spool_dir>/uploads` the staged copy of each object-store file until the store takes it, with the quarantine beside them. The intake spool is `<buffer.spool_dir>/intake` on the same volume. The DLQ's file backend, when used, writes under `/var/spool/dfe/dlq`.
 
-1. At startup the archiver doesn't start with less than `buffer.min_free_spool_bytes` free on the staging volume, read once staging is settled. When it kept complete files to upload it starts anyway and warns, because nothing but a running archiver uploads them.
+1. The archiver doesn't start with less than `buffer.min_free_spool_bytes` free on the staging volume, read once staging is settled. When it kept complete files to upload, or the intake spool holds records, it starts anyway and warns, because only a running archiver clears either.
 2. Staged bytes pause intake at the latch's `pause_above` share of `buffer.staged_bytes_cap`, which sits under the volume's `emptyDir` limit, past which kubelet evicts the pod.
 3. Quarantine holds at most `buffer.quarantine_bytes_cap`, and a file past it is removed and counted.
-4. A local write that finds the disk full is held and retried, never dropped, as uploads free the staging disk.
+4. The intake spool refuses pushes past `grpc.spool.max_bytes`, and as free space falls below `buffer.min_free_spool_bytes`.
 
-`staged_bytes` and `uploads_pending` show what is waiting for the store ([metrics.md](metrics.md)).
+`staged_bytes` and `uploads_pending` show what waits for the store, and `intake_spool_bytes` what the spool holds ([metrics.md](metrics.md)).

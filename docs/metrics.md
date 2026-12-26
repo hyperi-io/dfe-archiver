@@ -14,7 +14,7 @@ The metrics listener, `0.0.0.0:9090` by default, serves `/metrics`, `/livez`, `/
 
 ## Counters
 
-Every counter starts at 0 with the process. `archive_errors_total` leaves out the closes that end a shutdown, which are logged.
+Every counter starts at 0 with the process. `archive_errors_total` leaves out a close that fails when every file closes, at shutdown or as the intake spool replays on a full disk. Each one is logged.
 
 | Metric | What it counts |
 |---|---|
@@ -38,16 +38,19 @@ Every counter starts at 0 with the process. `archive_errors_total` leaves out th
 | `staged_files_recovered_total` | Complete staged files from a previous process, at startup |
 | `staged_files_quarantined_total{reason}` | Staged files moved to quarantine, by reason |
 | `staged_files_removed_total{reason}` | Staged files removed at startup, by reason |
+| `intake_spool_replayed_total` | Records an earlier process left there, replayed by this one |
+| `intake_spool_refused_total` | Pushed records the intake spool could not keep |
+| `intake_spool_missing_total` | Records lost with a block damaged on disk |
 
 ## Reason labels
 
-- `messages_dropped_total`: `refused` (the store or the codec, with the DLQ off), `dlq_too_large`, `too_deep` (with the DLQ off) or `unreplayable` (written nowhere, on `grpc` or with acknowledgements off).
+- `messages_dropped_total`: `refused` (the store or the codec, with the DLQ off), `dlq_too_large`, `too_deep` (with the DLQ off) or `unreplayable` (written nowhere, on `grpc` with the intake spool off or with acknowledgements off).
 - `staged_files_quarantined_total`: `unreadable`, `incomplete`, `corrupt` or `no_store`.
 - `staged_files_removed_total`: `replayed` or `quarantine_full`.
 
 ## Gauges
 
-`kafka_lag` isn't inflated by the commit an open file holds. The buffer, upload, scaling and rate gauges are set after each batch and about once a second without one. While a failed local write is retried, the retry loop sets them, at most about 5 s apart. A `grpc.recv_timeout_ms` above 1000 slows an idle listener to the shorter of that timeout and `buffer.flush_age_secs`.
+`kafka_lag` isn't inflated by the commit an open file holds. The `intake_spool_*` series are set with `grpc.spool.enabled` alone, and a held record there is one whose archive file isn't complete. The buffer, upload, scaling and rate gauges are set after each batch and about once a second without one. While a failed local write is retried, the retry loop sets them, at most about 5 s apart. A `grpc.recv_timeout_ms` above 1000 slows an idle listener to the shorter of that timeout and `buffer.flush_age_secs`.
 
 | Metric | What it holds |
 |---|---|
@@ -60,6 +63,10 @@ Every counter starts at 0 with the process. `archive_errors_total` leaves out th
 | `unique_destinations` | Archive writers open, one per destination |
 | `uploads_pending` | Staged files the store hasn't confirmed |
 | `staged_bytes` | Bytes staged and not yet uploaded |
+| `intake_spool_bytes` | Bytes the intake spool holds on disk |
+| `intake_spool_records` | Held records handed on from the intake spool |
+| `intake_spool_oldest_seconds` | Age of the oldest held record |
+| `intake_spool_set_aside` | Damaged queues and unreadable blocks set aside |
 | `compression_ratio` | Compressed over uncompressed bytes of the last batch written |
 | `events_per_second` | Records received per second, 0 when none arrive |
 | `pipeline_last_batch_timestamp_seconds` | Unix time of the last batch processed |

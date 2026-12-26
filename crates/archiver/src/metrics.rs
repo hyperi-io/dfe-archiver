@@ -6,6 +6,7 @@
 // License:      BUSL-1.1
 // Copyright:    (c) 2026 HYPERI PTY LIMITED
 
+use dfe_archiver_io::SpoolStats;
 use metrics::{counter, gauge, histogram};
 use scalo::metrics::groups::{AppMetrics, BufferMetrics, ConsumerMetrics, SinkMetrics};
 use scalo::metrics::{FlushTrigger, MetricsManager, ServiceMetrics, TransportKind};
@@ -164,6 +165,7 @@ impl ArchiverMetrics {
             "Total messages received from Kafka",
         );
         Self::register_delivery(manager);
+        Self::register_intake_spool(manager);
         let _ = manager.counter("messages_dlq_total", "Total messages sent to DLQ");
         let _ = manager.counter("files_created_total", "Total archive files created");
         let _ = manager.counter("files_closed_total", "Total archive files closed (rolled)");
@@ -249,6 +251,43 @@ impl ArchiverMetrics {
             sink: Some(sink),
             eps_counter: AtomicU64::new(0),
             eps_last_update: parking_lot::Mutex::new(Instant::now()),
+        }
+    }
+
+    /// Register what the direct transport's intake spool holds and has done.
+    fn register_intake_spool(manager: &MetricsManager) {
+        for (name, description) in [
+            ("intake_spool_bytes", "Bytes the intake spool holds on disk"),
+            (
+                "intake_spool_records",
+                "Records the intake spool holds until their archive files complete",
+            ),
+            (
+                "intake_spool_oldest_seconds",
+                "Age of the oldest record the intake spool holds",
+            ),
+            (
+                "intake_spool_set_aside",
+                "Damaged queues and unreadable blocks set aside under the intake spool, which can hold answered records",
+            ),
+        ] {
+            let _ = manager.gauge(name, description);
+        }
+        for (name, description) in [
+            (
+                "intake_spool_replayed_total",
+                "Records a previous process left in the intake spool, archived by this one",
+            ),
+            (
+                "intake_spool_refused_total",
+                "Pushed records refused because the intake spool could not keep them, for the sender to retry",
+            ),
+            (
+                "intake_spool_missing_total",
+                "Records lost from the intake spool to a damaged block on disk",
+            ),
+        ] {
+            let _ = manager.counter(name, description);
         }
     }
 
@@ -392,6 +431,17 @@ impl ArchiverMetrics {
     /// Publish the bytes of staged files not yet uploaded.
     pub fn set_staged_bytes(&self, staged_bytes: u64) {
         gauge!("staged_bytes").set(staged_bytes as f64);
+    }
+
+    /// Publish what the intake spool holds and has done.
+    pub fn set_intake_spool(&self, spool: SpoolStats) {
+        gauge!("intake_spool_bytes").set(spool.bytes as f64);
+        gauge!("intake_spool_records").set(spool.records as f64);
+        gauge!("intake_spool_oldest_seconds").set(spool.oldest_secs as f64);
+        gauge!("intake_spool_set_aside").set(spool.set_aside as f64);
+        counter!("intake_spool_replayed_total").absolute(spool.replayed);
+        counter!("intake_spool_refused_total").absolute(spool.refused);
+        counter!("intake_spool_missing_total").absolute(spool.missing);
     }
 
     // -- Layer 3: Archiver-specific -----------------------------------

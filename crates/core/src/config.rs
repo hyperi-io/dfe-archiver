@@ -7,6 +7,7 @@
 // Copyright:    (c) 2026 HYPERI PTY LIMITED
 
 use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 
 use crate::buffer::DEFAULT_SPOOL_DIR;
 use scalo::compression::{Codec, Compression};
@@ -160,6 +161,10 @@ pub const SHORT_ROLL_INTERVAL_SECS: u64 = 300;
 /// record at receipt, which is `kafka.acknowledgements.enabled: false`.
 pub const DEFAULT_ROLL_INTERVAL_SECS: u64 = 3600;
 
+/// Where the intake spool lives under `buffer.spool_dir` when `grpc.spool.path`
+/// is unset.
+const INTAKE_SPOOL_DIR: &str = "intake";
+
 /// A roll interval above this, with offsets held, is warned about at startup.
 pub const HELD_OFFSETS_ROLL_WARN_SECS: u64 = 900;
 
@@ -190,11 +195,26 @@ impl Config {
         self.buffer.flush_bytes.saturating_add(record)
     }
 
-    /// Whether the Kafka consumer holds each offset until the archive file
-    /// holding its record completes.
+    /// Whether each record is held at its source until the archive file
+    /// holding it completes: the Kafka consumer keeps its offset, and the
+    /// direct transport's spool keeps the record.
     #[must_use]
     pub fn holds_offsets(&self) -> bool {
-        !self.is_direct() && self.kafka.acknowledgements.enabled
+        if self.is_direct() {
+            self.grpc.spool.enabled
+        } else {
+            self.kafka.acknowledgements.enabled
+        }
+    }
+
+    /// The intake spool's directory: `grpc.spool.path` when set, otherwise one
+    /// beside the staged files, on the volume the deployment already mounts.
+    #[must_use]
+    pub fn intake_spool_dir(&self) -> PathBuf {
+        self.grpc.spool.path.as_ref().map_or_else(
+            || Path::new(&self.buffer.spool_dir).join(INTAKE_SPOOL_DIR),
+            PathBuf::from,
+        )
     }
 
     /// The roll interval in force: `archive.roll_interval_secs` when set,
@@ -283,13 +303,42 @@ pub struct GrpcConfig {
     /// Maximum message size in bytes.
     pub max_message_size: usize,
 
-    /// The listener answers each push once its records are queued, with this
-    /// on or off: a record is released only when its archive file completes, at
-    /// the roll interval, long after any sender's deadline. So the archive copy
-    /// on this transport is at-most-once, and `enabled: false` only changes the
-    /// reason `pipeline_delivery_guarantee` reports, from `sink_cannot_confirm`
-    /// to `acks_disabled`.
+    /// With `spool` on, each push is answered once its records are on disk,
+    /// and this has to stay on. With it off, the listener answers once they
+    /// are queued in memory, with this on or off: a record is released only
+    /// when its archive file completes, at the roll interval, long after any
+    /// sender's deadline. The archive copy is then at-most-once, and
+    /// `enabled: false` only changes the reason `pipeline_delivery_guarantee`
+    /// reports, from `sink_cannot_confirm` to `acks_disabled`.
     pub acknowledgements: AcknowledgementsConfig,
+
+    /// Keep each pushed record on disk until its archive file is complete.
+    pub spool: GrpcSpoolConfig,
+}
+
+/// The disk spool of the direct transport.
+///
+/// A push is answered once its records are written and synced here, and they
+/// are removed once the archive files holding them are complete. A restart
+/// archives what is left, so a kill can duplicate records and lose none that
+/// were answered.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(default)]
+pub struct GrpcSpoolConfig {
+    /// Off by default: records wait in memory, and a kill loses them. On, the
+    /// directory has to outlive the pod for a lost pod's records to be kept,
+    /// and only one archiver may use it.
+    pub enabled: bool,
+
+    /// The spool's directory. Unset, it is `intake` under `buffer.spool_dir`.
+    pub path: Option<String>,
+
+    /// Bytes on disk past which pushes are refused as `Unavailable`, until
+    /// uploads free some. Unset, it is five ninths of the spool budget, and
+    /// `buffer.staged_bytes_cap` drops from eight ninths to three. With no
+    /// volume limit declared it is 5 GiB. Set it below the volume's size, with
+    /// room left for the staged and quarantined files beside it.
+    pub max_bytes: Option<u64>,
 }
 
 impl Default for GrpcConfig {
@@ -302,6 +351,7 @@ impl Default for GrpcConfig {
             recv_timeout_ms: 100,
             max_message_size: 16 * 1024 * 1024,
             acknowledgements: AcknowledgementsConfig::default(),
+            spool: GrpcSpoolConfig::default(),
         }
     }
 }
@@ -466,7 +516,8 @@ pub struct ArchiveConfig {
     pub max_writers: usize,
 
     /// Batches written at once across destinations, and files closed at once
-    /// on shutdown. Each write compresses one flush in memory, so a small
+    /// when every file closes: at shutdown, or as the intake spool replays on
+    /// a full disk. Each write compresses one flush in memory, so a small
     /// memory limit or a high `compression.level` wants fewer. Must be above 0.
     pub max_concurrent_writes: usize,
 
@@ -610,13 +661,16 @@ pub struct BufferConfig {
     /// Staged bytes past which intake pauses, and it must be above 0. Unset,
     /// it is eight ninths of the spool budget, which is 90% of the size limit
     /// the deployment declares for the volume under `spool_dir` (8 GiB on the
-    /// 10Gi default). With no limit declared it is 8 GiB. Past the volume's
-    /// limit kubelet evicts the pod.
+    /// 10Gi default). With no limit declared it is 8 GiB. With `grpc.spool`
+    /// on it is three ninths, or 3 GiB. Past the volume's limit kubelet evicts
+    /// the pod.
     pub staged_bytes_cap: Option<u64>,
 
     /// Free bytes the spool volume needs at startup when staging holds
-    /// nothing to upload. Unset, it is one ninth of the spool budget (1 GiB on
-    /// the 10Gi default), or 1 GiB with no declared limit.
+    /// nothing to upload and the intake spool nothing to archive. With
+    /// `grpc.spool` on, pushes are refused while less is free. Unset, it is one
+    /// ninth of the spool budget (1 GiB on the 10Gi default), or 1 GiB with no
+    /// declared limit.
     pub min_free_spool_bytes: Option<u64>,
 
     /// Bytes the quarantine directory under `uploads/` may hold before a file

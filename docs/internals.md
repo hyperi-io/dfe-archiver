@@ -29,11 +29,11 @@ Each step is a part in [architecture.md](architecture.md) Figure 2. Here is wher
 | `transport` | How records arrive | Release point |
 |---|---|---|
 | `kafka` | a consumer group over the topics | the offset commit, once the record's file completes |
-| `grpc` | the scalo Push listener, from the previous stage | none: the push was answered when its records were queued |
+| `grpc` | the scalo Push listener, from the previous stage | the drop from the disk spool, or none with the spool off |
 
 On `kafka` an empty `kafka.topics` turns on discovery, re-read every `kafka.topic_refresh_secs`, so a source added later is archived without a restart. It takes every topic `kafka.topic_exclude` keeps, by default all but Kafka's internal and `_dlq` topics, narrowed by `kafka.topic_include` when set. Where a source has both `<name>_land` and `<name>_load`, it keeps `_land`, the record as it arrived, where dfe-loader keeps `_load`.
 
-`grpc` lets a deployment with no broker still archive. The previous stage pushes each record to the listener on `grpc.listen`, by default `0.0.0.0:6000`, the contract's push port. The listener answers a push once its records are queued, because a record is released when its file completes, long after any sender's deadline. So the archive copy on `grpc` is at-most-once, and `pipeline_delivery_guarantee` reports `best_effort` with reason `sink_cannot_confirm`, or `acks_disabled` under `grpc.acknowledgements.enabled: false`. There is no broker to dead-letter to, so the DLQ is off.
+`grpc` lets a deployment with no broker still archive. The previous stage pushes each record to the listener on `grpc.listen`, by default `0.0.0.0:6000`, the contract's push port. A record is released when its file completes, long after any sender's deadline, so no push can wait for that. With `grpc.spool.enabled` a push is answered once its records are on disk in the [intake spool](intake-spool.md), and `pipeline_delivery_guarantee` reports `at_least_once_local`. With it off, the default, a push is answered once its records are queued in memory. The archive copy is then at-most-once, and the guarantee reads `best_effort` with reason `sink_cannot_confirm`, or `acks_disabled` under `grpc.acknowledgements.enabled: false`. There is no broker to dead-letter to, so the DLQ is off.
 
 `grpc.listen_tls` serves the listener over TLS. It is scalo's server `tls` section, with `profile`, `cert_file`, `key_file`, `ca_files` and `client_auth` (scalo-rs `docs/api/tls.md`). Unset, the listener serves plaintext, which production (`APP_ENV=production`) refuses off loopback unless `grpc.allow_insecure_transport` is `true`.
 
@@ -43,11 +43,11 @@ The binary compiles in scalo's `transport-kafka` and `transport-grpc` alone, and
 
 An archiver with no `archive.destination` starts anyway. It stays Ready, serves `/livez`, `/readyz` and `/metrics`, opens no broker connection, binds no listener, logs the reason once, reports the `work_config` health component `Degraded` and holds `pipeline_idle` at 1. A change to the `--config` file, or a SIGHUP, reloads the config, and one that names a destination starts the pipeline with no restart. The gate is scalo's (`scalo::lifecycle`), and the predicate is `Config::idle_reason`.
 
-Startup rejects a structural fault, destination or not: an unknown transport, `grpc` with no listen address, `kafka` with no brokers, or a codec or routing mode that doesn't exist.
+Startup rejects a structural fault, destination or not: an unknown transport, `grpc` with no listen address, `kafka` with no brokers, `grpc.spool` on with `grpc.acknowledgements` off, or a codec or routing mode that doesn't exist.
 
 ## Buffers and writers
 
-Each destination gets a hot buffer in memory and an archive writer with one open file. Nothing spills to disk ahead of the writers.
+Each destination gets a hot buffer in memory and an archive writer with one open file. Nothing spills to disk ahead of the writers but the intake spool's copy on `grpc`.
 
 - At most 64 destinations buffer at once. A record for another first flushes the buffer that has gone longest without one, counted in `hot_buffer_evictions_total`.
 - A buffer flushes at `buffer.flush_bytes` plus one record, at `buffer.flush_records`, or once its first record is `buffer.flush_age_secs` old.
@@ -67,12 +67,13 @@ Each destination gets a hot buffer in memory and an archive writer with one open
 | `buffer.staged_bytes_cap` | 8/9 of the spool budget | Staged bytes past which intake pauses. Must be above 0 |
 | `buffer.min_free_spool_bytes` | 1/9 of the spool budget | Free bytes needed at startup |
 | `buffer.quarantine_bytes_cap` | 1/9 of the spool budget | Bytes the quarantine directory may hold |
+| `grpc.spool.max_bytes` | 5/9 of the spool budget | Bytes the intake spool may hold, when it is on |
 | `archive.max_writers` | 1024 | Archive writers open at once, closing ones included |
-| `archive.max_concurrent_writes` | 64 | Batches written at once and files closed at once on shutdown |
+| `archive.max_concurrent_writes` | 64 | Batches written at once, and files closed at once |
 
-Each write compresses one flush in memory, so lower `archive.max_concurrent_writes` under a small memory limit. Each upload part is `archive.multipart_chunk_size`. `buffer.min_free_spool_bytes` is checked when staging holds nothing to upload. The 64-buffer count and the quarter share are fixed, not configured.
+Each write compresses one flush in memory, so lower `archive.max_concurrent_writes` under a small memory limit. It bounds closes at shutdown and as the intake spool replays on a full disk. Each upload part is `archive.multipart_chunk_size`. `buffer.min_free_spool_bytes` is checked when nothing is left to upload or archive, and before each push the intake spool takes. The 64-buffer count and the quarter share are fixed.
 
-The spool budget is 90% of the size limit declared for the spool volume, which the chart passes in `SCALO_WRITABLE_PATH_LIMITS` for each `emptyDir` with a `sizeLimit`. So the three caps are 80%, 10% and 10% of that limit, 8, 1 and 1 GiB on the contract's 10Gi volume, and a larger volume raises all three. With no limit declared, as in docker or on a bare host, they are 8, 1 and 1 GiB. A key that is set wins.
+The spool budget is 90% of the size limit declared for the spool volume, which the chart passes in `SCALO_WRITABLE_PATH_LIMITS` for each `emptyDir` with a `sizeLimit`. So the three caps are 80%, 10% and 10% of that limit, 8, 1 and 1 GiB on the contract's 10Gi volume, and a larger volume raises all three. With no limit declared, as in docker or on a bare host, they are 8, 1 and 1 GiB. A key that is set wins. With `grpc.spool.enabled` the 80% is split, 50% to the intake spool and 30% to staged files. The chart declares no limit for a persistent volume claim, so give the pod `SCALO_WRITABLE_PATH_LIMITS` as `<path>=<size>` there, or set the caps.
 
 ## Files roll by compressed size or age
 
@@ -101,6 +102,6 @@ The deployment contract's ScaledObject scales on CPU alone and declares no raw K
 
 `scaling_pressure` is scalo's weighted composite of the three terms `scaling_components()` registers in `crates/archiver/src/lib.rs`, served at `/scaling/pressure`. `kafka_lag` is the consumer's position lag, records past its read position, because the committed-offset lag grows by up to a roll interval of intake as long as open files hold their commit. On `grpc` nothing sets it, so it stays at zero.
 
-`buffer_depth` is the larger of the records whose offsets this pod holds over their cap and the staged bytes over theirs, because either one pauses intake. It gives all 30 points at `self_regulation.pause_above` of a cap, 0.8 by default. On `grpc`, or with `kafka.acknowledgements.enabled: false`, the pod holds no offsets and the term reads staged bytes alone. Those stay at zero for a `file://` destination.
+`buffer_depth` is the larger of the records whose offsets this pod holds over their cap and the staged bytes over theirs, because either one pauses intake. It gives all 30 points at `self_regulation.pause_above` of a cap, 0.8 by default. On `grpc` with the intake spool off, or with `kafka.acknowledgements.enabled: false`, the pod holds no offsets and the term reads staged bytes alone. Those stay at zero for a `file://` destination.
 
 `memory` is the guard's pressure ratio. An open sink circuit zeroes the composite. scalo's memory gate (`scaling.memory_gate_threshold`) sets the composite to 100, and reads the memory guard only with `scaling.runtime_feed: true`, which is off by default.
