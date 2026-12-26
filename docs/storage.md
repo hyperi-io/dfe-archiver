@@ -21,14 +21,18 @@ routing:
   mode: expression
   expression_fields:
     - _org_id
-    - event_type
+    - _source
 ```
 
-With those fields, `{"_org_id": "acme", "event_type": "login", "data": {}}` on topic `events` lands under `events/acme/login`. A field `tags.category` reads `{"tags": {"category": "security"}}` and the record lands under `events/security`.
+With those fields, `{"_org_id": "acme", "_source": "cisco_ios.log", "data": {}}` on topic `events` lands under `events/acme/cisco_ios.log`. A field `tags.category` reads `{"tags": {"category": "security"}}` and the record lands under `events/security`.
+
+Each combination of values gets a file of its own, so pick fields with few distinct values, because every file costs disk, memory and a store request however small it is.
 
 On `grpc` the topic is the push's routing key, and dfe-receiver sends none, so there is no topic folder. With the default fields `{"_source": "cisco_ios.log", "_org_id": "acme"}` lands under `cisco_ios.log/acme`. Under `mode: topic` a record with no key lands under `routing.default_segment`.
 
-A number keeps its text as written, so `1.50` stays `1.50`. A field the record lacks, or holds as null, blank, an object, an array or more than 255 bytes, takes `routing.default_segment`, which is `default`, the id dfe-receiver gives the default org. Each is counted in `routing_fallback_total{field}` and warned at most once a minute. A record that is not a JSON object, or is malformed before its last routing field, goes under its topic, or `routing.default_segment` when it has none, counted in `routing_errors_total`. A topic past 255 bytes counts as none.
+A number keeps its text as written, so `1.50` stays `1.50`. A field the record lacks, or holds as null, blank, an object or an array, takes `routing.default_segment`, which is `default`, the id dfe-receiver gives the default org. So does a value past 255 bytes once encoded, or one that would take the whole key past the 1,024 bytes a store accepts. Each is counted in `routing_fallback_total{field}` and warned at most once a minute.
+
+A record that is not a JSON object, or is malformed before its last routing field, goes under its topic, or `routing.default_segment` when it has none, counted in `routing_errors_total`. A topic too long by the same limits counts as none.
 
 Every segment, the topic and each value, is encoded before it becomes part of a path, so a value never names another directory. Letters, digits, `-`, `_` and `.` pass through. Every other byte is written `=XX` in upper-case hex, `=` itself included, so `a/b` becomes `a=2Fb` and two values never share a name. The empty value is written `=`, and `.` and `..` become `=2E` and `=2E=2E`. Every backend rejects an absolute path, or one with a `.` or `..` segment, for good.
 

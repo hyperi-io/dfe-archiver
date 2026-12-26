@@ -8,6 +8,7 @@
 
 use crate::compression::{Compression, compress_block};
 use crate::config::ArchiveConfig;
+use crate::routing::encoded_len;
 use crate::storage::{Closed, PendingUpload, StorageBackend, unique_token};
 use crate::types::OffsetSet;
 use crate::{Error, Result};
@@ -178,6 +179,29 @@ pub fn unknown_placeholders(template: &str) -> Vec<String> {
     }
 
     unknown
+}
+
+/// The most bytes a key takes after `<routed destination>/`, with every time
+/// and file number at its widest.
+#[must_use]
+pub fn longest_key_tail(config: &ArchiveConfig, compression: Compression) -> usize {
+    const NUMBER: usize = "18446744073709551615".len();
+    const TOKEN: usize = "0123456789abcdef".len();
+
+    let mut stem = config.path_template.clone();
+    for placeholder in PATH_TEMPLATE_PLACEHOLDERS {
+        let width = match placeholder {
+            "{year}" => "-9999".len(),
+            "{timestamp}" | "{seq}" => NUMBER,
+            _ => 2,
+        };
+        stem = stem.replace(placeholder, &"0".repeat(width));
+    }
+    let codec = compression
+        .codec
+        .extension()
+        .map_or(0, |extension| ".".len() + extension.len());
+    encoded_len(&stem) + "--.".len() + NUMBER + TOKEN + encoded_len(&config.file_extension) + codec
 }
 
 /// Stats returned from an appended block (for metrics wiring)
@@ -1546,5 +1570,25 @@ mod tests {
             !path.contains('{') && !path.contains('}'),
             "an advertised placeholder survived into the key: {path}"
         );
+    }
+
+    /// No file's key runs past the length its destination was given room beside.
+    #[test]
+    fn no_key_is_longer_than_the_longest_key_tail() {
+        let template = PATH_TEMPLATE_PLACEHOLDERS.join("/");
+        for codec in ["none", "zstd", "snappy"] {
+            let mut writer = test_writer_with_template(
+                &MockBackend::new(),
+                RollingPolicy::default(),
+                codec,
+                &template,
+            );
+            writer.file_seq = u64::MAX;
+            let longest = longest_key_tail(&writer.config, writer.compression);
+            for at in [Timestamp::MIN, Timestamp::MAX, Timestamp::now()] {
+                let path = writer.test_generate_path(&at);
+                assert!(path.len() <= longest, "{codec}: {path} is past {longest}");
+            }
+        }
     }
 }

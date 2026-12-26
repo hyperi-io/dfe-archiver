@@ -10,7 +10,9 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use crate::Error;
+use crate::archive::longest_key_tail;
 use crate::buffer::DEFAULT_SPOOL_DIR;
+use crate::routing::encoded_len;
 use scalo::compression::{Codec, Compression};
 use scalo::config::flat_env::{self, ApplyFlatEnv, Normalize};
 use scalo::config::sensitive::SensitiveString;
@@ -173,6 +175,12 @@ pub const HELD_OFFSETS_ROLL_WARN_SECS: u64 = 900;
 /// archive writer's own copy.
 pub const HELD_OFFSET_BYTES: u64 = 32;
 
+/// The longest object key S3, GCS and Azure accept, in bytes.
+pub const MAX_OBJECT_KEY_BYTES: usize = 1024;
+
+/// The longest path Linux opens, in bytes: `PATH_MAX` less its closing NUL.
+const MAX_FILE_PATH_BYTES: usize = 4095;
+
 impl Config {
     /// Whether records arrive on the Push listener rather than a broker.
     #[must_use]
@@ -250,6 +258,25 @@ impl Config {
             fields.iter().map(|field| (*field).to_string()).collect()
         });
         routing
+    }
+
+    /// The most bytes a routed destination may take for the longest key under
+    /// it to stay within what the store, or the local filesystem, accepts.
+    #[must_use]
+    pub fn max_destination_bytes(&self) -> usize {
+        let (limit, base) = match Destination::parse(&self.archive.destination) {
+            Ok(Destination {
+                store: Store::File,
+                path,
+                ..
+            }) => (MAX_FILE_PATH_BYTES, path),
+            Ok(Destination { path, .. }) => (MAX_OBJECT_KEY_BYTES, path),
+            Err(_) => (MAX_OBJECT_KEY_BYTES, ""),
+        };
+        let base = encoded_len(base) + "/".len();
+        limit
+            .saturating_sub(base)
+            .saturating_sub(longest_key_tail(&self.archive, self.compression))
     }
 
     /// The roll interval when offsets are held for longer than
@@ -773,13 +800,16 @@ pub struct RoutingConfig {
     pub mode: String,
 
     /// Field paths for expression-based routing (dot notation)
-    /// e.g., [`_org_id`, `tags.event_type`]. Unset, they are `[_org_id]` on
-    /// `transport: kafka` and `[_source, _org_id]` on `transport: grpc`.
+    /// e.g., [`_org_id`, `tags.category`]. Unset, they are `[_org_id]` on
+    /// `transport: kafka` and `[_source, _org_id]` on `transport: grpc`. Each
+    /// combination of values gets a file of its own, so pick fields with few
+    /// distinct values.
     pub expression_fields: Option<Vec<String>>,
 
-    /// Path segment for a field the record does not carry or carries blank, and
-    /// the destination of a record with no topic under `mode: topic`. `default`
-    /// is the deployment default org that `_org_id` takes when no sender set one.
+    /// Path segment for a field the record does not carry, carries blank or
+    /// carries too long to name a folder, and the destination of a record with
+    /// no topic under `mode: topic`. `default` is the deployment default org
+    /// that `_org_id` takes when no sender set one.
     pub default_segment: String,
 }
 

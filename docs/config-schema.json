@@ -1164,7 +1164,7 @@
           "default": "expression"
         },
         "expression_fields": {
-          "description": "Field paths for expression-based routing (dot notation)\ne.g., [`_org_id`, `tags.event_type`]. Unset, they are `[_org_id]` on\n`transport: kafka` and `[_source, _org_id]` on `transport: grpc`.",
+          "description": "Field paths for expression-based routing (dot notation)\ne.g., [`_org_id`, `tags.category`]. Unset, they are `[_org_id]` on\n`transport: kafka` and `[_source, _org_id]` on `transport: grpc`. Each\ncombination of values gets a file of its own, so pick fields with few\ndistinct values.",
           "type": [
             "array",
             "null"
@@ -1175,7 +1175,7 @@
           "default": null
         },
         "default_segment": {
-          "description": "Path segment for a field the record does not carry or carries blank, and\nthe destination of a record with no topic under `mode: topic`. `default`\nis the deployment default org that `_org_id` takes when no sender set one.",
+          "description": "Path segment for a field the record does not carry, carries blank or\ncarries too long to name a folder, and the destination of a record with\nno topic under `mode: topic`. `default` is the deployment default org\nthat `_org_id` takes when no sender set one.",
           "type": "string",
           "default": "default"
         }

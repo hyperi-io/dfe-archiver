@@ -1198,7 +1198,8 @@ impl Archiver {
 
         report_guarantee(&transport, &config.archive, &metrics);
 
-        let router = Router::new(config.effective_routing());
+        let router = Router::new(config.effective_routing())
+            .with_max_destination(config.max_destination_bytes());
 
         let buffer = hot_buffers(&config, memory_guard.limit_bytes());
 

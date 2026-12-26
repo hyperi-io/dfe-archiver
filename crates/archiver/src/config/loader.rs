@@ -10,6 +10,7 @@ use dfe_archiver_core::archive::{PATH_TEMPLATE_PLACEHOLDERS, unknown_placeholder
 use dfe_archiver_core::config::{
     BufferConfig, Config, Destination, ENV_PREFIX, GrpcConfig, TRANSPORT_GRPC, TRANSPORT_KAFKA,
 };
+use dfe_archiver_core::routing::encoded_len;
 use dfe_archiver_core::{Error, Result};
 use dfe_archiver_io::MAX_SPOOLED_RECORD_BYTES;
 use scalo::compression::{Accepts, Codec};
@@ -217,8 +218,28 @@ pub fn validate_config(config: &Config) -> Result<()> {
         ));
     }
 
+    require_key_room(config)?;
     require_dlq_topic_names(config)?;
 
+    Ok(())
+}
+
+/// Refuse a layout whose key is too long before a record adds to it: with
+/// every folder at `routing.default_segment` no file could be opened.
+fn require_key_room(config: &Config) -> Result<()> {
+    let routing = config.effective_routing();
+    let folders = if routing.mode == "expression" {
+        routing.expression_fields.as_ref().map_or(1, Vec::len)
+    } else {
+        1
+    };
+    let shortest = folders * (encoded_len(&routing.default_segment) + 1) - 1;
+    let room = config.max_destination_bytes();
+    if shortest > room {
+        return Err(Error::Config(format!(
+            "archive.destination and archive.path_template leave {room} bytes for the routed folders, and routing.default_segment in each takes {shortest}: shorten one of them"
+        )));
+    }
     Ok(())
 }
 
@@ -1109,6 +1130,28 @@ mod tests {
             "{year}/{month}/{day}/{hour}/{minute}/{timestamp}/{seq}".to_string();
 
         validate_config(&config).expect("every supported placeholder is valid");
+    }
+
+    /// A layout is refused once its shortest key is past the store's limit, and
+    /// a local destination has a longer one.
+    #[test]
+    fn a_layout_with_no_room_for_a_key_is_refused() {
+        let mut config = Config::default();
+        config.kafka.brokers = vec!["localhost:9092".to_string()];
+        config.archive.destination = "s3://archive/logs".to_string();
+        let room = config.max_destination_bytes();
+        let template = config.archive.path_template.clone();
+        // The one default field takes `default`.
+        let spare = room - "default".len();
+        config.archive.path_template = "k".repeat(spare) + &template;
+        validate_config(&config).expect("the shortest key fits exactly");
+
+        config.archive.path_template = "k".repeat(spare + 1) + &template;
+        let err = validate_config(&config).expect_err("one byte past it");
+        assert!(err.to_string().contains("archive.path_template"), "{err}");
+
+        config.archive.destination = "file:///archive/logs".to_string();
+        validate_config(&config).expect("a local path may be longer");
     }
 
     /// Both ack-capable sections default on, and each turns off on its own.
