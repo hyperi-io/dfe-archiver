@@ -61,6 +61,24 @@ impl Default for TieredBufferConfig {
 /// What a hot buffer keeps beside each record: its offset and where it ends.
 const RECORD_INDEX_BYTES: usize = size_of::<KafkaToken>() + size_of::<usize>();
 
+/// Turn the line breaks of a JSON record into spaces, so it takes one line of
+/// its file.
+///
+/// A break in valid JSON sits between its tokens, so no value changes, and
+/// neither does the length. A record that is not valid JSON stays as it arrived.
+fn join_lines(record: &mut [u8]) {
+    if memchr::memchr2(b'\n', b'\r', record).is_none()
+        || serde_json::from_slice::<serde::de::IgnoredAny>(record).is_err()
+    {
+        return;
+    }
+    for byte in record {
+        if matches!(byte, b'\n' | b'\r') {
+            *byte = b' ';
+        }
+    }
+}
+
 /// Hot buffer for a single destination (Tier 1).
 /// Appends payload+newline directly during push to avoid a separate
 /// serialisation phase at flush time. Flush is a zero-cost `std::mem::take`.
@@ -88,7 +106,9 @@ impl HotBuffer {
         if self.is_empty() {
             self.first_record_at = Instant::now();
         }
+        let start = self.data.len();
         self.data.extend_from_slice(payload);
+        join_lines(&mut self.data[start..]);
         self.data.push(b'\n');
         self.offsets.push(offset);
         self.record_ends.push(self.data.len());
@@ -172,8 +192,8 @@ pub struct StagedBatch {
     pub offsets: Vec<KafkaToken>,
 
     /// Where each record ends in `data`, just past its newline, in the order
-    /// of `offsets`. A payload may itself hold a newline, so `data` alone
-    /// does not say where one record ends.
+    /// of `offsets`. A record that is not JSON may itself hold a newline, so
+    /// `data` alone does not say where one record ends.
     pub record_ends: Vec<usize>,
 
     /// Record count
@@ -184,7 +204,7 @@ pub struct StagedBatch {
 }
 
 impl StagedBatch {
-    /// Each record as it arrived, without the newline the buffer appended,
+    /// Each record as it is written, without the newline the buffer appended,
     /// in the order of `offsets`.
     pub fn records(&self) -> impl Iterator<Item = &[u8]> {
         split_records(&self.data, &self.record_ends)
@@ -796,13 +816,27 @@ mod tests {
         assert_eq!(manager.stats().current_hot_buffers, 64);
     }
 
-    /// Each record comes back whole, one per offset, even when its payload
-    /// holds a newline of its own.
+    /// Each record comes back whole, one per offset. A JSON record printed over
+    /// several lines is written on one, its values and length unchanged, and a
+    /// record that is not valid JSON keeps its newlines.
     #[test]
-    fn records_split_on_record_boundaries_not_newlines() {
-        let config = config_with(10, 100_000);
-        let manager = TieredBufferManager::new(config);
-        for (offset, payload) in (0i64..).zip([&b"one"[..], b"two\nlines", b"", b"four"]) {
+    fn a_json_record_takes_one_line_and_any_other_is_written_as_it_arrived() {
+        let cases: [(&[u8], &[u8]); 9] = [
+            (b"one", b"one"),
+            (b"two\nlines", b"two\nlines"),
+            (b"", b""),
+            (br#"{"a": 1}"#, br#"{"a": 1}"#),
+            (
+                b"{\"host\":{\n\"name\":\"fw01\"\n},\"port\":443}",
+                br#"{"host":{ "name":"fw01" },"port":443}"#,
+            ),
+            (b"{\r\n\t\"a\": \"x\\ny\"\r}\n", b"{  \t\"a\": \"x\\ny\" } "),
+            (b"[\n1]", b"[ 1]"),
+            (b"{\"a\":\"x\ny\"}", b"{\"a\":\"x\ny\"}"),
+            (b"{\"a\":1}\n{\"a\":2}", b"{\"a\":1}\n{\"a\":2}"),
+        ];
+        let manager = TieredBufferManager::new(config_with(10, 100_000));
+        for (offset, (payload, _)) in (0i64..).zip(cases) {
             assert!(
                 manager
                     .push("dest", make_message(payload, "t", offset))
@@ -811,11 +845,7 @@ mod tests {
         }
         let batches = manager.flush_all();
         let records: Vec<&[u8]> = batches[0].records().collect();
-        assert_eq!(
-            records,
-            vec![&b"one"[..], b"two\nlines", b"", b"four"],
-            "one record per payload, embedded newline kept"
-        );
+        assert_eq!(records, cases.map(|(_, written)| written));
         assert_eq!(records.len(), batches[0].offsets.len());
     }
 }

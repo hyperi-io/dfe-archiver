@@ -10,7 +10,7 @@
 
 # dfe-archiver architecture
 
-dfe-archiver is the sink at the end of the DFE pipeline: it writes every record it is given into compressed, rolling files on a local path or in a bucket. It keeps each record exactly as it arrived, so a deployment can restore or replay it.
+dfe-archiver is the sink at the end of the DFE pipeline: it writes every record it is given into compressed, rolling files on a local path or in a bucket. It keeps every value of a record exactly as it arrived, so a deployment can restore or replay it.
 
 ```mermaid
 ---
