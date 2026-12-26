@@ -13,6 +13,10 @@
 //! closed. An evicted writer keeps its slot while it closes, compressing and
 //! writing its last block, so a write for a new destination with every slot
 //! taken waits for an eviction to finish rather than opening past the cap.
+//!
+//! A semaphore can't hold the cap. With two batches for one new destination
+//! and a cap of one, the second waits on a permit the first's open writer
+//! keeps, where here it wakes when that writer joins the cache and shares it.
 
 use dfe_archiver_core::archive::ArchiveWriter;
 use lru::LruCache;
