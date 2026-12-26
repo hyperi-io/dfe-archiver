@@ -21,8 +21,8 @@ Delivery makes a closed file durable and only then releases its records, and is 
 | Image | `ghcr.io/hyperi-io/dfe-archiver` |
 | Chart | Thin Helm chart, built from the deployment contract |
 | Config | `buffer.*`, `archive.*`, `grpc.*` ([all](configuration.md)) |
-| Endpoints | `/readyz`, `/metrics` on port 9090 |
-| Metrics | `staged_bytes`, `intake_spool_records` ([all](metrics.md)) |
+| Endpoints | `/livez`, `/readyz`, `/metrics` and `/scaling/pressure` on port 9090 |
+| Metrics | `uploads_pending`, `staged_bytes`, `intake_spool_records` ([all](metrics.md)) |
 
 A record's offset is released only after its file is synced or uploaded.
 
@@ -147,7 +147,7 @@ With `grpc.spool.enabled: true` the listener answers a push once its records are
 
 ## Rejected for good goes to the DLQ
 
-A rejection of the object itself is the one permanent store failure. That is an invalid path, a key past 1024 bytes, a name the local filesystem can't hold, or an `EntityTooLarge`, `KeyTooLongError` or `InvalidObjectName` code in the `<Code>` element of the store's response, never in the request URI, whose key segments come from records. Anything else, credentials and a missing bucket included, is retried, because retrying costs lag where dropping costs records. Routing keeps every key [within both lengths](storage.md#routing), so a record's own values never get it rejected.
+A rejection of the object itself is the one permanent store failure. That is an invalid path, a key past 1024 bytes (checked before any record is staged), a name the local filesystem can't hold, or an `EntityTooLarge`, `KeyTooLongError` or `InvalidObjectName` code in the `<Code>` element of the store's response, never in the request URI, whose key segments come from records. Anything else, credentials and a missing bucket included, is retried, because retrying costs lag where dropping costs records. Routing keeps every key [within both lengths](storage.md#routing), so a record's own values never get it rejected.
 
 A file the store rejects is read back a block at a time, each block one flush, and its records go to the DLQ one entry each with the routed destination. No record is split across entries. A block whose records can't be told apart goes whole, as one entry saying so: any block of a file an earlier process staged, and one with a payload that holds a newline when offsets aren't held. The file's offsets are released `Rejected` once the DLQ confirms them.
 
@@ -193,7 +193,7 @@ Duplicates run to one roll interval plus the pending uploads.
 
 The run loop stops first. The drain then closes the source, so the Push listener stops answering and the Kafka consumer stops fetching but can still commit, and receives until the source reports it is empty, so every push answered before the drain is written. A source that returns nothing for 5 s without reporting empty ends the drain.
 
-Buffers flush into their files. Failing writes share one deadline, 10 s after the first failure since shutdown began. A batch still failing then is released `Errored`. Every open file completes and the uploads get 20 s. A file uploading after that keeps its offsets unreleased and its staged copy on disk. The intake spool then drops what was released and closes.
+Buffers flush into their files. Failing writes share one deadline, 10 s after the first failure since shutdown began. A batch still failing then is released `Errored`, or counted as `unreplayable` where the source can't deliver it again. Every open file completes and the uploads get 20 s. A file uploading after that keeps its offsets unreleased and its staged copy on disk. The intake spool then drops what was released and closes.
 
 A completed staged file has a manifest beside it, `<name>.part.json`, with its object path and the length of each block. At startup the staging directory is settled before anything further is staged:
 

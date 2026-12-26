@@ -45,7 +45,7 @@ Settings load through a cascade: `DFE_ARCHIVER_*` environment variables, then th
 | `compression.codec` | `zstd`, `lz4`, `snappy`, `gzip` or `none` | `zstd` |
 | `archive.roll_size_bytes`, `archive.roll_interval_secs` | When a file closes | 1 GiB, and 300 s when Kafka offsets are held or on `grpc`, else 3600 |
 | `grpc.spool` | Keep pushed records on disk until their file completes | off |
-| `buffer.spool_dir` and its three caps | Where staged uploads wait, and how much disk they may take | `/var/spool/dfe/archiver`, shares of its volume |
+| `buffer.spool_dir` and its three caps | Where staged uploads wait, and how much disk they may take | `/var/spool/dfe/archiver`, and 80%, 10% and 10% of its volume |
 
 Each store takes a block (`archive.s3`, `archive.minio`, `archive.gcs`, `archive.azure`) for the endpoint and credentials. [docs/config-schema.yaml](docs/config-schema.yaml) lists every archiver key with its type and default, and [docs/configuration.md](docs/configuration.md) the cascade and every environment variable.
 
@@ -87,6 +87,7 @@ archive:
 - [docs/internals.md](docs/internals.md): the pipeline, buffers and writers, rolling and scaling.
 - [docs/storage.md](docs/storage.md): routing, compression and the storage backends.
 - [docs/delivery.md](docs/delivery.md): at-least-once delivery, the DLQ, shutdown, restart and disk protection.
+- [docs/intake-spool.md](docs/intake-spool.md): how `grpc` intake keeps pushed records on disk.
 - [docs/configuration.md](docs/configuration.md): the config cascade and every environment variable.
 - [docs/metrics.md](docs/metrics.md): every metric the archiver records itself.
 - [docs/architecture.md](docs/architecture.md): the parts, how a record flows through them, and why.

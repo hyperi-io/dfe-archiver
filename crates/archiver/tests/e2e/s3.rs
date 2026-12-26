@@ -11,7 +11,7 @@
 // DFE_ARCHIVER_S3_BUCKET comes with credentials. `at_least_once.rs` covers the
 // `minio://` destination.
 //
-// Never #[ignore] these: they are the S3 backend's only automated coverage.
+// Never #[ignore] these: no other test writes to an `s3://` store.
 
 #[allow(unused_imports)]
 use crate::common;
@@ -138,7 +138,7 @@ async fn test_s3_archive_roundtrip() {
     writer.close().await.expect("close");
     common::upload_closed(&mut writer).await;
 
-    // A clean close proves nothing if nothing reads the object back.
+    // A clean close alone doesn't show the object landed.
     let verify = ObjectStoreBackend::new_s3(
         &s3.config,
         &StoreTransport::default(),

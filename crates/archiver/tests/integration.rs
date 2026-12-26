@@ -1,15 +1,13 @@
 // Project:   dfe-archiver
 // File:      crates/archiver/tests/integration.rs
-// Purpose:   Single-binary integration test harness (3x compile-time win)
+// Purpose:   Single-binary integration test harness
 // Language:  Rust
 //
 // License:      BUSL-1.1
 // Copyright:    (c) 2026 HYPERI PTY LIMITED
 
-//! Integration tests consolidated into a single binary for compile-time efficiency.
-//!
-//! Each `tests/*.rs` file compiles as a separate binary (separate link cycle).
-//! One entry point with submodules = 1 link cycle = ~3x faster test compilation.
+//! The integration tests as one binary, because each `tests/*.rs` file links
+//! separately.
 //!
 //! Run with: `cargo nextest run --test integration`
 

@@ -9,8 +9,7 @@
 //! At-least-once delivery, proved against a real S3-compatible store
 //! (`LocalStack`, through the `minio://` destination) and a real Kafka.
 //!
-//! Every test starts the containers it needs, mapped to host ports below 10240,
-//! and removes them when it ends. Not `#[ignore]`d, as with the other
+//! The run shares one container per service. Not `#[ignore]`d, as with the other
 //! object-store e2e tests: the default run needs a Docker daemon.
 
 use crate::common::{self, KafkaFixture, S3StoreFixture};
@@ -1091,6 +1090,8 @@ async fn the_gauges_follow_between_batches() {
     let mut config = direct_to_file(dir.path());
     // Past the wait below, so no age flush empties the buffer or runs the timer.
     config.buffer.flush_age_secs = 600;
+    // An idle receive outlasts the wait too, so the gauge timer alone wakes the loop.
+    config.grpc.recv_timeout_ms = 600_000;
     let (manager, metrics) = metrics();
 
     let archiver = archiver(&config, &metrics).await;

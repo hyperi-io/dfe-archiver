@@ -1,6 +1,6 @@
 // Project:   dfe-archiver
 // File:      crates/archiver/tests/common/mod.rs
-// Purpose:   Shared test utilities with dual-mode infrastructure
+// Purpose:   Shared test utilities
 // Language:  Rust
 //
 // License:      BUSL-1.1
@@ -712,9 +712,8 @@ async fn localstack_endpoint() -> String {
 ///
 /// The "Ready." line the container waits on is printed by the supervisor BEFORE
 /// the edge gateway finishes binding, so a bucket create immediately after it
-/// fails with a connection error -- observed on 4 of 5 tests, the fifth passing
-/// only because it happened to be slower. Poll the health endpoint instead,
-/// which reports per-service state.
+/// can fail with a connection error. Poll the health endpoint instead, which
+/// reports per-service state.
 ///
 /// 60s ceiling, comfortably inside nextest's 120s terminate-after.
 async fn wait_for_localstack_s3(endpoint: &str) -> Result<(), String> {
@@ -743,9 +742,7 @@ async fn wait_for_localstack_s3(endpoint: &str) -> Result<(), String> {
 
 /// Create an S3 bucket, which `object_store` has no API for.
 ///
-/// Unsigned: `LocalStack` does not verify `SigV4`, so a bare PUT is enough. Verified
-/// by hand -- `PUT /<bucket>` with no Authorization header returns 200 with an
-/// `x-amz-bucket-arn`.
+/// Unsigned: `LocalStack` does not verify `SigV4`, so a bare PUT is enough.
 async fn create_s3_bucket(endpoint: &str, bucket: &str) -> Result<(), String> {
     let url = format!("{endpoint}/{bucket}");
     let response = reqwest::Client::new()
@@ -909,8 +906,7 @@ pub async fn acquire_gcs(test: &str, bucket: &str) -> Option<GcsFixture> {
 /// fake-gcs-server only routes that path when the request's Host matches its
 /// public host, which defaults to `storage.googleapis.com`. Left alone it 404s
 /// every head, get and delete, which reads as "the object is not there" rather
-/// than "the emulator is not listening on that route". Verified by hand: 404
-/// before the call, 200 after it.
+/// than "the emulator is not listening on that route".
 ///
 /// It cannot be passed as a flag at start time because Docker assigns the
 /// published port afterwards, hence the runtime config endpoint. `externalUrl`

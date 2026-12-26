@@ -56,6 +56,7 @@ pub fn deployment_contract() -> DeploymentContract {
                 &["transport-kafka", "spool", "tiered-sink"],
                 &base_image,
             );
+            // The chart's init container probes the engine with it.
             deps.apt_packages.push("curl".into());
             deps
         },

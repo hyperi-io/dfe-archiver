@@ -102,6 +102,9 @@ const DRAIN_WRITE_RETRY_LIMIT: Duration = Duration::from_secs(10);
 /// it still can't take are withheld, which ends the loop.
 const DLQ_RETRY_LIMIT: Duration = Duration::from_secs(10);
 
+/// The least a DLQ write is given, whatever `dlq.kafka.send_timeout_ms` says.
+const DLQ_SHORTEST_WAIT: Duration = Duration::from_secs(1);
+
 /// The share of the memory limit held offsets may take before intake pauses.
 const HELD_RECORDS_MEMORY_SHARE: u64 = 4;
 
@@ -287,7 +290,7 @@ struct Uploader {
     /// `dlq.kafka.send_timeout_ms`, the wait for a broker's answer, which every
     /// placement allows on top of its retries so a slow answer is heard.
     dlq_answer_wait: Duration,
-    /// The last placement gave up, so the next tries once and doesn't retry.
+    /// The last placement gave up, so the next retries only while it waits for an answer.
     dlq_gave_up: AtomicBool,
 }
 
@@ -318,9 +321,13 @@ impl Uploader {
         } else {
             DLQ_RETRY_LIMIT
         };
+        // With no wait at all, a DLQ that came back would never get another write.
+        let wait = self
+            .dlq_answer_wait
+            .saturating_add(retry_for)
+            .max(DLQ_SHORTEST_WAIT);
         // Past what an `Instant` holds, a configured wait is no deadline.
-        let give_up =
-            tokio::time::Instant::now().checked_add(self.dlq_answer_wait.saturating_add(retry_for));
+        let give_up = tokio::time::Instant::now().checked_add(wait);
         let placement = self
             .dlq
             .place_confirmed(entries, give_up, std::future::pending())
@@ -1409,6 +1416,8 @@ impl Archiver {
         let mut flush_interval = tokio::time::interval(Duration::from_secs(flush_age_secs.max(1)));
         // Consume the immediate first tick so we don't flush at startup
         flush_interval.tick().await;
+        // An idle gRPC receive can wait longer than the gauges may go stale.
+        let mut gauge_interval = tokio::time::interval(GAUGE_REFRESH);
 
         // An upload that ends can free the spool's disk, and on a full one the next block waits for it.
         let spooled = self.transport.spool_stats().is_some();
@@ -1456,6 +1465,9 @@ impl Archiver {
                     self.release_settled(settled).await;
                     self.staging.retry_removals().await;
                 }
+
+                // The top of the loop refreshes them.
+                _ = gauge_interval.tick() => {}
 
                 mut settled = self.uploads.next(), if spooled || full => {
                     settled.absorb(self.uploads.collect());
@@ -1984,7 +1996,10 @@ impl Archiver {
         }
         debug!(destination, "Creating new archive writer");
         let writer = Arc::new(Mutex::new(self.create_writer(destination)));
-        let created = Arc::clone(&writer).lock_owned().await;
+        // A new lock is free, and an await here would let a second batch open the same destination.
+        let Ok(created) = Arc::clone(&writer).try_lock_owned() else {
+            return writer.lock_owned().await;
+        };
         let evicted = self.writers.lock().push(destination.to_string(), writer);
         if let Some((evicted, writer)) = evicted {
             debug!(destination = %evicted, "Evicting LRU archive writer");

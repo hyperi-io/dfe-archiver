@@ -81,7 +81,7 @@ async fn a_started_container_carries_the_name_and_label_then_goes_away() {
             "the container is not named per the convention"
         );
 
-        // The label docs/testing.md gives for a bulk sweep.
+        // The label the sweep in `common` finds containers by.
         let suite = inspect(r#"{{index .Config.Labels "io.hyperi.test.suite"}}"#)
             .expect("docker inspect must report labels");
         assert_eq!(

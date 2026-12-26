@@ -287,9 +287,9 @@ pub struct ArchiveWriter {
     ///
     /// An object-store `create` stages the file locally and never asks the
     /// store whether the key is taken, so two writers on the same destination
-    /// and window -- two replicas, or an evicted writer still closing beside
-    /// its replacement -- would otherwise pick the same key, and the later
-    /// upload would replace the earlier object.
+    /// and window -- two replicas, or a writer reopened after an eviction --
+    /// would otherwise pick the same key, and the later upload would replace the
+    /// earlier object.
     token: String,
     /// Offsets of the records appended to the open file.
     held: OffsetSet,

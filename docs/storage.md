@@ -36,7 +36,7 @@ A record that is not a JSON object, or is malformed before its last routing fiel
 
 Every segment, the topic and each value, is encoded before it becomes part of a path, so a value never names another directory. Letters, digits, `-`, `_` and `.` pass through. Every other byte is written `=XX` in upper-case hex, `=` itself included, so `a/b` becomes `a=2Fb` and two values never share a name. The empty value is written `=`, and `.` and `..` become `=2E` and `=2E=2E`. Every backend rejects an absolute path, or one with a `.` or `..` segment, for good.
 
-Expression routing checks a record's nesting before it reads it. A record nested past scalo's maximum parse depth of 64 is never read. It goes to the DLQ as it arrived, under its topic with the reason `payload nesting exceeds the maximum parse depth of 64`, and its offset is released `Rejected`. With the DLQ off, as on `grpc`, or when no DLQ backend can hold it, the record is dropped and counted in `messages_dropped_total{reason}`.
+Expression routing checks a record's nesting before it reads it. A record nested past scalo's maximum parse depth of 64 is never read. It goes to the DLQ as it arrived, under its topic with the reason `payload nesting exceeds the maximum parse depth of 64`, and its offset is released `Rejected`. With the DLQ off, as on `grpc`, or when no DLQ backend can hold it, the record is dropped and counted in `messages_dropped_total{reason}`. With the intake spool on, it is archived under its topic instead ([delivery](delivery.md)).
 
 ## Compression
 

@@ -53,10 +53,11 @@ fn section_key(toml: &str, section: &str, key: &str) -> Option<String> {
     None
 }
 
-const MEMBER_MANIFESTS: [&str; 3] = [
+const MEMBER_MANIFESTS: [&str; 4] = [
     "crates/core/Cargo.toml",
     "crates/io/Cargo.toml",
     "crates/archiver/Cargo.toml",
+    "crates/dfe-archiver-bench/Cargo.toml",
 ];
 
 /// Without this key the release stamp is a no-op on this repo.

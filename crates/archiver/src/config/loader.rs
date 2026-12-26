@@ -1097,9 +1097,7 @@ mod tests {
         );
     }
 
-    /// `{topic}` and `{date}` were advertised by the field's own doc comment
-    /// and neither exists, so a template carrying one wrote literal braces into
-    /// every object key.
+    /// An unsupported placeholder would reach every object key as literal braces.
     #[test]
     fn test_unsupported_path_template_placeholder_fails() {
         let mut config = Config::default();

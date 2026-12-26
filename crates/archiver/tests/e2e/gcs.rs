@@ -6,30 +6,11 @@
 // License:      BUSL-1.1
 // Copyright:    (c) 2026 HYPERI PTY LIMITED
 
-// GCS is the backend that CANNOT have its write path emulated, and this is the
-// evidence rather than an #[ignore] that reads as routine.
-//
 // A file past one part goes through `object_store`'s `put_multipart`, which on
-// GCS is implemented ONLY as the XML multipart API -- `POST /<bucket>/<object>
-// ?uploads=` then `PUT ?uploadId=` (object_store 0.14 gcp/client.rs, no
-// resumable-upload alternative and no switch). fsouza/fake-gcs-server 1.55.1,
-// the maintained GCS emulator, does not implement that API: probed directly, it
-// returns 404 with `{"error":{"code":404,"reason":"notFound"}}` for an initiate
-// against a bucket it has just created.
-//
-// So the write tests below stay #[ignore]d and say why. What IS emulable is
-// tested for real and NOT ignored: `new_gcs`'s credential and base-URL wiring,
-// and the exists / list_prefix / delete paths, against objects the fixture seeds
-// over the emulator's JSON API. That is the majority of the GCS surface and it
-// is the part a misconfiguration breaks first.
-//
-// What would close the gap, in rough order of cost:
-//   - fake-gcs-server growing XML multipart support (upstream issue territory);
-//   - object_store gaining a resumable-upload path for GCS put_multipart;
-//   - Google's own gcr.io/cloud-devrel-public-resources/storage-testbench, if it
-//     turns out to implement the XML API -- not verified here;
-//   - a real GCS bucket in CI, which is the thing this whole plan exists to
-//     avoid needing.
+// GCS is the XML multipart API alone. fake-gcs-server doesn't have that API, so
+// the write tests are #[ignore]d and need a real bucket. The credential and
+// base-URL wiring, and the exists, list and delete paths, run on the emulator
+// against objects the fixture seeds.
 
 #[allow(unused_imports)]
 use crate::common;

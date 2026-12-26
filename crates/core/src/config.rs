@@ -29,8 +29,7 @@ pub use scalo::dlq::DlqConfig;
 /// `ServiceRuntime` before the archiver exists, and are configured through the
 /// cascade (`DFE_ARCHIVER_MEMORY_*` for the guard, `--metrics-addr` /
 /// `METRICS_ADDR` / `DFE_ARCHIVER_METRICS__ADDRESS` for the listener,
-/// `DFE_ARCHIVER_SCALING__*` for the engine). A parallel `memory:` / `metrics:` /
-/// `scaling:` block here parsed, validated and reached nothing.
+/// `DFE_ARCHIVER_SCALING__*` for the engine).
 ///
 /// ## Hot-reload behavior
 ///

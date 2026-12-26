@@ -3510,13 +3510,9 @@ mod tests {
         }
     }
 
-    /// `use_emulator` plus an `endpoint` used to archive somewhere else entirely.
-    ///
-    /// `object_store`'s emulator branch reads `AZURITE_BLOB_STORAGE_URL` and never
-    /// looks at `with_endpoint`, so the endpoint was dropped in silence and the
-    /// client addressed `http://127.0.0.1:10000` -- or, failing that,
-    /// `devstoreaccount1.blob.core.windows.net`, which really resolves. Rather
-    /// than guess which the operator meant, say so.
+    /// `use_emulator` with an `endpoint` needs a credential, because
+    /// `object_store`'s emulator branch reads `AZURITE_BLOB_STORAGE_URL` and
+    /// ignores the endpoint.
     #[test]
     fn test_azure_emulator_with_endpoint_needs_a_credential() {
         let config = AzureConfig {
