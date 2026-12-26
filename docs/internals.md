@@ -62,11 +62,11 @@ Each destination gets a hot buffer in memory and an archive writer with one open
 | `buffer.flush_bytes` | 1 MiB | Size at which a destination's buffer flushes into its file |
 | `buffer.flush_records` | 100,000 | Record count at which a buffer flushes, whatever its size |
 | `buffer.flush_age_secs` | 60 | Age of the first record at which a buffer flushes |
-| `buffer.writer_parallelism` | 2 | Object-store uploads at once, four parts each |
+| `buffer.writer_parallelism` | 2 | Object-store uploads at once, up to four parts each |
 | `buffer.spool_dir` | `/var/spool/dfe/archiver` | Parent of the staging directory, `uploads/` |
-| `buffer.staged_bytes_cap` | 8/9 of the spool budget | Staged bytes past which intake pauses. Must be above 0 |
+| `buffer.staged_bytes_cap` | 8/9 of the spool budget | Disk staged files take before intake pauses, above 0 |
 | `buffer.min_free_spool_bytes` | 1/9 of the spool budget | Free bytes needed at startup |
-| `buffer.quarantine_bytes_cap` | 1/9 of the spool budget | Bytes the quarantine directory may hold |
+| `buffer.quarantine_bytes_cap` | 1/9 of the spool budget | Disk the quarantine directory may take |
 | `grpc.spool.max_bytes` | 5/9 of the spool budget | Bytes the intake spool may hold, when it is on |
 | `grpc.spool.min_free_bytes` | As `buffer`'s, or 1/9 of its own volume's budget | Free bytes below which the intake spool refuses pushes |
 | `archive.max_writers` | 1024 | Archive writers open at once, closing ones included |

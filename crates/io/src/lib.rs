@@ -11,6 +11,7 @@ pub mod kafka;
 pub mod spool;
 pub mod storage;
 pub mod transport;
+mod volume;
 
 pub use grpc::{PushSpool, PushTransportAdapter};
 pub use kafka::TransportAdapter;

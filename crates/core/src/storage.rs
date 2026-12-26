@@ -59,6 +59,8 @@ pub struct RecoveredFile {
     pub path: String,
     /// The local copy's size in bytes.
     pub size: u64,
+    /// The disk the local copy and its manifest take.
+    pub disk: u64,
     /// The length of each block appended, in order.
     pub blocks: Vec<u64>,
 }

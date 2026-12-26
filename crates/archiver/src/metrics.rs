@@ -321,7 +321,7 @@ impl ArchiverMetrics {
         );
         let _ = manager.gauge(
             "staged_bytes",
-            "Bytes of archive files staged locally and not yet uploaded",
+            "Disk taken by archive files staged locally and not yet uploaded, and their manifests",
         );
         let _ = manager.counter(
             "staged_files_recovered_total",

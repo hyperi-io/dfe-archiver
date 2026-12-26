@@ -62,7 +62,7 @@ Every counter starts at 0 with the process.
 | `buffer_records` | Records in the hot buffers |
 | `unique_destinations` | Archive writers open, one per destination |
 | `uploads_pending` | Staged files the store hasn't confirmed |
-| `staged_bytes` | Bytes staged and not yet uploaded |
+| `staged_bytes` | Disk taken by files and manifests not yet uploaded |
 | `intake_spool_bytes` | Bytes the intake spool holds on disk |
 | `intake_spool_backlog_bytes` | The part of those bytes not yet replayed |
 | `intake_spool_records` | Held records handed on from the intake spool |

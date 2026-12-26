@@ -22,6 +22,7 @@
 //! that may succeed later and sets damaged data aside, so no entry stops the
 //! ones behind it.
 
+use crate::volume;
 use bytes::Bytes;
 use dfe_archiver_core::{Error, Result};
 use scalo::backoff::Backoff;
@@ -634,7 +635,7 @@ impl BlockSpool {
             .map_err(|e| Error::storage_with("opening the intake spool", e))?
             .with_memory_guard(guard);
         let path = &settings.path;
-        let volume = fs2::total_space(path).map_err(|e| {
+        let volume = volume::total_bytes(path).map_err(|e| {
             Error::storage_with(format!("reading the size of {}", path.display()), e)
         })?;
         if volume < settings.min_free_bytes {
@@ -700,7 +701,7 @@ impl BlockSpool {
 
     /// Whether the volume has at least `bytes` free.
     fn has_free(&self, bytes: u64) -> bool {
-        fs2::available_space(&self.settings.path).is_ok_and(|free| free >= bytes)
+        volume::free_bytes(&self.settings.path).is_ok_and(|free| free >= bytes)
     }
 
     /// Whether a push may be taken: what is queued and set aside is under the

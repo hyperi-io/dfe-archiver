@@ -1118,7 +1118,7 @@ fn adopt_recovered(
                 });
             }
             Err(file) => {
-                staging.bytes().fetch_sub(file.size, Ordering::Relaxed);
+                staging.bytes().fetch_sub(file.disk, Ordering::Relaxed);
                 let placed = staging.quarantine(&file.local);
                 metrics.record_staged_quarantined(1, QuarantineReason::NoStore);
                 warn!(

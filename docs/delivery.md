@@ -201,7 +201,7 @@ Each outcome is counted in `staged_files_recovered_total`, `staged_files_quarant
 Archive files on local disk are the open file of a local destination, and under `<buffer.spool_dir>/uploads` the staged copy of each object-store file until the store takes it, with the quarantine beside them. The intake spool is `<buffer.spool_dir>/intake` on the same volume, unless `grpc.spool.path` moves it. The DLQ's file backend, when used, writes under `/var/spool/dfe/dlq`.
 
 1. The archiver doesn't start with less than `buffer.min_free_spool_bytes` free on the staging volume, read once staging is settled. When it kept complete files to upload, or the intake spool holds records, it starts anyway and warns, because only a running archiver clears either.
-2. Staged bytes pause intake at the latch's `pause_above` share of `buffer.staged_bytes_cap`, which sits under the volume's `emptyDir` limit, past which kubelet evicts the pod.
+2. Staged bytes, counted as the disk they take, pause intake at the latch's `pause_above` share of `buffer.staged_bytes_cap`, which sits under the volume's `emptyDir` limit, past which kubelet evicts the pod.
 3. Quarantine holds at most `buffer.quarantine_bytes_cap`, and a file past it is removed and counted.
 4. The intake spool refuses pushes past `grpc.spool.max_bytes`, and as free space on its volume falls below `grpc.spool.min_free_bytes`.
 

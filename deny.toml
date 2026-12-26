@@ -7,7 +7,6 @@
 
 [advisories]
 ignore = [
-    { id = "RUSTSEC-2026-0543", reason = "chrono is unmaintained, not vulnerable, and no patched release exists. It arrives through object_store. Drop when the lock no longer resolves chrono." },
     { id = "RUSTSEC-2026-0542", reason = "humantime is unmaintained, not vulnerable, and no patched release exists. dfe-archiver-io reads object_store's duration options with it, which take days, and jiff's SignedDuration refuses days. Drop when the lock no longer resolves humantime." },
 ]
 
