@@ -6,6 +6,7 @@
 // License:      BUSL-1.1
 // Copyright:    (c) 2026 HYPERI PTY LIMITED
 
+use dfe_archiver_io::SpoolStats;
 use metrics::{counter, gauge, histogram};
 use scalo::metrics::groups::{AppMetrics, BufferMetrics, ConsumerMetrics, SinkMetrics};
 use scalo::metrics::{FlushTrigger, MetricsManager, ServiceMetrics, TransportKind};
@@ -164,6 +165,7 @@ impl ArchiverMetrics {
             "Total messages received from Kafka",
         );
         Self::register_delivery(manager);
+        Self::register_intake_spool(manager);
         let _ = manager.counter("messages_dlq_total", "Total messages sent to DLQ");
         let _ = manager.counter("files_created_total", "Total archive files created");
         let _ = manager.counter("files_closed_total", "Total archive files closed (rolled)");
@@ -252,6 +254,47 @@ impl ArchiverMetrics {
         }
     }
 
+    /// Register what the direct transport's intake spool holds and has done.
+    fn register_intake_spool(manager: &MetricsManager) {
+        for (name, description) in [
+            ("intake_spool_bytes", "Bytes the intake spool holds on disk"),
+            (
+                "intake_spool_backlog_bytes",
+                "The part of intake_spool_bytes a previous process left and this one has not yet replayed",
+            ),
+            (
+                "intake_spool_records",
+                "Records the intake spool holds until their archive files complete, those not yet replayed left out",
+            ),
+            (
+                "intake_spool_oldest_seconds",
+                "Age of the oldest block in the intake spool with a record not archived, the backlog's included",
+            ),
+            (
+                "intake_spool_set_aside",
+                "Damaged parts of the intake spool set aside and still on its volume, which can hold answered records",
+            ),
+        ] {
+            let _ = manager.gauge(name, description);
+        }
+        for (name, description) in [
+            (
+                "intake_spool_replayed_total",
+                "Records a previous process left in the intake spool, archived by this one",
+            ),
+            (
+                "intake_spool_refused_total",
+                "Pushed records refused because the intake spool could not keep them, for the sender to retry",
+            ),
+            (
+                "intake_spool_missing_total",
+                "Records known missing from the intake spool, from a gap between two replayed blocks, so a lower bound",
+            ),
+        ] {
+            let _ = manager.counter(name, description);
+        }
+    }
+
     /// Register how records end: written, confirmed or dropped, and the uploads
     /// still between written and confirmed.
     fn register_delivery(manager: &MetricsManager) {
@@ -278,7 +321,7 @@ impl ArchiverMetrics {
         );
         let _ = manager.gauge(
             "staged_bytes",
-            "Bytes of archive files staged locally and not yet uploaded",
+            "Disk taken by archive files staged locally and not yet uploaded, and their manifests",
         );
         let _ = manager.counter(
             "staged_files_recovered_total",
@@ -392,6 +435,18 @@ impl ArchiverMetrics {
     /// Publish the bytes of staged files not yet uploaded.
     pub fn set_staged_bytes(&self, staged_bytes: u64) {
         gauge!("staged_bytes").set(staged_bytes as f64);
+    }
+
+    /// Publish what the intake spool holds and has done.
+    pub fn set_intake_spool(&self, spool: SpoolStats) {
+        gauge!("intake_spool_bytes").set(spool.bytes as f64);
+        gauge!("intake_spool_backlog_bytes").set(spool.backlog_bytes as f64);
+        gauge!("intake_spool_records").set(spool.records as f64);
+        gauge!("intake_spool_oldest_seconds").set(spool.oldest_secs as f64);
+        gauge!("intake_spool_set_aside").set(spool.set_aside as f64);
+        counter!("intake_spool_replayed_total").absolute(spool.replayed);
+        counter!("intake_spool_refused_total").absolute(spool.refused);
+        counter!("intake_spool_missing_total").absolute(spool.missing);
     }
 
     // -- Layer 3: Archiver-specific -----------------------------------
@@ -878,14 +933,43 @@ mod tests {
         m.set_memory_usage(0, 0);
     }
 
-    /// Verify EPS calculation doesn't panic and produces non-negative values
+    /// The gauge reads the records received since it was last set over the time
+    /// since then, and a call inside a second changes neither.
     #[test]
     fn test_eps_calculation() {
-        let m = ArchiverMetrics::default();
+        let manager =
+            MetricsManager::with_config(scalo::metrics::MetricsConfig::offline("archiver"));
+        let m = ArchiverMetrics::register(&manager, "abc");
+        let rate = || -> f64 {
+            let page = manager.render();
+            page.lines()
+                .find_map(|line| line.strip_prefix("archiver_events_per_second "))
+                .unwrap_or_else(|| panic!("no rate on the page:\n{page}"))
+                .parse()
+                .expect("a number")
+        };
+        let ten_seconds_on = || {
+            let mut last = m.eps_last_update.lock();
+            *last = last
+                .checked_sub(std::time::Duration::from_secs(10))
+                .expect("the host has been up for ten seconds");
+        };
+
         m.record_received(1000);
         m.update_eps();
-        // Counter should be reset after update
+        assert!(rate().abs() < f64::EPSILON, "set within a second");
+
         m.record_received(500);
+        ten_seconds_on();
         m.update_eps();
+        let busy = rate();
+        assert!(
+            (140.0..=150.0).contains(&busy),
+            "1500 over ten seconds: {busy}"
+        );
+
+        ten_seconds_on();
+        m.update_eps();
+        assert!(rate().abs() < f64::EPSILON, "nothing received since");
     }
 }

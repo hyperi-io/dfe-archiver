@@ -23,38 +23,45 @@
 //! with backoff and jitter until the store takes it, so an outage costs disk
 //! and consumer lag, never records. On Kafka the armed consumer commits each
 //! partition up to its lowest offset not yet released, so one destination's
-//! roll never commits past a record another destination still holds.
+//! roll never commits past a record another destination still holds. The
+//! direct transport's spool drops a block of records on the same rule.
 
 use crate::config::{Config, SharedConfig};
 use crate::metrics::{ArchiverMetrics, DropReason, QuarantineReason, RemovalReason};
 use crate::spool_limits::SpoolLimits;
-use crate::writers::{Closing, Lookup, SharedWriter, WriterCache};
-use dfe_archiver_core::archive::{ArchiveWriter, FlushStats, PendingFile, RollingPolicy, Settled};
-use dfe_archiver_core::buffer::{StagedBatch, TieredBufferManager};
+use crate::spool_paths::report_left_behind;
+use dfe_archiver_core::archive::{
+    ArchiveWriter, CloseStats, FlushStats, PendingFile, RecordEnds, RollingPolicy, Settled,
+};
+use dfe_archiver_core::buffer::{StagedBatch, TieredBufferManager, split_records};
 use dfe_archiver_core::compression::{Compression, decompress_block};
-use dfe_archiver_core::config::{ArchiveConfig, BufferConfig, HELD_OFFSET_BYTES};
+use dfe_archiver_core::config::{ArchiveConfig, Destination, HELD_OFFSET_BYTES, Store};
 use dfe_archiver_core::routing::Router;
 use dfe_archiver_core::storage::{PendingUpload, RecoveredFile, probe_sink};
-use dfe_archiver_core::types::{KafkaMessage, KafkaOffset, OffsetSet};
+use dfe_archiver_core::types::{KafkaMessage, OffsetSet};
 use dfe_archiver_core::{Error, Result};
-use dfe_archiver_io::{BackendFactory, ReceivedBatch, SourceTransport, Staging};
+use dfe_archiver_io::{
+    BackendFactory, PushSpool, ReceivedBatch, Redelivers, SourceTransport, SpoolSettings, Staging,
+};
 use futures::StreamExt as _;
+use lru::LruCache;
 use rayon::prelude::*;
 use scalo::backoff::Backoff;
-use scalo::dlq::{Dlq, DlqEntry, DlqSource};
+use scalo::dlq::{Dlq, DlqEntry, DlqSource, Placement, PlacementEnd};
 use scalo::logger::helpers::{log_debounced, log_sampled, log_state_change};
 use scalo::memory::MemoryGuard;
 use scalo::parse_guard::MAX_PARSE_DEPTH;
 use scalo::scaling::ScalingPressure;
-use scalo::transport::filter::FilteredDlqEntry;
-use scalo::transport::{DeadLetterReason, DeliveryStatus, KafkaToken, SinkConfirmation};
+use scalo::transport::{DeliveryStatus, KafkaToken, SinkConfirmation};
 use scalo::{AckHeldSource, SelfRegulationGovernor};
+use std::num::NonZeroUsize;
 use std::path::Path;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
+use std::task::Poll;
 use std::time::{Duration, Instant};
-use tokio::sync::Semaphore;
-use tokio::task::JoinSet;
+use tokio::sync::{Mutex, OwnedMutexGuard, Semaphore};
+use tokio::task::{JoinError, JoinSet};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, instrument, trace, warn};
 
@@ -62,12 +69,13 @@ use tracing::{debug, error, info, instrument, trace, warn};
 /// and never reports it is empty.
 const DRAIN_IDLE_LIMIT: Duration = Duration::from_secs(5);
 
-/// How many archive writers one write or close round drives at once.
-const WRITERS_AT_ONCE: usize = 64;
-
 /// How long the shutdown drain waits for staged files to upload. What is still
 /// uploading then is read again after the restart.
 const DRAIN_UPLOAD_LIMIT: Duration = Duration::from_secs(20);
+
+/// How long the shutdown drain waits for the intake spool to drop what was
+/// released and close. What it still holds is archived again after the restart.
+const DRAIN_SPOOL_LIMIT: Duration = Duration::from_secs(5);
 
 /// The directory under `buffer.spool_dir` where object-store files are staged.
 const STAGING_DIR: &str = "uploads";
@@ -85,9 +93,17 @@ const WRITE_RETRY_FIRST: Duration = Duration::from_millis(100);
 /// The longest wait between two attempts at one local write.
 const WRITE_RETRY_MAX: Duration = Duration::from_secs(5);
 
-/// How long a local write that keeps failing is retried once shutdown begins.
-/// A batch still failing then is withheld: read again after the restart.
+/// How long the shutdown retries failing local writes, all of them together,
+/// from the first failure. A batch still failing then is withheld: read again
+/// after the restart.
 const DRAIN_WRITE_RETRY_LIMIT: Duration = Duration::from_secs(10);
+
+/// How long a DLQ write that fails in a way that can clear is retried. Records
+/// it still can't take are withheld, which ends the loop.
+const DLQ_RETRY_LIMIT: Duration = Duration::from_secs(10);
+
+/// The least a DLQ write is given, whatever `dlq.kafka.send_timeout_ms` says.
+const DLQ_SHORTEST_WAIT: Duration = Duration::from_secs(1);
 
 /// The share of the memory limit held offsets may take before intake pauses.
 const HELD_RECORDS_MEMORY_SHARE: u64 = 4;
@@ -95,6 +111,16 @@ const HELD_RECORDS_MEMORY_SHARE: u64 = 4;
 /// The share of the memory limit every destination's hot buffer may take
 /// together before the largest flush.
 const HOT_BUFFER_MEMORY_SHARE: u64 = 4;
+
+/// The share of the memory limit waiting uploads may take before intake pauses.
+const WAITING_UPLOADS_MEMORY_SHARE: u64 = 4;
+
+/// The memory one waiting upload is budgeted: its task, its paths, its block
+/// lengths and the allocator's rounding.
+const WAITING_UPLOAD_BYTES: u64 = 8 * 1024;
+
+/// The fewest waiting uploads that pause intake, memory permitting.
+const MIN_WAITING_UPLOAD_CAP: u64 = 2048;
 
 /// How often the held-record count is taken for the inbound brake.
 const HELD_REFRESH: Duration = Duration::from_millis(250);
@@ -108,6 +134,25 @@ fn held_record_cap(memory_limit_bytes: u64) -> u64 {
     (memory_limit_bytes / HELD_RECORDS_MEMORY_SHARE / HELD_OFFSET_BYTES).max(1)
 }
 
+/// Waiting uploads past which intake pauses: two for each of `max_writers`, so
+/// every file rolling at once never reaches it, within a quarter of
+/// `memory_limit_bytes` at [`WAITING_UPLOAD_BYTES`] each.
+fn waiting_upload_cap(max_writers: usize, memory_limit_bytes: u64) -> u64 {
+    let rolls = u64::try_from(max_writers)
+        .unwrap_or(u64::MAX)
+        .saturating_mul(2);
+    let memory = memory_limit_bytes / WAITING_UPLOADS_MEMORY_SHARE / WAITING_UPLOAD_BYTES;
+    rolls.max(MIN_WAITING_UPLOAD_CAP).min(memory).max(1)
+}
+
+/// The counts that pause intake, each at its cap.
+#[derive(Debug, Clone, Copy)]
+struct IntakeCaps {
+    held_records: u64,
+    staged_bytes: u64,
+    waiting_uploads: u64,
+}
+
 /// The wait before retry `attempt` of an upload (0-based): its doubled step
 /// spread by 20% either side, so uploads that failed together spread out.
 fn upload_retry_delay(attempt: u32) -> Duration {
@@ -116,31 +161,73 @@ fn upload_retry_delay(attempt: u32) -> Duration {
 
 /// Open staging under `buffer.spool_dir` with the spool limits that config and
 /// the volume's size limit give.
-fn open_staging(buffer: &BufferConfig) -> Result<(Staging, SpoolLimits)> {
-    let spool_dir = Path::new(&buffer.spool_dir);
-    let limits = SpoolLimits::from_env(buffer, spool_dir);
+fn open_staging(config: &Config) -> Result<(Staging, SpoolLimits)> {
+    let spool_dir = Path::new(&config.buffer.spool_dir);
+    let limits = SpoolLimits::from_env(config);
     info!(
         staged_bytes_cap = limits.staged_bytes_cap,
         min_free_spool_bytes = limits.min_free_spool_bytes,
         quarantine_bytes_cap = limits.quarantine_bytes_cap,
         "Spool limits"
     );
-    let staging = Staging::open(spool_dir.join(STAGING_DIR), limits.quarantine_bytes_cap)?;
+    let staging = Staging::open(spool_dir.join(STAGING_DIR), limits.quarantine_bytes_cap)?
+        .spooled(config.spools_intake());
     Ok((staging, limits))
 }
 
-/// Pause intake as held records or staged bytes near their caps. The staged
-/// cap has to stay under the spool volume's size limit, because kubelet evicts
-/// a pod whose `emptyDir` passes it.
+/// The intake spool `config` asks for, or `None` with `grpc.spool` off.
+fn push_spool(
+    config: &Config,
+    limits: SpoolLimits,
+    memory_guard: &Arc<MemoryGuard>,
+) -> Option<PushSpool> {
+    if !config.spools_intake() {
+        return None;
+    }
+    let settings = SpoolSettings {
+        path: config.intake_spool_dir(),
+        max_bytes: limits.intake_bytes_cap,
+        min_free_bytes: limits.intake_min_free_bytes,
+        block_bytes: config.buffer.flush_bytes,
+    };
+    info!(
+        path = %settings.path.display(),
+        max_bytes = settings.max_bytes,
+        "Each pushed record is kept on disk until its archive file completes"
+    );
+    Some(PushSpool {
+        settings,
+        memory_guard: Arc::clone(memory_guard),
+    })
+}
+
+/// Log and publish the delivery guarantee `transport` gives with this archive.
+fn report_guarantee(
+    transport: &SourceTransport,
+    archive: &ArchiveConfig,
+    metrics: &ArchiverMetrics,
+) {
+    let (guarantee, reason) = transport.guarantee(sink_confirmation(archive));
+    metrics.set_delivery_guarantee(guarantee.as_str(), reason.as_str());
+    info!(
+        guarantee = guarantee.as_str(),
+        reason = reason.as_str(),
+        "pipeline delivery guarantee"
+    );
+}
+
+/// Pause intake as held records, staged bytes or waiting uploads near `caps`.
+/// The staged cap has to stay under the spool volume's size limit, because
+/// kubelet evicts a pod whose `emptyDir` passes it.
 ///
-/// Both are HARD sources on the latch that pauses the Kafka partitions, so a
+/// Each is a HARD source on the latch that pauses the Kafka partitions, so a
 /// store outage turns into consumer lag, not memory or disk.
 fn attach_intake_caps(
     governor: Option<&SelfRegulationGovernor>,
-    memory_guard: &MemoryGuard,
+    caps: IntakeCaps,
     held_records: &Arc<AtomicU64>,
+    waiting_uploads: &Arc<AtomicU64>,
     staging: &Staging,
-    staged_bytes_cap: u64,
 ) {
     let Some(governor) = governor else {
         warn!(
@@ -148,21 +235,20 @@ fn attach_intake_caps(
         );
         return;
     };
-    let record_cap = held_record_cap(memory_guard.limit_bytes());
     let pressure = governor.pressure();
-    pressure.attach_source(Arc::new(AckHeldSource::new(
-        Arc::clone(held_records),
-        record_cap,
-    )));
-    pressure.attach_source(Arc::new(AckHeldSource::new(
-        staging.bytes(),
-        staged_bytes_cap,
-    )));
+    for (count, cap) in [
+        (Arc::clone(held_records), caps.held_records),
+        (staging.bytes(), caps.staged_bytes),
+        (Arc::clone(waiting_uploads), caps.waiting_uploads),
+    ] {
+        pressure.attach_source(Arc::new(AckHeldSource::new(count, cap)));
+    }
     info!(
-        held_record_cap = record_cap,
-        staged_byte_cap = staged_bytes_cap,
+        held_record_cap = caps.held_records,
+        staged_byte_cap = caps.staged_bytes,
+        waiting_upload_cap = caps.waiting_uploads,
         staging = %staging.dir().display(),
-        "Intake pauses when held records or staged bytes near their caps"
+        "Intake pauses when held records, staged bytes or waiting uploads near their caps"
     );
 }
 
@@ -201,20 +287,77 @@ struct Uploader {
     compression: Compression,
     /// The most a refused file's block may decompress to: `Config::max_block_bytes`.
     block_limit: usize,
+    /// `dlq.kafka.send_timeout_ms`, the wait for a broker's answer, which every
+    /// placement allows on top of its retries so a slow answer is heard.
+    dlq_answer_wait: Duration,
+    /// The last placement gave up, so the next retries only while it waits for an answer.
+    dlq_gave_up: AtomicBool,
 }
 
-/// One upload task in `uploads_pending`, from its dispatch until it ends or is
-/// stopped. Its end publishes `staged_bytes`, which the upload has just moved.
+impl Uploader {
+    fn new(config: &Config, sink: &Arc<SinkCircuit>, dlq: &Arc<Dlq>) -> Self {
+        Self {
+            slots: upload_slots(config),
+            sink: Arc::clone(sink),
+            metrics: Arc::clone(&sink.metrics),
+            backend: config.archive.backend_name(),
+            dlq: Arc::clone(dlq),
+            compression: config.compression,
+            block_limit: config.max_block_bytes(),
+            dlq_answer_wait: Duration::from_millis(config.dlq.kafka.send_timeout_ms),
+            dlq_gave_up: AtomicBool::new(false),
+        }
+    }
+
+    /// Place `entries` in the DLQ, retrying for [`DLQ_RETRY_LIMIT`] a write
+    /// that fails in a way that can clear. `None` when it is still failing
+    /// then, and the DLQ may hold some of the entries.
+    async fn place<T>(
+        &self,
+        entries: impl IntoIterator<Item = (DlqEntry, T)>,
+    ) -> Option<Placement<T>> {
+        let retry_for = if self.dlq_gave_up.load(Ordering::Relaxed) {
+            Duration::ZERO
+        } else {
+            DLQ_RETRY_LIMIT
+        };
+        // With no wait at all, a DLQ that came back would never get another write.
+        let wait = self
+            .dlq_answer_wait
+            .saturating_add(retry_for)
+            .max(DLQ_SHORTEST_WAIT);
+        // Past what an `Instant` holds, a configured wait is no deadline.
+        let give_up = tokio::time::Instant::now().checked_add(wait);
+        let placement = self
+            .dlq
+            .place_confirmed(entries, give_up, std::future::pending())
+            .await;
+        let settled = placement.end == PlacementEnd::Settled;
+        self.dlq_gave_up.store(!settled, Ordering::Relaxed);
+        settled.then_some(placement)
+    }
+}
+
+/// One upload task in `uploads_pending` and in the count that pauses intake,
+/// from its dispatch until it ends or is stopped. Its end publishes
+/// `staged_bytes`, which the upload has just moved.
 struct UploadInFlight {
     metrics: Arc<ArchiverMetrics>,
+    waiting_uploads: Arc<AtomicU64>,
     staged_bytes: Arc<AtomicU64>,
 }
 
 impl UploadInFlight {
-    fn new(metrics: &Arc<ArchiverMetrics>, staged_bytes: Arc<AtomicU64>) -> Self {
+    fn new(
+        metrics: &Arc<ArchiverMetrics>,
+        waiting_uploads: &Arc<AtomicU64>,
+        staged_bytes: Arc<AtomicU64>,
+    ) -> Self {
         metrics.upload_started();
+        waiting_uploads.fetch_add(1, Ordering::Relaxed);
         Self {
             metrics: Arc::clone(metrics),
+            waiting_uploads: Arc::clone(waiting_uploads),
             staged_bytes,
         }
     }
@@ -222,6 +365,7 @@ impl UploadInFlight {
 
 impl Drop for UploadInFlight {
     fn drop(&mut self) {
+        self.waiting_uploads.fetch_sub(1, Ordering::Relaxed);
         self.metrics.upload_ended();
         self.metrics
             .set_staged_bytes(self.staged_bytes.load(Ordering::Relaxed));
@@ -240,6 +384,7 @@ async fn upload_until_settled(file: PendingFile, uploader: Arc<Uploader>) -> Set
         offsets,
         records,
         destination,
+        record_ends,
     } = file;
     let mut attempt: u32 = 0;
     loop {
@@ -247,6 +392,9 @@ async fn upload_until_settled(file: PendingFile, uploader: Arc<Uploader>) -> Set
             let _slot = uploader.slots.acquire().await.ok();
             upload.attempt().await
         };
+        if result.is_err() {
+            uploader.metrics.record_error();
+        }
         match result {
             Ok(()) => {
                 uploader.sink.set(false);
@@ -263,6 +411,7 @@ async fn upload_until_settled(file: PendingFile, uploader: Arc<Uploader>) -> Set
                     upload: upload.as_ref(),
                     records,
                     destination: &destination,
+                    record_ends: &record_ends,
                     refusal: &e,
                 };
                 return dead_letter_refused_file(&refused, offsets, &uploader).await;
@@ -292,7 +441,6 @@ async fn upload_until_settled(file: PendingFile, uploader: Arc<Uploader>) -> Set
                 return Settled::errored(offsets, records);
             }
             Err(e) => {
-                uploader.metrics.record_error();
                 uploader.metrics.record_sink_error(uploader.backend);
                 uploader.sink.set(true);
                 let delay = upload_retry_delay(attempt);
@@ -315,16 +463,18 @@ async fn upload_until_settled(file: PendingFile, uploader: Arc<Uploader>) -> Set
 }
 
 /// The lines in `plain`, each ending in a newline but perhaps the last.
-fn line_count(plain: &[u8]) -> u64 {
-    plain.split_inclusive(|byte| *byte == b'\n').count() as u64
+fn lines(plain: &[u8]) -> impl Iterator<Item = &[u8]> {
+    plain.split_inclusive(|byte| *byte == b'\n')
 }
 
 /// A staged file the store refused for good, and what it holds.
 struct RefusedFile<'a> {
     upload: &'a dyn PendingUpload,
+    /// 0 for a file recovered from a previous process, which doesn't know.
     records: u64,
     /// The routed destination its records were written for.
     destination: &'a str,
+    record_ends: &'a RecordEnds,
     refusal: &'a Error,
 }
 
@@ -340,25 +490,41 @@ impl RefusedFile<'_> {
     }
 
     /// The lines across every block of the file.
-    async fn lines(&self, uploader: &Uploader) -> Result<u64> {
-        let mut lines: u64 = 0;
+    async fn line_count(&self, uploader: &Uploader) -> Result<u64> {
+        let mut count: u64 = 0;
         for index in 0.. {
             let Some(plain) = self.block(index, uploader).await? else {
                 break;
             };
-            lines += line_count(&plain);
+            count += lines(&plain).count() as u64;
         }
-        Ok(lines)
+        Ok(count)
+    }
+
+    /// Each record of the `index`th block, `plain`, or `None` when they can't
+    /// be told apart.
+    fn records_in(&self, index: usize, plain: &[u8]) -> Option<Vec<Vec<u8>>> {
+        if self.records == 0 {
+            return None;
+        }
+        let Some(ends) = self.record_ends.get(&index) else {
+            let record = |line: &[u8]| line.strip_suffix(b"\n").unwrap_or(line).to_vec();
+            return Some(lines(plain).map(record).collect());
+        };
+        // An empty list, or one that isn't this block's.
+        if ends.last() != Some(&plain.len()) {
+            return None;
+        }
+        Some(split_records(plain, ends).map(<[u8]>::to_vec).collect())
     }
 }
 
 /// Dead-letter the records of a staged file the store refused for good, read
 /// back block by block, each block one flush decompressed on its own.
 ///
-/// An archive file holds one record per line, so each line goes to the DLQ as
-/// its own entry. When the file holds more lines than records, a payload held
-/// a newline of its own, and each block goes whole as one entry instead, so no
-/// record is ever split across entries.
+/// Each record goes to the DLQ as its own entry. A block whose records can't
+/// be told apart goes whole as one entry instead, so no record is ever split
+/// across entries.
 ///
 /// The file's offsets are released `Rejected` once the DLQ confirms every
 /// entry it can hold. An entry no DLQ backend can hold is counted dropped, by
@@ -371,88 +537,80 @@ async fn dead_letter_refused_file(
     uploader: &Uploader,
 ) -> Settled {
     let path = file.upload.path();
-    let lines = match file.lines(uploader).await {
-        Ok(lines) if lines > 0 || file.records == 0 => lines,
+    // Read through first, so a copy that can't be read back sends nothing to the DLQ.
+    let line_count = match file.line_count(uploader).await {
+        Ok(count) if count > 0 || file.records == 0 => count,
         Ok(_) => {
             let empty = Error::storage("no record could be read back");
             return settle_unreadable(offsets, file, uploader, &empty).await;
         }
         Err(e) => return settle_unreadable(offsets, file, uploader, &e).await,
     };
-    let whole_blocks = lines != file.records;
-    let reason = if whole_blocks {
-        warn!(
-            path,
-            records = file.records,
-            lines,
-            "A refused file holds more lines than records: a payload held a newline of its own, so each block goes to the DLQ whole"
-        );
-        format!(
-            "storage_write_failed: {}; a record held a newline of its own, so this is a whole block of newline-joined records",
-            file.refusal
-        )
-    } else {
-        format!("storage_write_failed: {}", file.refusal)
+    let reason = format!("storage_write_failed: {}", file.refusal);
+    let entry = |reason: &str, payload: Vec<u8>| {
+        DlqEntry::new("dfe-archiver", reason, payload).with_destination(file.destination)
     };
 
+    let mut whole_blocks: u64 = 0;
     let mut written: u64 = 0;
     let mut too_large: u64 = 0;
-    let mut too_large_reason = None;
     for index in 0.. {
         let plain = match file.block(index, uploader).await {
             Ok(Some(plain)) => plain,
             Ok(None) => break,
             Err(e) => return settle_unreadable(offsets, file, uploader, &e).await,
         };
-        let entry = |payload: Vec<u8>, lines: u64| {
-            let entry = DlqEntry::new("dfe-archiver", reason.as_str(), payload)
-                .with_destination(file.destination);
-            (entry, lines)
-        };
-        let entries = if whole_blocks {
-            let block_lines = line_count(&plain);
-            vec![entry(plain, block_lines)]
-        } else {
-            plain
-                .split_inclusive(|byte| *byte == b'\n')
-                .map(|line| entry(line.strip_suffix(b"\n").unwrap_or(line).to_vec(), 1))
+        let entries: Vec<(DlqEntry, u64)> = if let Some(records) = file.records_in(index, &plain) {
+            records
+                .into_iter()
+                .map(|record| (entry(&reason, record), 1))
                 .collect()
+        } else {
+            whole_blocks += 1;
+            let reason = format!(
+                "{reason}; its records could not be told apart, so this is a whole block of newline-joined records"
+            );
+            let count = lines(&plain).count() as u64;
+            vec![(entry(&reason, plain), count)]
         };
-        let Screened { writable, refused } = screen_dead_letters(&uploader.dlq, entries);
-        if let Some((why, _)) = refused.first() {
-            too_large_reason.get_or_insert_with(|| why.to_string());
-        }
-        too_large += refused.iter().map(|(_, lines)| lines).sum::<u64>();
-        if writable.is_empty() {
-            continue;
-        }
-        let (writable, counts): (Vec<DlqEntry>, Vec<u64>) = writable.into_iter().unzip();
-        if let Err(dlq_err) = uploader.dlq.write_confirmed(writable).await {
+        let Some(placement) = uploader.place(entries).await else {
             error!(
                 path,
                 records = file.records,
-                error = %dlq_err,
                 "The DLQ could not take the records of a file the store refused; a restart writes them again"
             );
             return Settled::errored(offsets, file.records);
-        }
-        written += counts.iter().sum::<u64>();
+        };
+        written += placement.placed.iter().map(|(_, lines)| lines).sum::<u64>();
+        too_large += placement
+            .dropped
+            .iter()
+            .map(|dropped| dropped.tag)
+            .sum::<u64>();
+    }
+
+    if whole_blocks > 0 {
+        warn!(
+            path,
+            whole_blocks,
+            "The records of some blocks of a refused file could not be told apart, so each went to the DLQ whole"
+        );
     }
 
     file.upload.discard().await;
-    // A file recovered from a previous process does not know its record count, so its lines stand in.
+    // A recovered file's lines stand in for the records it doesn't know.
     let records = if file.records > 0 {
         file.records
     } else {
-        lines
+        line_count
     };
     // Lines stand in for records, and a whole block of them holds more lines than records.
     let dropped = too_large.min(records);
     let mut settled = Settled::default();
-    if let Some(why) = too_large_reason {
+    if too_large > 0 {
         settled.too_large_records = dropped;
         settled.dropped_reason = Some(format!(
-            "{}, and no DLQ backend can hold them: {why}",
+            "{}, and no DLQ backend can hold them",
             file.refusal
         ));
     }
@@ -559,17 +717,12 @@ enum Busy {
 enum WriteStop {
     /// Refused for good: retrying the same records gets the same answer.
     Refused(Error),
-    /// Still failing once shutdown had waited `DRAIN_WRITE_RETRY_LIMIT`.
+    /// Still failing at the shutdown's `write_deadline`.
     GaveUp(Error),
 }
 
-/// The retries of one batch's write.
-#[derive(Default)]
-struct WriteRetry {
-    failures: u32,
-    /// When shutdown was first seen while retrying.
-    shutdown_seen: Option<Instant>,
-}
+/// One destination's writer, locked for each write.
+type SharedWriter = Arc<Mutex<ArchiveWriter>>;
 
 /// Main archiver pipeline
 pub struct Archiver {
@@ -585,21 +738,16 @@ pub struct Archiver {
     router: Router,
     buffer: TieredBufferManager,
     metrics: Arc<ArchiverMetrics>,
-    /// Open archive writers per destination, at most `archive.max_writers`
-    /// counting the evicted ones still closing. Each writer has its own
-    /// `tokio::Mutex`, so destinations never contend.
-    writers: Arc<WriterCache>,
-    /// Closes of LRU-evicted writers, each returning what its file settled.
-    /// Collected every cycle and awaited at drain, so an evicted file's
-    /// offsets are released once it completes and never before.
-    evictions: parking_lot::Mutex<JoinSet<Settled>>,
+    /// Archive writers by destination, at most `archive.max_writers`. Each
+    /// writer has its own `tokio::Mutex`, so destinations never contend.
+    writers: parking_lot::Mutex<LruCache<String, SharedWriter>>,
     /// Local disk where object-store files wait for their upload.
     staging: Staging,
     /// The destination's backends, every writer's on the one store client.
     backends: BackendFactory,
     /// Uploads of staged files, each returning what its file settled.
     /// Collected every cycle and waited on, with a limit, at drain.
-    uploads: parking_lot::Mutex<JoinSet<Settled>>,
+    uploads: SettledTasks,
     /// What every upload task shares, its slots bounding the uploads running
     /// at once and with them upload memory.
     uploader: Arc<Uploader>,
@@ -607,10 +755,10 @@ pub struct Archiver {
     held_records: Arc<AtomicU64>,
     /// When `held_records` was last counted.
     held_refreshed: parking_lot::Mutex<Instant>,
-    /// The held records that pause intake.
-    held_record_cap: u64,
-    /// The staged bytes that pause intake.
-    staged_bytes_cap: u64,
+    /// Upload tasks not yet ended, read by the inbound brake.
+    waiting_uploads: Arc<AtomicU64>,
+    /// What each count pauses intake at.
+    intake_caps: IntakeCaps,
     /// When the gauges were last refreshed.
     gauges_refreshed: parking_lot::Mutex<Instant>,
     /// Records released `Errored`: written nowhere, and read again only after
@@ -618,15 +766,17 @@ pub struct Archiver {
     withheld: AtomicU64,
     /// Cancellation token for graceful shutdown
     cancel: CancellationToken,
+    /// When every local write still failing gives up, set by the first to fail
+    /// after shutdown began, so batches that fail one after another share it.
+    write_deadline: OnceLock<tokio::time::Instant>,
     /// The unified KEDA `ScalingPressure` engine. The metrics listener serves it
     /// at `/scaling/pressure` and the scalo runtime copies it into the
     /// `scaling_pressure` gauge once a second. The components are registered via
     /// `ServiceApp::scaling_components` and the archiver's loops drive their
     /// values directly (`kafka_lag` from the consumer's position lag,
     /// `buffer_depth` from [`intake_depth`](Self::intake_depth), `memory` from
-    /// the cgroup guard)
-    /// plus the circuit gate. The runtime's engine, or a standalone one for a
-    /// caller with no runtime.
+    /// the cgroup guard) plus the circuit gate. The runtime's engine, or a
+    /// standalone one for a caller with no runtime.
     scaling: Arc<ScalingPressure>,
     /// Sink circuit latch driving `ScalingPressure::set_circuit_open`: opened
     /// by a failed upload, or for a local destination by a write cycle that
@@ -686,15 +836,8 @@ pub fn restart_required_changes(old: &Config, new: &Config) -> Vec<&'static str>
         changed.push("compression");
     }
 
-    // scalo's DlqConfig has no PartialEq, so the section is compared as JSON --
-    // exact here because it carries no redacted field. A serialisation failure
-    // reports the change rather than swallowing it.
-    match (
-        serde_json::to_value(&old.dlq),
-        serde_json::to_value(&new.dlq),
-    ) {
-        (Ok(before), Ok(after)) if before == after => {}
-        _ => changed.push("dlq"),
+    if old.dlq != new.dlq {
+        changed.push("dlq");
     }
 
     changed
@@ -730,6 +873,40 @@ fn record_rolls(metrics: &ArchiverMetrics, writer: &mut ArchiveWriter, destinati
         }
         metrics.record_file_closed(stats.compressed_bytes);
     }
+}
+
+/// Count and log what closing `destination`'s writer came to, `why` it was
+/// closed, and return what the writer settled.
+fn settle_close(
+    metrics: &ArchiverMetrics,
+    destination: &str,
+    writer: &mut ArchiveWriter,
+    why: &'static str,
+    closed: Result<Option<CloseStats>>,
+) -> Settled {
+    // A write that errored after rolling left its stats undrained.
+    record_rolls(metrics, writer, destination);
+    match closed {
+        Ok(Some(stats)) => {
+            debug!(
+                destination,
+                why,
+                trigger = stats.trigger,
+                compressed_bytes = stats.compressed_bytes,
+                "Closed an archive file"
+            );
+            if let Some(trigger) = stats.trigger {
+                metrics.record_archive_roll(trigger);
+            }
+            metrics.record_file_closed(stats.compressed_bytes);
+        }
+        Ok(None) => {}
+        Err(e) => {
+            error!(error = %e, destination, why, "Failed to close an archive file");
+            metrics.record_error();
+        }
+    }
+    writer.take_settled()
 }
 
 /// Count the expression-routing fields a record did not carry, and warn once
@@ -790,11 +967,6 @@ fn leased_bytes(batch: &StagedBatch) -> u64 {
     batch.data.len().saturating_sub(batch.record_count) as u64
 }
 
-/// The commit tokens of `offsets`.
-fn tokens_of(offsets: Vec<KafkaOffset>) -> Vec<KafkaToken> {
-    offsets.into_iter().map(KafkaOffset::into_token).collect()
-}
-
 /// Publish `lag`, the records past this pod's read position, to the
 /// `dfe_archiver_kafka_lag` gauge and the composite's `kafka_lag` term.
 /// `None`, from the direct transport, leaves both as they were.
@@ -807,64 +979,23 @@ fn publish_kafka_lag(lag: Option<i64>, metrics: &ArchiverMetrics, scaling: &Scal
     scaling.set_component("kafka_lag", lag as f64);
 }
 
-/// Dead letters split by whether a DLQ backend can hold them, each kept with
-/// its tag.
-struct Screened<T> {
-    writable: Vec<(DlqEntry, T)>,
-    refused: Vec<(DeadLetterReason, T)>,
-}
-
-/// Split `entries` into those a backend of `dlq` can hold, and the reasons no
-/// backend can ever hold the rest.
-fn screen_dead_letters<T>(dlq: &Dlq, entries: Vec<(DlqEntry, T)>) -> Screened<T> {
-    let mut writable = Vec::with_capacity(entries.len());
-    let mut refused = Vec::new();
-    for (entry, tag) in entries {
-        let entry = dlq.cap(entry);
-        match dlq.refusal(&entry) {
-            Some(reason) => refused.push((reason, tag)),
-            None => writable.push((entry, tag)),
-        }
-    }
-    Screened { writable, refused }
-}
-
-/// One DLQ entry per record of `batch`, each with its offset, or the offsets
-/// alone when the batch's records and offsets disagree.
-fn record_dead_letters(
-    batch: StagedBatch,
-    reason: &str,
-) -> std::result::Result<Vec<(DlqEntry, KafkaOffset)>, Vec<KafkaOffset>> {
-    let payloads: Vec<Vec<u8>> = batch.records().map(<[u8]>::to_vec).collect();
-    let StagedBatch {
-        destination,
-        offsets,
-        ..
-    } = batch;
-    if payloads.len() != offsets.len() {
-        return Err(offsets);
-    }
-    Ok(payloads
-        .into_iter()
-        .zip(offsets)
-        .map(|(payload, offset)| {
-            let entry = DlqEntry::new("dfe-archiver", reason, payload)
-                .with_destination(destination.as_str());
-            (entry, offset)
+/// One DLQ entry per record of `batch`, in the order of its offsets.
+fn record_dead_letters(batch: &StagedBatch, reason: &str) -> Vec<DlqEntry> {
+    batch
+        .records()
+        .map(|payload| {
+            DlqEntry::new("dfe-archiver", reason, payload.to_vec())
+                .with_destination(batch.destination.as_str())
         })
-        .collect())
+        .collect()
 }
 
 /// What a completed archive file proves: a completion the object store
 /// answered, or a file written on this node.
-///
-/// Decided by the destination scheme, as `BackendFactory::new` decides the backend.
 fn sink_confirmation(archive: &ArchiveConfig) -> SinkConfirmation {
-    let destination = archive.destination.as_str();
-    if destination.starts_with("file://") || !destination.contains("://") {
-        SinkConfirmation::Local
-    } else {
-        SinkConfirmation::Remote
+    match Destination::parse(&archive.destination) {
+        Ok(destination) if destination.store == Store::File => SinkConfirmation::Local,
+        _ => SinkConfirmation::Remote,
     }
 }
 
@@ -898,6 +1029,59 @@ fn spawn_dlq(config: &Config) -> Result<Dlq> {
     Ok(dlq)
 }
 
+/// Background tasks that each return what a file settled.
+#[derive(Default)]
+struct SettledTasks(parking_lot::Mutex<JoinSet<Settled>>);
+
+impl SettledTasks {
+    fn spawn(&self, task: impl Future<Output = Settled> + Send + 'static) {
+        self.0.lock().spawn(task);
+    }
+
+    /// What the tasks that ended settled, without waiting on the others.
+    fn collect(&self) -> Settled {
+        let mut settled = Settled::default();
+        let mut tasks = self.0.lock();
+        while let Some(joined) = tasks.try_join_next() {
+            settled.absorb(settled_by(joined));
+        }
+        settled
+    }
+
+    /// Wait for the next task to end, and return what it settled. With none
+    /// running this waits for ever, and the loop spawns between waits.
+    async fn next(&self) -> Settled {
+        std::future::poll_fn(|cx| match self.0.lock().poll_join_next(cx) {
+            Poll::Ready(Some(joined)) => Poll::Ready(settled_by(joined)),
+            Poll::Ready(None) | Poll::Pending => Poll::Pending,
+        })
+        .await
+    }
+
+    /// Wait up to `limit` for every task, and return what they settled and how
+    /// many were still running and are stopped.
+    async fn wait(&self, limit: Duration) -> (Settled, usize) {
+        let mut running = std::mem::take(&mut *self.0.lock());
+        let mut settled = Settled::default();
+        let ended = async {
+            while let Some(joined) = running.join_next().await {
+                settled.absorb(settled_by(joined));
+            }
+        };
+        let _ = tokio::time::timeout(limit, ended).await;
+        // Dropping the set stops what it still runs.
+        (settled, running.len())
+    }
+}
+
+/// What an ended task settled.
+fn settled_by(joined: std::result::Result<Settled, JoinError>) -> Settled {
+    joined.unwrap_or_else(|e| {
+        error!(error = %e, "A task uploading a file did not finish; its records are read again after a restart");
+        Settled::default()
+    })
+}
+
 /// The tiered buffer on `config`, capped by `memory_limit_bytes`.
 fn hot_buffers(config: &Config, memory_limit_bytes: u64) -> TieredBufferManager {
     let buffer_config = buffer_config(config, memory_limit_bytes);
@@ -910,14 +1094,14 @@ fn hot_buffers(config: &Config, memory_limit_bytes: u64) -> TieredBufferManager 
 }
 
 /// Settle and report what a previous process left in staging: removed when
-/// the source delivers those records again, quarantined when never completed
+/// the source `redelivers` those records, quarantined when never completed
 /// or unreadable, and returned to upload when complete.
 fn recover_staging(
     staging: &Staging,
-    replayed: bool,
+    redelivers: Redelivers,
     metrics: &ArchiverMetrics,
 ) -> Result<Vec<RecoveredFile>> {
-    let recovery = staging.recover(replayed)?;
+    let recovery = staging.recover(redelivers)?;
     let dir = staging.dir().display();
     if recovery.replayed > 0 {
         metrics.record_staged_removed(recovery.replayed, RemovalReason::Replayed);
@@ -986,10 +1170,11 @@ fn adopt_recovered(
                     offsets: OffsetSet::default(),
                     records: 0,
                     destination,
+                    record_ends: RecordEnds::new(),
                 });
             }
             Err(file) => {
-                staging.bytes().fetch_sub(file.size, Ordering::Relaxed);
+                staging.bytes().fetch_sub(file.disk, Ordering::Relaxed);
                 let placed = staging.quarantine(&file.local);
                 metrics.record_staged_quarantined(1, QuarantineReason::NoStore);
                 warn!(
@@ -1053,7 +1238,7 @@ impl Archiver {
     ///
     /// # Errors
     ///
-    /// Returns an error when the transport, the hot buffers, the dead-letter queue, the staging directory or the destination's store client cannot be set up, or the spool volume has less than `buffer.min_free_spool_bytes` free and staging holds nothing to upload.
+    /// Returns an error when the transport, the hot buffers, the dead-letter queue, the staging directory or the destination's store client cannot be set up, or the spool volume has less than `buffer.min_free_spool_bytes` free with nothing on it to upload or archive.
     pub async fn new(
         shared_config: SharedConfig<Config>,
         metrics: Arc<ArchiverMetrics>,
@@ -1062,20 +1247,17 @@ impl Archiver {
         scaling: Option<Arc<ScalingPressure>>,
     ) -> Result<Self> {
         let config = shared_config.get();
-        let transport = SourceTransport::from_config(&config, governor).await?;
+        let (staging, spool_limits) = open_staging(&config)?;
+        report_left_behind(&config).await;
+        let spool = push_spool(&config, spool_limits, &memory_guard);
+        let transport = SourceTransport::from_config(&config, governor, spool).await?;
 
-        let (guarantee, reason) = transport.guarantee(sink_confirmation(&config.archive));
-        metrics.set_delivery_guarantee(guarantee.as_str(), reason.as_str());
-        info!(
-            guarantee = guarantee.as_str(),
-            reason = reason.as_str(),
-            "pipeline delivery guarantee"
-        );
+        report_guarantee(&transport, &config.archive, &metrics);
 
-        let router = Router::new(config.effective_routing());
+        let router = Router::new(config.effective_routing())
+            .with_max_destination(config.max_destination_bytes());
 
         let buffer = hot_buffers(&config, memory_guard.limit_bytes());
-        let slots = upload_slots(&config);
 
         // Thresholds come from the `scaling` cascade section (`DFE_ARCHIVER_SCALING__*`).
         let scaling = scaling.unwrap_or_else(|| {
@@ -1103,18 +1285,28 @@ impl Archiver {
             .map(|_| AtomicU64::new(0))
             .collect();
 
-        let writers = Arc::new(WriterCache::new(config.archive.max_writers));
-        let (staging, spool_limits) = open_staging(&config.buffer)?;
+        // Unbounded first, because `new` allocates the whole cap.
+        let mut writers = LruCache::unbounded();
+        writers.resize(NonZeroUsize::new(config.archive.max_writers).unwrap_or(NonZeroUsize::MIN));
         let backends = BackendFactory::new(&config.archive, &staging)?;
-        let recovered = recover_staging(&staging, transport.holds_offsets(), &metrics)?;
-        staging.ensure_room(spool_limits.min_free_spool_bytes)?;
+        let recovered = recover_staging(&staging, transport.redelivers_staged(), &metrics)?;
+        staging.ensure_room(spool_limits.min_free_spool_bytes, transport.has_backlog())?;
         let held_records = Arc::new(AtomicU64::new(0));
+        let waiting_uploads = Arc::new(AtomicU64::new(0));
+        let intake_caps = IntakeCaps {
+            held_records: held_record_cap(memory_guard.limit_bytes()),
+            staged_bytes: spool_limits.staged_bytes_cap,
+            waiting_uploads: waiting_upload_cap(
+                config.archive.max_writers,
+                memory_guard.limit_bytes(),
+            ),
+        };
         attach_intake_caps(
             governor,
-            &memory_guard,
+            intake_caps,
             &held_records,
+            &waiting_uploads,
             &staging,
-            spool_limits.staged_bytes_cap,
         );
 
         let sink = Arc::new(SinkCircuit {
@@ -1122,15 +1314,7 @@ impl Archiver {
             scaling: Arc::clone(&scaling),
             metrics: Arc::clone(&metrics),
         });
-        let uploader = Arc::new(Uploader {
-            slots,
-            sink: Arc::clone(&sink),
-            metrics: Arc::clone(&metrics),
-            backend: config.archive.backend_name(),
-            dlq: Arc::clone(&dlq),
-            compression: config.compression,
-            block_limit: config.max_block_bytes(),
-        });
+        let uploader = Arc::new(Uploader::new(&config, &sink, &dlq));
 
         let archiver = Self {
             startup_config: config,
@@ -1139,19 +1323,19 @@ impl Archiver {
             router,
             buffer,
             metrics,
-            writers,
-            evictions: parking_lot::Mutex::new(JoinSet::new()),
+            writers: parking_lot::Mutex::new(writers),
             staging,
             backends,
-            uploads: parking_lot::Mutex::new(JoinSet::new()),
+            uploads: SettledTasks::default(),
             uploader,
             held_records,
             held_refreshed: parking_lot::Mutex::new(Instant::now()),
-            held_record_cap: held_record_cap(memory_guard.limit_bytes()),
-            staged_bytes_cap: spool_limits.staged_bytes_cap,
+            waiting_uploads,
+            intake_caps,
             gauges_refreshed: parking_lot::Mutex::new(Instant::now()),
             withheld: AtomicU64::new(0),
             cancel,
+            write_deadline: OnceLock::new(),
             scaling,
             sink,
             memory_guard,
@@ -1220,16 +1404,23 @@ impl Archiver {
     /// [`Error::Withheld`] once a record could be written neither to local
     /// disk nor to the DLQ: its offset holds the commit below it and nothing
     /// short of a restart reads it again, so consuming on would only grow the
-    /// replay.
+    /// replay. [`Error::IntakeStopped`] once nothing answers pushes any more.
     #[instrument(skip(self))]
     pub async fn run(&self) -> Result<()> {
         info!("Starting archiver main loop");
+        // A gauge reads 0 until it is set, which would say the spool is empty.
+        self.refresh_gauges();
 
         // Aged batches flush on this timer, because process_messages runs only when data arrives.
         let flush_age_secs = self.shared_config.with(|c| c.buffer.flush_age_secs);
         let mut flush_interval = tokio::time::interval(Duration::from_secs(flush_age_secs.max(1)));
         // Consume the immediate first tick so we don't flush at startup
         flush_interval.tick().await;
+        // An idle gRPC receive can wait longer than the gauges may go stale.
+        let mut gauge_interval = tokio::time::interval(GAUGE_REFRESH);
+
+        // An upload that ends can free the spool's disk, and on a full one the next block waits for it.
+        let spooled = self.transport.spool_stats().is_some();
 
         // The governor's gate inside `recv` pauses intake under memory pressure.
         // The archive drain is never gated, because gating the sink would deadlock the pipeline.
@@ -1245,6 +1436,8 @@ impl Archiver {
             self.refresh_held_records();
             // No batch arrives while intake is paused or idle, and the uploads and buffers still move.
             self.refresh_stale_gauges();
+            // The listener queued records before the pause, which wait there for an upload to end.
+            let full = self.uploads_fill_the_cap();
             tokio::select! {
                 biased; // Prioritise shutdown over data processing
 
@@ -1264,14 +1457,21 @@ impl Archiver {
                     if !aged.is_empty() {
                         debug!(count = aged.len(), "Flushing aged batches (timer)");
                     }
-                    let mut settled = self.write_staged(aged).await;
+                    self.write_staged(aged).await;
                     // Runs after the aged batches so an active destination rolls
                     // through the write path, leaving only idle files here.
-                    settled.absorb(self.close_aged_writers(Busy::Wait).await);
-                    settled.absorb(self.collect_evictions());
-                    settled.absorb(self.collect_uploads());
+                    let mut settled = self.close_aged_writers(Busy::Wait).await;
+                    settled.absorb(self.uploads.collect());
                     self.release_settled(settled).await;
                     self.staging.retry_removals().await;
+                }
+
+                // The top of the loop refreshes them.
+                _ = gauge_interval.tick() => {}
+
+                mut settled = self.uploads.next(), if spooled || full => {
+                    settled.absorb(self.uploads.collect());
+                    self.release_settled(settled).await;
                 }
 
                 result = async {
@@ -1280,20 +1480,20 @@ impl Archiver {
                     let result = self.transport.recv(batch_size).await;
                     self.metrics.record_recv_duration(recv_start.elapsed().as_secs_f64());
                     result
-                } => {
+                }, if !full => {
                     // Push the per-pod Kafka inbound scaling signal each poll
                     // (mirrors dfe-loader). position_lag() sums records past THIS
                     // pod's read position -- scale-invariant.
                     self.push_kafka_lag_signal();
                     match result {
                         Ok(batch) if !batch.is_empty() => self.handle_batch(batch).await,
-                        Ok(_) => {
-                            // Empty batch -- no messages available (or partitions paused)
-                        }
+                        // Nothing to read, or partitions paused until these offsets are released.
+                        Ok(_) => self.release_uploaded().await,
                         Err(Error::Shutdown) => {
                             info!("The inbound transport closed, exiting main loop");
                             return Ok(());
                         }
+                        Err(e @ Error::IntakeStopped) => return Err(e),
                         Err(e) => {
                             if log_debounced(&self.log_guards.recv_error_last, 5000) {
                                 error!(error = %e, "Failed to receive from the inbound transport (debounced, max 1/5s)");
@@ -1307,17 +1507,39 @@ impl Archiver {
         }
     }
 
+    /// Whether as many uploads wait as may, on the direct transport. A paused
+    /// Kafka consumer hands out nothing, and has to be polled to stay in its
+    /// group.
+    fn uploads_fill_the_cap(&self) -> bool {
+        self.startup_config.is_direct()
+            && self.waiting_uploads.load(Ordering::Relaxed) >= self.intake_caps.waiting_uploads
+    }
+
     /// Route, write and release one received block.
     async fn handle_batch(&self, batch: ReceivedBatch) {
         let ReceivedBatch {
             messages,
-            filtered,
-            dlq_entries,
+            complete_files,
         } = batch;
-        self.route_filter_dlq(dlq_entries, filtered).await;
         if !messages.is_empty() {
             self.process_messages(messages).await;
         }
+        if complete_files {
+            let settled = self.complete_files().await;
+            self.release_settled(settled).await;
+        }
+    }
+
+    /// Write every buffer, complete every file, and return what the closes settled.
+    async fn complete_files(&self) -> Settled {
+        let batches = self.buffer.flush_all();
+        debug!(
+            batches = batches.len(),
+            total_bytes = batches.iter().map(|b| b.data.len()).sum::<usize>(),
+            "Completing every open file"
+        );
+        self.write_staged(batches).await;
+        self.close_all_writers().await
     }
 
     /// Process a batch of messages: route -> write -> release -> update metrics.
@@ -1325,7 +1547,7 @@ impl Archiver {
     async fn process_messages(&self, messages: Vec<dfe_archiver_core::KafkaMessage>) {
         let batch_len = messages.len();
         if tracing::enabled!(tracing::Level::DEBUG) {
-            let mut topics: Vec<&str> = messages.iter().map(|m| m.topic.as_str()).collect();
+            let mut topics: Vec<&str> = messages.iter().map(|m| &*m.token().topic).collect();
             topics.sort_unstable();
             topics.dedup();
             debug!(count = batch_len, topics = ?topics, "Received batch from Kafka");
@@ -1346,13 +1568,11 @@ impl Archiver {
         // Phase 2: write into each destination's open file. A roll completes
         // the previous file, which settles its offsets or hands them to its
         // upload.
-        let mut settled = self.write_staged(staged).await;
-        settled.absorb(self.collect_evictions());
-        settled.absorb(self.collect_uploads());
+        self.write_staged(staged).await;
 
         // Phase 3: release the offsets of durable files -- the at-least-once
         // release point.
-        self.release_settled(settled).await;
+        self.release_uploaded().await;
 
         self.metrics.set_last_batch_timestamp();
         self.refresh_gauges();
@@ -1361,13 +1581,17 @@ impl Archiver {
     /// Where one record goes, or `None` for a record refused before the
     /// routing parse for its nesting depth. Any other routing failure falls
     /// back to the record's topic.
+    ///
+    /// So does a refusal the DLQ cannot take while the intake spool is on: the
+    /// sender was told the record is safe, so it is archived rather than dropped.
     fn route_one(
         &self,
         msg: &dfe_archiver_core::KafkaMessage,
     ) -> Option<dfe_archiver_core::routing::Routed> {
+        let refuses = self.dlq.is_enabled() || !self.startup_config.spools_intake();
         match self.router.route(msg) {
             Ok(routed) => Some(routed),
-            Err(e @ Error::TooDeep { .. }) => {
+            Err(e @ Error::TooDeep { .. }) if refuses => {
                 self.security_validation_event(&e);
                 None
             }
@@ -1443,9 +1667,9 @@ impl Archiver {
                 &fallback_fields,
             );
             trace!(
-                topic = %message.topic,
-                partition = message.partition,
-                offset = message.offset,
+                topic = %message.token().topic,
+                partition = message.token().partition,
+                offset = message.token().offset,
                 destination = %destination,
                 payload_bytes = message.payload.len(),
                 "Routed message"
@@ -1486,19 +1710,21 @@ impl Archiver {
     /// (each writer has its own Mutex so destinations never contend), holding
     /// and retrying a write that fails in a way that can clear. A batch refused
     /// for good is dead-lettered, and one still failing at shutdown withheld.
-    /// Returns what the writes settled.
-    async fn write_staged(&self, staged: Vec<StagedBatch>) -> Settled {
+    async fn write_staged(&self, staged: Vec<StagedBatch>) {
         // Writes overlap on this task, without spawning new ones.
         let written: Vec<_> = futures::stream::iter(staged)
-            .map(|batch| async move { self.write_batch(batch).await })
-            .buffer_unordered(WRITERS_AT_ONCE)
+            .map(|batch| async move {
+                let (outcome, rolled) = self.write_batch(batch).await;
+                // Not left for the round to end: a write held on a full disk waits for these uploads.
+                self.release_settled(rolled).await;
+                outcome
+            })
+            .buffer_unordered(self.startup_config.archive.max_concurrent_writes)
             .collect()
             .await;
 
-        let mut settled = Settled::default();
         let (mut cycle_ok, mut cycle_err) = (0usize, 0usize);
-        for (outcome, rolled) in written {
-            settled.absorb(rolled);
+        for outcome in written {
             match outcome {
                 Written::Held { records } => {
                     cycle_ok += 1;
@@ -1523,7 +1749,7 @@ impl Archiver {
                     );
                     let records = batch.record_count as u64;
                     self.withhold(
-                        tokens_of(batch.offsets),
+                        batch.offsets,
                         records,
                         "its local write was still failing at shutdown",
                     )
@@ -1539,7 +1765,6 @@ impl Archiver {
         ) {
             self.update_sink_circuit(cycle_ok, cycle_err);
         }
-        settled
     }
 
     /// Release `tokens` with `status`. A failed commit is counted and logged
@@ -1570,8 +1795,9 @@ impl Archiver {
     /// Withhold records written nowhere. A source that holds offsets releases
     /// them `Errored`, which keeps them below every later commit and ends the
     /// loop so the restart reads them again. A source that cannot deliver them
-    /// again -- the direct transport, or Kafka with acknowledgements off --
-    /// has already let them go, so they are counted dropped with the reason.
+    /// again -- the direct transport with no spool, or Kafka with
+    /// acknowledgements off -- has already let them go, so they are counted
+    /// dropped with the reason.
     async fn withhold(&self, tokens: Vec<KafkaToken>, records: u64, why: &str) {
         if self.transport.holds_offsets() {
             self.release(tokens, DeliveryStatus::Errored).await;
@@ -1654,57 +1880,14 @@ impl Archiver {
         if files.is_empty() {
             return settled;
         }
-        let mut uploads = self.uploads.lock();
         for file in files {
-            let in_flight = UploadInFlight::new(&self.metrics, self.staging.bytes());
+            let in_flight =
+                UploadInFlight::new(&self.metrics, &self.waiting_uploads, self.staging.bytes());
             let uploader = Arc::clone(&self.uploader);
-            uploads.spawn(async move {
+            self.uploads.spawn(async move {
                 let _in_flight = in_flight;
                 upload_until_settled(file, uploader).await
             });
-        }
-        settled
-    }
-
-    /// What the uploads that finished settled, without waiting on the ones
-    /// still running.
-    fn collect_uploads(&self) -> Settled {
-        let mut settled = Settled::default();
-        let mut uploads = self.uploads.lock();
-        while let Some(joined) = uploads.try_join_next() {
-            match joined {
-                Ok(done) => settled.absorb(done),
-                Err(e) => {
-                    error!(error = %e, "An upload task did not finish; its records are read again after a restart");
-                }
-            }
-        }
-        settled
-    }
-
-    /// Wait up to `limit` for the uploads still running, and return what they
-    /// settled. The ones still running then are stopped, and their records are
-    /// read again after the restart.
-    async fn await_uploads(&self, limit: Duration) -> Settled {
-        let mut running = std::mem::take(&mut *self.uploads.lock());
-        let mut settled = Settled::default();
-        let waited = tokio::time::timeout(limit, async {
-            while let Some(joined) = running.join_next().await {
-                match joined {
-                    Ok(done) => settled.absorb(done),
-                    Err(e) => {
-                        error!(error = %e, "An upload task did not finish; its records are read again after a restart");
-                    }
-                }
-            }
-        })
-        .await;
-        if waited.is_err() {
-            warn!(
-                uploads = running.len(),
-                "Uploads still running at shutdown are stopped; their records are read again after the restart"
-            );
-            running.abort_all();
         }
         settled
     }
@@ -1741,19 +1924,19 @@ impl Archiver {
     }
 
     /// What the inbound brake counts over its caps, as the `buffer_depth`
-    /// scaling term reads it: the larger of held records and staged bytes,
-    /// because either one pauses intake. A pod holding no offsets counts no
-    /// held records.
+    /// scaling term reads it: the largest of held records, staged bytes and
+    /// waiting uploads, because any one pauses intake. A pod holding no offsets
+    /// counts no held records.
     fn intake_depth(&self) -> f64 {
-        let over = |counted: u64, cap: u64| counted as f64 / cap.max(1) as f64;
-        over(
-            self.held_records.load(Ordering::Relaxed),
-            self.held_record_cap,
-        )
-        .max(over(
-            self.staging.bytes().load(Ordering::Relaxed),
-            self.staged_bytes_cap,
-        ))
+        let caps = self.intake_caps;
+        [
+            (&self.held_records, caps.held_records),
+            (&self.staging.bytes(), caps.staged_bytes),
+            (&self.waiting_uploads, caps.waiting_uploads),
+        ]
+        .into_iter()
+        .map(|(count, cap)| count.load(Ordering::Relaxed) as f64 / cap.max(1) as f64)
+        .fold(0.0, f64::max)
     }
 
     /// Refresh the gauges when no batch has for [`GAUGE_REFRESH`].
@@ -1775,8 +1958,12 @@ impl Archiver {
         );
         self.metrics
             .set_staged_bytes(self.staging.bytes().load(Ordering::Relaxed));
+        if let Some(spool) = self.transport.spool_stats() {
+            self.metrics.set_intake_spool(spool);
+        }
 
-        self.metrics.set_unique_destinations(self.writers.len());
+        self.metrics
+            .set_unique_destinations(self.writers.lock().len());
 
         self.scaling
             .set_component("buffer_depth", self.intake_depth());
@@ -1792,41 +1979,73 @@ impl Archiver {
         );
     }
 
-    /// The destination's writer, created on first use.
+    /// Lock the destination's writer, created on first use.
     ///
-    /// With `archive.max_writers` open or closing, the least recently used
-    /// writer is evicted and closed in the background, and a new one waits
-    /// for that close to finish.
-    async fn writer_for(&self, destination: &str) -> SharedWriter {
-        let lookup = self
-            .writers
-            .lookup(destination, |evicted, writer, slot| {
-                self.spawn_evicted_writer_close(evicted, writer, slot);
-            })
-            .await;
-        match lookup {
-            Lookup::Open(writer) => writer,
-            Lookup::Vacant(slot) => {
-                debug!(destination, "Creating new archive writer");
-                slot.fill(destination, self.create_writer(destination))
-            }
+    /// Past `archive.max_writers` the least recently used writer closes, into
+    /// `settled`, and the new one stays locked until it has, so no batch opens
+    /// a file past the cap. A writer waits only on one older than itself, so
+    /// two never wait on each other.
+    async fn lock_writer(
+        &self,
+        destination: &str,
+        settled: &mut Settled,
+    ) -> OwnedMutexGuard<ArchiveWriter> {
+        let open = self.writers.lock().get(destination).map(Arc::clone);
+        if let Some(writer) = open {
+            return writer.lock_owned().await;
         }
+        debug!(destination, "Creating new archive writer");
+        let writer = Arc::new(Mutex::new(self.create_writer(destination)));
+        // A new lock is free, and an await here would let a second batch open the same destination.
+        let Ok(created) = Arc::clone(&writer).try_lock_owned() else {
+            return writer.lock_owned().await;
+        };
+        let evicted = self.writers.lock().push(destination.to_string(), writer);
+        if let Some((evicted, writer)) = evicted {
+            debug!(destination = %evicted, "Evicting LRU archive writer");
+            self.metrics.record_writer_eviction();
+            let mut writer = writer.lock().await;
+            let closed = writer.close().await;
+            settled.absorb(settle_close(
+                &self.metrics,
+                &evicted,
+                &mut writer,
+                "evicted",
+                closed,
+            ));
+        }
+        created
+    }
+
+    /// Release what the uploads that ended settled.
+    async fn release_uploaded(&self) {
+        let settled = self.uploads.collect();
+        self.release_settled(settled).await;
+    }
+
+    /// Upload and release what is finished while a write is held: what that
+    /// write `closed`, the aged files of the writers no write holds, and the
+    /// uploads that ended.
+    ///
+    /// The loop is inside the write and does none of it, and a full disk frees
+    /// only as the store takes files and the intake spool lets their records go.
+    async fn release_finished(&self, closed: Settled) {
+        let mut settled = closed;
+        settled.absorb(self.close_aged_writers(Busy::Skip).await);
+        settled.absorb(self.uploads.collect());
+        self.release_settled(settled).await;
+        self.refresh_stale_gauges();
     }
 
     /// Decide what a failed write of `destination`'s batch does next: `None` to
     /// write it again after a backoff, or why it stops. A failure no retry
-    /// changes stops at once. Any other is retried until shutdown has waited
-    /// `DRAIN_WRITE_RETRY_LIMIT` on it.
-    ///
-    /// While it waits, aged files of the writers no write holds close and
-    /// upload into `settled`, because a full staging disk frees only as the
-    /// store takes files.
+    /// changes stops at once. Any other is retried until the `write_deadline`
+    /// of a shutdown, and `failures` counts them.
     async fn after_write_failure(
         &self,
-        retry: &mut WriteRetry,
+        failures: &mut u32,
         destination: &str,
         error: Error,
-        settled: &mut Settled,
     ) -> Option<WriteStop> {
         self.metrics.record_error();
         // Per backend, so the per-backend sink error counter moves.
@@ -1835,12 +2054,14 @@ impl Archiver {
         if error.is_permanent() {
             return Some(WriteStop::Refused(error));
         }
-        retry.failures = retry.failures.saturating_add(1);
-        if self.cancel.is_cancelled() {
-            let since = *retry.shutdown_seen.get_or_insert_with(Instant::now);
-            if since.elapsed() >= DRAIN_WRITE_RETRY_LIMIT {
-                return Some(WriteStop::GaveUp(error));
-            }
+        *failures = failures.saturating_add(1);
+        let deadline = self.cancel.is_cancelled().then(|| {
+            *self
+                .write_deadline
+                .get_or_init(|| tokio::time::Instant::now() + DRAIN_WRITE_RETRY_LIMIT)
+        });
+        if deadline.is_some_and(|deadline| tokio::time::Instant::now() >= deadline) {
+            return Some(WriteStop::GaveUp(error));
         }
         if matches!(
             sink_confirmation(&self.startup_config.archive),
@@ -1848,7 +2069,7 @@ impl Archiver {
         ) {
             self.sink.set(true);
         }
-        let delay = Backoff::new(WRITE_RETRY_FIRST, WRITE_RETRY_MAX).delay(retry.failures);
+        let delay = Backoff::new(WRITE_RETRY_FIRST, WRITE_RETRY_MAX).delay(*failures);
         if log_state_change(&self.log_guards.write_failing, true) {
             warn!(
                 destination,
@@ -1858,20 +2079,16 @@ impl Archiver {
         } else {
             debug!(
                 destination,
-                attempt = retry.failures,
+                attempt = *failures,
                 retry_in_ms = delay.as_millis(),
                 error = %error,
                 "A local archive write failed again"
             );
         }
-        let closed = self.close_aged_writers(Busy::Skip).await;
-        settled.absorb(self.dispatch_uploads(closed));
-        // The loop is inside this write, so its own refresh waits until the write lands.
-        self.refresh_stale_gauges();
-        let wake_on_shutdown = retry.shutdown_seen.is_none();
+        let retry_at = tokio::time::Instant::now() + delay;
         tokio::select! {
-            () = tokio::time::sleep(delay) => {}
-            () = self.cancel.cancelled(), if wake_on_shutdown => {}
+            () = tokio::time::sleep_until(deadline.map_or(retry_at, |last| last.min(retry_at))) => {}
+            () = self.cancel.cancelled(), if deadline.is_none() => {}
         }
         None
     }
@@ -1886,7 +2103,6 @@ impl Archiver {
     /// staging that cannot be created -- is retried with backoff and jitter
     /// while the batch and its offsets are held. The loop receives nothing
     /// until this returns, so nothing later is read or committed past it.
-    /// Files rolled or aged meanwhile upload at once rather than at return.
     #[instrument(skip(self, batch), fields(destination = %batch.destination, records = batch.record_count))]
     async fn write_batch(&self, mut batch: StagedBatch) -> (Written, Settled) {
         let start = Instant::now();
@@ -1898,12 +2114,13 @@ impl Archiver {
             "Starting batch write"
         );
 
-        let mut retry = WriteRetry::default();
+        let mut failures: u32 = 0;
         let mut settled = Settled::default();
         let outcome = {
-            let writer_arc = self.writer_for(batch.destination.as_str()).await;
             // Held across retries, so a later batch for this destination waits behind this one.
-            let mut writer = writer_arc.lock().await;
+            let mut writer = self
+                .lock_writer(batch.destination.as_str(), &mut settled)
+                .await;
             loop {
                 // Compress the batch into the file, rolling first if it is due.
                 let written = writer.append_block(batch.data.clone()).await;
@@ -1917,19 +2134,25 @@ impl Archiver {
                             Vec::new()
                         };
                         writer.hold(offsets, batch.record_count as u64);
+                        if (flush_stats.as_ref())
+                            .is_some_and(|stats| stats.lines != batch.record_count)
+                        {
+                            // The held-offset cap bounds these too, and with no offsets held nothing would.
+                            let ends = if self.transport.holds_offsets() {
+                                std::mem::take(&mut batch.record_ends)
+                            } else {
+                                Vec::new()
+                            };
+                            writer.keep_record_ends(ends);
+                        }
                         settled.absorb(writer.take_settled());
                         break Ok(flush_stats);
                     }
                     Err(e) => {
-                        // A file this write rolled uploads now: a full disk waits on it.
-                        settled.absorb(self.dispatch_uploads(writer.take_settled()));
+                        settled.absorb(writer.take_settled());
+                        self.release_finished(std::mem::take(&mut settled)).await;
                         if let Some(stop) = self
-                            .after_write_failure(
-                                &mut retry,
-                                batch.destination.as_str(),
-                                e,
-                                &mut settled,
-                            )
+                            .after_write_failure(&mut failures, batch.destination.as_str(), e)
                             .await
                         {
                             break Err(stop);
@@ -1946,10 +2169,10 @@ impl Archiver {
             Err(WriteStop::Refused(e)) => return (Written::Refused(batch, e), settled),
             Err(WriteStop::GaveUp(e)) => return (Written::Withheld(batch, e), settled),
         };
-        if retry.failures > 0 && log_state_change(&self.log_guards.write_failing, false) {
+        if failures > 0 && log_state_change(&self.log_guards.write_failing, false) {
             info!(
                 destination = %batch.destination,
-                attempts = retry.failures + 1,
+                attempts = failures + 1,
                 "Local archive writes recovered; the held batch is written"
             );
         }
@@ -2020,9 +2243,13 @@ impl Archiver {
     /// shutdown, and an active one overruns the interval by however long it
     /// waits for the next batch.
     async fn close_aged_writers(&self, busy: Busy) -> Settled {
-        // The parking_lot lock guards the map only, so the writers are
-        // snapshotted and it is released before awaiting any writer's mutex.
-        let writers = self.writers.snapshot();
+        // A copy, because no writer's mutex can be awaited under the map's lock.
+        let writers: Vec<(String, SharedWriter)> = {
+            let open = self.writers.lock();
+            open.iter()
+                .map(|(destination, writer)| (destination.clone(), Arc::clone(writer)))
+                .collect()
+        };
 
         let mut settled = Settled::default();
         for (dest, writer_arc) in writers {
@@ -2033,103 +2260,14 @@ impl Archiver {
                     Err(_) => continue,
                 },
             };
-            match writer.close_if_aged().await {
-                Ok(Some(close_stats)) => {
-                    debug!(
-                        destination = %dest,
-                        trigger = close_stats.trigger.unwrap_or("age"),
-                        compressed_bytes = close_stats.compressed_bytes,
-                        "Closed aged archive file (timer)"
-                    );
-                    if let Some(trigger) = close_stats.trigger {
-                        self.metrics.record_archive_roll(trigger);
-                    }
-                    self.metrics
-                        .record_file_closed(close_stats.compressed_bytes);
-                }
-                Ok(None) => {}
-                Err(e) => {
-                    error!(error = %e, destination = %dest, "Failed to close aged writer");
-                    self.metrics.record_error();
-                }
-            }
-            settled.absorb(writer.take_settled());
-        }
-        settled
-    }
-
-    /// Close an LRU-evicted writer in the background, holding its `slot`
-    /// until the close finishes. The task returns what the file settled, which
-    /// [`collect_evictions`](Self::collect_evictions) and
-    /// [`await_evictions`](Self::await_evictions) release. The writer's own
-    /// Mutex is held during close, and a write to the same destination
-    /// meanwhile goes to a fresh writer, whose file names never collide with
-    /// this one's.
-    fn spawn_evicted_writer_close(
-        &self,
-        destination: String,
-        writer_arc: SharedWriter,
-        slot: Closing,
-    ) {
-        let metrics = Arc::clone(&self.metrics);
-        debug!(destination = %destination, "Evicting LRU archive writer");
-        metrics.record_writer_eviction();
-        self.evictions.lock().spawn(async move {
-            let mut writer = writer_arc.lock().await;
-            // A write that errored after rolling left its stats undrained.
-            record_rolls(&metrics, &mut writer, &destination);
-            match writer.close().await {
-                Ok(Some(close_stats)) => {
-                    debug!(
-                        destination = %destination,
-                        compressed_bytes = close_stats.compressed_bytes,
-                        "Closed evicted writer"
-                    );
-                    metrics.record_file_closed(close_stats.compressed_bytes);
-                }
-                Ok(None) => {
-                    debug!(destination = %destination, "Closed empty evicted writer");
-                }
-                Err(e) => {
-                    error!(error = %e, destination = %destination, "Failed to close evicted writer");
-                    metrics.record_error();
-                }
-            }
-            let settled = writer.take_settled();
-            drop(writer);
-            drop(slot);
-            settled
-        });
-    }
-
-    /// What the evicted writers that finished closing settled, without
-    /// waiting on the ones still closing.
-    fn collect_evictions(&self) -> Settled {
-        let mut settled = Settled::default();
-        let mut closing = self.evictions.lock();
-        while let Some(joined) = closing.try_join_next() {
-            match joined {
-                Ok(closed) => settled.absorb(closed),
-                Err(e) => {
-                    error!(error = %e, "An evicted writer's close did not finish; its offsets stay held until a restart");
-                }
-            }
-        }
-        settled
-    }
-
-    /// Wait for every evicted writer still closing, and return what they
-    /// settled.
-    async fn await_evictions(&self) -> Settled {
-        let mut closing = std::mem::take(&mut *self.evictions.lock());
-        let mut settled = Settled::default();
-        while let Some(joined) = closing.join_next().await {
-            match joined {
-                Ok(closed) => settled.absorb(closed),
-                Err(e) => {
-                    error!(error = %e, "An evicted writer's close did not finish; its offsets stay held until a restart");
-                }
-            }
+            let closed = writer.close_if_aged().await;
+            settled.absorb(settle_close(
+                &self.metrics,
+                &dest,
+                &mut writer,
+                "aged",
+                closed,
+            ));
         }
         settled
     }
@@ -2174,7 +2312,7 @@ impl Archiver {
     /// still uploading then keeps its records unreleased, to be read again.
     ///
     /// The drain cancels the loop's token itself, so after a loop that ended
-    /// on its own a write that keeps failing still gives up after
+    /// on its own the writes that keep failing still give up after
     /// `DRAIN_WRITE_RETRY_LIMIT` and the process can exit.
     #[instrument(skip(self))]
     pub async fn drain(&self) {
@@ -2184,19 +2322,18 @@ impl Archiver {
         }
         let received = self.drain_source().await;
 
-        let batches = self.buffer.flush_all();
-        info!(
-            received,
-            batches = batches.len(),
-            total_bytes = batches.iter().map(|b| b.data.len()).sum::<usize>(),
-            "Draining buffers"
-        );
-        let mut settled = self.write_staged(batches).await;
-        settled.absorb(self.await_evictions().await);
-        settled.absorb(self.close_all_writers().await);
+        info!(received, "Draining buffers");
+        let settled = self.complete_files().await;
         self.release_settled(settled).await;
-        let uploaded = self.await_uploads(DRAIN_UPLOAD_LIMIT).await;
+        let (uploaded, stopped) = self.uploads.wait(DRAIN_UPLOAD_LIMIT).await;
+        if stopped > 0 {
+            warn!(
+                uploads = stopped,
+                "Uploads still running at shutdown are stopped; their records are read again after the restart"
+            );
+        }
         self.release_settled(uploaded).await;
+        self.transport.finish(DRAIN_SPOOL_LIMIT).await;
 
         if let Err(e) = self.dlq.shutdown().await {
             warn!(error = %e, "DLQ shutdown failed");
@@ -2236,7 +2373,10 @@ impl Archiver {
 
     /// Complete every open file, concurrently, and return what they settled.
     async fn close_all_writers(&self) -> Settled {
-        let writers = self.writers.take_all();
+        let writers: Vec<(String, SharedWriter)> = {
+            let mut open = self.writers.lock();
+            std::iter::from_fn(|| open.pop_lru()).collect()
+        };
         debug!(writer_count = writers.len(), "Closing archive writers");
 
         let closed: Vec<_> =
@@ -2244,28 +2384,11 @@ impl Archiver {
                 let metrics = &self.metrics;
                 async move {
                     let mut writer = writer_arc.lock().await;
-                    // A write that errored after rolling left its stats undrained.
-                    record_rolls(metrics, &mut writer, &dest);
-                    match writer.close().await {
-                        Ok(Some(close_stats)) => {
-                            debug!(
-                                destination = %dest,
-                                compressed_bytes = close_stats.compressed_bytes,
-                                "Closed archive writer"
-                            );
-                            metrics.record_file_closed(close_stats.compressed_bytes);
-                        }
-                        Ok(None) => {
-                            debug!(destination = %dest, "Closed empty archive writer");
-                        }
-                        Err(e) => {
-                            error!(error = %e, destination = %dest, "Failed to close writer");
-                        }
-                    }
-                    writer.take_settled()
+                    let closed = writer.close().await;
+                    settle_close(metrics, &dest, &mut writer, "every file", closed)
                 }
             }))
-            .buffer_unordered(WRITERS_AT_ONCE)
+            .buffer_unordered(self.startup_config.archive.max_concurrent_writes)
             .collect()
             .await;
 
@@ -2277,139 +2400,91 @@ impl Archiver {
     }
 
     /// Dead-letter a batch refused for good, one entry per record, and release
-    /// each record's offset: `Rejected` once the DLQ confirms it holds the
-    /// record. A record no DLQ backend can ever hold is `Dropped` with the
-    /// reason, and so is every record with the DLQ off, because the same
-    /// records are refused on every retry. A DLQ write that fails withholds the
-    /// whole batch, since that failure can clear.
+    /// each record's offset as [`settle_dead_letters`](Self::settle_dead_letters)
+    /// does. With the DLQ off every record is `Dropped` with the reason, because
+    /// the same records are refused on every retry.
     ///
     /// Only a refusal reaches here: a write that fails in a way that can clear
     /// is held and retried in [`write_batch`](Self::write_batch).
     async fn dead_letter(&self, batch: StagedBatch, error: &Error) {
-        if !self.dlq.is_enabled() {
-            self.settle_without_dlq(batch, error).await;
-            return;
-        }
         let records = batch.record_count as u64;
         let destination = batch.destination.clone();
-        debug!(
-            destination = %destination,
-            data_bytes = batch.data.len(),
-            records,
-            error = %error,
-            "Sending a refused batch to the DLQ"
-        );
-        let entries = match record_dead_letters(batch, &format!("storage_write_failed: {error}")) {
-            Ok(entries) => entries,
-            Err(offsets) => {
-                // An offset with no record could never be released, and would hold the commit silently.
-                error!(
-                    records,
-                    offsets = offsets.len(),
-                    destination = %destination,
-                    "A batch's records and offsets disagree; a restart writes it again"
-                );
-                self.withhold(
-                    tokens_of(offsets),
-                    records,
-                    "its records and offsets disagree",
-                )
-                .await;
-                return;
-            }
-        };
-        let Screened { writable, refused } = screen_dead_letters(&self.dlq, entries);
-        let (entries, written): (Vec<DlqEntry>, Vec<KafkaOffset>) = writable.into_iter().unzip();
-        let outcome = if entries.is_empty() {
-            Ok(())
-        } else {
-            self.dlq.write_confirmed(entries).await
-        };
-        if let Err(dlq_err) = outcome {
-            error!(
-                error = %dlq_err,
-                destination = %destination,
+        let reason = error.to_string();
+        if !self.dlq.is_enabled() {
+            self.drop_without_dlq(
+                batch.offsets,
                 records,
-                "The DLQ could not take a refused batch; a restart writes it again"
+                DropReason::Refused,
+                &reason,
+                Some(destination.as_str()),
+            )
+            .await;
+            return;
+        }
+        let entries = record_dead_letters(&batch, &format!("storage_write_failed: {reason}"));
+        // The entries hold their own copy, so the batch's leaves memory before the DLQ write.
+        drop(batch.data);
+        let tokens = batch.offsets;
+        if entries.len() != tokens.len() {
+            // An offset with no record could never be released, and would hold the commit silently.
+            error!(
+                records,
+                offsets = tokens.len(),
+                destination = %destination,
+                "A batch's records and offsets disagree; a restart writes it again"
             );
-            let all = written
-                .into_iter()
-                .chain(refused.into_iter().map(|(_, offset)| offset))
-                .collect();
-            self.withhold(tokens_of(all), records, "the DLQ could not take them")
+            self.withhold(tokens, records, "its records and offsets disagree")
                 .await;
             return;
         }
-        if !written.is_empty() {
-            self.metrics.record_dlq(written.len() as u64);
-            self.security_dlq_event(
-                "storage_write_failed",
-                &error.to_string(),
-                Some(destination.as_str()),
-            );
-            self.release(tokens_of(written), DeliveryStatus::Rejected)
-                .await;
-        }
-        if let Some((why, _)) = refused.first() {
-            self.metrics
-                .record_dropped(refused.len() as u64, DropReason::DlqTooLarge);
-            error!(
-                records = refused.len(),
-                destination = %destination,
-                reason = %why,
-                error = %error,
-                "Dropped records refused for good that the DLQ can never hold"
-            );
-            let dropped = refused.into_iter().map(|(_, offset)| offset).collect();
-            self.release(tokens_of(dropped), DeliveryStatus::Dropped)
-                .await;
-        }
+        self.settle_dead_letters(
+            "storage_write_failed",
+            &reason,
+            Some(destination.as_str()),
+            entries,
+            tokens,
+        )
+        .await;
     }
 
-    /// Release a batch refused for good while the DLQ is off: `Dropped`,
-    /// counted, with the reason.
-    async fn settle_without_dlq(&self, batch: StagedBatch, error: &Error) {
-        self.metrics
-            .record_dropped(batch.record_count as u64, DropReason::Refused);
+    /// Release records refused for good while the DLQ is off: `Dropped`,
+    /// counted under `counted_as`, with the reason.
+    async fn drop_without_dlq(
+        &self,
+        tokens: Vec<KafkaToken>,
+        records: u64,
+        counted_as: DropReason,
+        reason: &str,
+        destination: Option<&str>,
+    ) {
+        self.metrics.record_dropped(records, counted_as);
         error!(
-            records = batch.record_count,
-            destination = %batch.destination,
-            reason = %error,
-            "Dropped records refused for good, with no DLQ to take them"
+            records,
+            destination, reason, "Dropped records refused for good, with no DLQ to take them"
         );
-        self.release(tokens_of(batch.offsets), DeliveryStatus::Dropped)
-            .await;
+        self.release(tokens, DeliveryStatus::Dropped).await;
     }
 
     /// Dead-letter the records routing refused for nesting past
     /// [`MAX_PARSE_DEPTH`], one entry each under its topic.
     ///
-    /// The same bytes are refused on every attempt, so a record is released
-    /// `Rejected` once the DLQ confirms it, and `Dropped`, counted, with the
-    /// DLQ off or when no DLQ backend can hold it. A DLQ write that fails
-    /// withholds them, which ends the loop so a restart refuses them again.
+    /// The same bytes are refused on every attempt, so with the DLQ off they are
+    /// released `Dropped`, counted.
     async fn dead_letter_too_deep(&self, records: Vec<KafkaMessage>) {
         if records.is_empty() {
             return;
         }
-        let count = records.len();
         let reason = Error::TooDeep {
             max: MAX_PARSE_DEPTH,
         }
         .to_string();
         // The records leave memory whether the DLQ takes them or not.
         self.memory_guard.release(received_bytes(&records));
+        let tokens: Vec<KafkaToken> = records.iter().map(|m| m.token().clone()).collect();
 
         if !self.dlq.is_enabled() {
-            self.metrics
-                .record_dropped(count as u64, DropReason::TooDeep);
-            error!(
-                records = count,
-                reason = %reason,
-                "Dropped records nested too deep to route, with no DLQ to take them"
-            );
-            let offsets = records.iter().map(KafkaOffset::from).collect();
-            self.release(tokens_of(offsets), DeliveryStatus::Dropped)
+            let count = tokens.len() as u64;
+            self.drop_without_dlq(tokens, count, DropReason::TooDeep, &reason, None)
                 .await;
             return;
         }
@@ -2417,122 +2492,62 @@ impl Archiver {
         let entries = records
             .into_iter()
             .map(|message| {
-                let source =
-                    DlqSource::kafka(message.topic.as_str(), message.partition, message.offset);
-                let destination = message.topic.to_string();
-                let (payload, offset) = message.into_parts();
-                let entry = DlqEntry::new("dfe-archiver", reason.as_str(), Vec::from(payload))
-                    .with_destination(destination)
-                    .with_source(source);
-                (entry, offset)
+                let (payload, token) = message.into_parts();
+                let source = DlqSource::kafka(&*token.topic, token.partition, token.offset);
+                DlqEntry::new("dfe-archiver", reason.as_str(), Vec::from(payload))
+                    .with_destination(&*token.topic)
+                    .with_source(source)
             })
             .collect();
-        let Screened { writable, refused } = screen_dead_letters(&self.dlq, entries);
-        let (entries, written): (Vec<DlqEntry>, Vec<KafkaOffset>) = writable.into_iter().unzip();
-        let outcome = if entries.is_empty() {
-            Ok(())
-        } else {
-            self.dlq.write_confirmed(entries).await
-        };
-        if let Err(dlq_err) = outcome {
-            error!(
-                error = %dlq_err,
-                records = count,
-                "The DLQ could not take records nested too deep to route; a restart refuses them again"
-            );
-            let all = written
-                .into_iter()
-                .chain(refused.into_iter().map(|(_, offset)| offset))
-                .collect();
-            self.withhold(tokens_of(all), count as u64, "the DLQ could not take them")
-                .await;
-            return;
-        }
-        if !written.is_empty() {
-            self.metrics.record_dlq(written.len() as u64);
-            self.security_dlq_event("routing", &reason, None);
-            self.release(tokens_of(written), DeliveryStatus::Rejected)
-                .await;
-        }
-        if let Some((why, _)) = refused.first() {
-            self.metrics
-                .record_dropped(refused.len() as u64, DropReason::DlqTooLarge);
-            error!(
-                records = refused.len(),
-                reason = %why,
-                "Dropped records nested too deep to route that the DLQ can never hold"
-            );
-            let dropped = refused.into_iter().map(|(_, offset)| offset).collect();
-            self.release(tokens_of(dropped), DeliveryStatus::Dropped)
-                .await;
-        }
+        self.settle_dead_letters("routing", &reason, None, entries, tokens)
+            .await;
     }
 
-    /// Route inbound-filter DLQ entries surfaced by the transport, then release
-    /// the offsets of the records the filter removed with the outcome.
-    ///
-    /// These are records the scalo inbound filter took out before they reached
-    /// the archiver. The archiver configures no inbound filters, so both are
-    /// normally empty -- but the no-silent-drop contract means we route any
-    /// entries that do arrive, and a held source waits on every offset it
-    /// handed out.
-    ///
-    /// An entry no DLQ backend can ever hold is dropped, counted and logged. A
-    /// DLQ write that can clear withholds every filtered offset, which ends the
-    /// loop so a restart routes the block again.
-    async fn route_filter_dlq(&self, entries: Vec<FilteredDlqEntry>, filtered: Vec<KafkaOffset>) {
-        if entries.is_empty() && filtered.is_empty() {
+    /// Place `entries` in the DLQ and release the tokens paired with them:
+    /// `Rejected` once the DLQ confirms it holds the entry, and `Dropped`,
+    /// counted, when no backend ever can. A DLQ that is still failing when
+    /// [`Uploader::place`] gives up withholds every one, which ends the loop so
+    /// a restart reads them again.
+    async fn settle_dead_letters(
+        &self,
+        action: &str,
+        reason: &str,
+        destination: Option<&str>,
+        entries: Vec<DlqEntry>,
+        tokens: Vec<KafkaToken>,
+    ) {
+        // A placement that gives up returns no tag, so the tokens to withhold stay here.
+        let tagged = entries.into_iter().zip(tokens.iter().cloned());
+        let Some(placement) = self.uploader.place(tagged).await else {
+            let records = tokens.len() as u64;
+            error!(
+                records,
+                destination,
+                reason,
+                "The DLQ could not take records refused for good; a restart reads them again"
+            );
+            self.withhold(tokens, records, "the DLQ could not take them")
+                .await;
             return;
-        }
-        let status = if entries.is_empty() {
-            // Only a drop filter matched: removed by policy, not lost.
-            DeliveryStatus::Dropped
-        } else {
-            let dead_letters = entries
-                .into_iter()
-                .map(|entry| {
-                    let destination = entry.key.as_deref().unwrap_or("filter").to_string();
-                    let dead_letter = DlqEntry::new("dfe-archiver", entry.reason, entry.payload)
-                        .with_destination(&destination);
-                    (dead_letter, ())
-                })
-                .collect();
-            let Screened { writable, refused } = screen_dead_letters(&self.dlq, dead_letters);
-            let written = writable.len() as u64;
-            let outcome = if writable.is_empty() {
-                Ok(())
-            } else {
-                let writable = writable.into_iter().map(|(entry, ())| entry).collect();
-                self.dlq.write_confirmed(writable).await
-            };
-            if let Err(dlq_err) = outcome {
-                error!(
-                    error = %dlq_err,
-                    "The DLQ could not take inbound-filter dead letters; a restart routes them again"
-                );
-                let records = filtered.len() as u64;
-                self.withhold(tokens_of(filtered), records, "the DLQ could not take them")
-                    .await;
-                return;
-            }
-            if let Some((reason, ())) = refused.first() {
-                self.metrics
-                    .record_dropped(refused.len() as u64, DropReason::DlqTooLarge);
-                error!(
-                    records = refused.len(),
-                    reason = %reason,
-                    "Dropped inbound-filter dead letters the DLQ can never hold"
-                );
-            }
-            if written > 0 && self.dlq.is_enabled() {
-                self.metrics.record_dlq(written);
-                DeliveryStatus::Rejected
-            } else {
-                // A disabled DLQ counts what it drops in dlq_dropped_total.
-                DeliveryStatus::Dropped
-            }
         };
-        self.release(tokens_of(filtered), status).await;
+        if !placement.placed.is_empty() {
+            self.metrics.record_dlq(placement.placed.len() as u64);
+            self.security_dlq_event(action, reason, destination);
+            let placed = placement.placed.into_iter().map(|(_, token)| token);
+            self.release(placed.collect(), DeliveryStatus::Rejected)
+                .await;
+        }
+        if !placement.dropped.is_empty() {
+            self.metrics
+                .record_dropped(placement.dropped.len() as u64, DropReason::DlqTooLarge);
+            error!(
+                records = placement.dropped.len(),
+                destination, reason, "Dropped records refused for good that the DLQ can never hold"
+            );
+            let dropped = placement.dropped.into_iter().map(|dropped| dropped.tag);
+            self.release(dropped.collect(), DeliveryStatus::Dropped)
+                .await;
+        }
     }
 
     /// Get metrics handle
@@ -2558,6 +2573,22 @@ impl Archiver {
             scalo::health::HealthStatus::Healthy
         }
     }
+
+    /// Intake-spool status for the `HealthRegistry` callback, or `None` with
+    /// the spool off.
+    ///
+    /// Degraded while it refuses pushes or cannot read its backlog. Never
+    /// Unhealthy, because senders retry a refused push here and only this
+    /// process can free the space.
+    pub fn intake_spool_health(&self) -> Option<scalo::health::HealthStatus> {
+        self.transport.spool_stats().map(|spool| {
+            if spool.degraded {
+                scalo::health::HealthStatus::Degraded
+            } else {
+                scalo::health::HealthStatus::Healthy
+            }
+        })
+    }
 }
 
 #[cfg(test)]
@@ -2565,21 +2596,21 @@ impl Archiver {
 mod tests {
     use super::Archiver;
     use super::{
-        Backoff, RefusedFile, Screened, SinkCircuit, UPLOAD_RETRY_FIRST, UPLOAD_RETRY_MAX,
-        Uploader, WRITE_RETRY_FIRST, WRITE_RETRY_MAX, buffer_config, buffer_message,
-        dead_letter_refused_file, held_record_cap, leased_bytes, publish_kafka_lag, received_bytes,
-        record_files_opened, record_rolls, record_routing_fallbacks, restart_required_changes,
-        sampled_reason, screen_dead_letters, sink_confirmation, spawn_dlq, upload_retry_delay,
-        upload_slots, upload_until_settled,
+        Backoff, DRAIN_WRITE_RETRY_LIMIT, RefusedFile, SharedWriter, SinkCircuit,
+        UPLOAD_RETRY_FIRST, UPLOAD_RETRY_MAX, Uploader, WRITE_RETRY_FIRST, WRITE_RETRY_MAX,
+        buffer_config, buffer_message, dead_letter_refused_file, held_record_cap, leased_bytes,
+        publish_kafka_lag, received_bytes, record_files_opened, record_rolls,
+        record_routing_fallbacks, restart_required_changes, sampled_reason, sink_confirmation,
+        spawn_dlq, upload_retry_delay, upload_until_settled, waiting_upload_cap,
     };
     use crate::config::{SharedConfig, validate_config};
     use crate::metrics::ArchiverMetrics;
+    use async_trait::async_trait;
     use bytes::Bytes;
-    use dfe_archiver_core::Error;
-    use dfe_archiver_core::OffsetSet;
-    use dfe_archiver_core::archive::Settled;
-    use dfe_archiver_core::archive::{ArchiveWriter, PendingFile, RollingPolicy};
-    use dfe_archiver_core::buffer::DEFAULT_SPOOL_DIR;
+    use dfe_archiver_core::archive::{
+        ArchiveWriter, PendingFile, RecordEnds, RollingPolicy, Settled,
+    };
+    use dfe_archiver_core::buffer::{DEFAULT_SPOOL_DIR, StagedBatch};
     use dfe_archiver_core::compression::{Codec, Compression, compress_block};
     use dfe_archiver_core::config::{
         ArchiveConfig, Config, RoutingConfig, TRANSPORT_GRPC, TRANSPORT_KAFKA,
@@ -2587,15 +2618,15 @@ mod tests {
     use dfe_archiver_core::routing::Router;
     use dfe_archiver_core::storage::PendingUpload;
     use dfe_archiver_core::types::KafkaMessage;
+    use dfe_archiver_core::{Error, OffsetSet, Result};
     use dfe_archiver_io::Staging;
     use dfe_archiver_io::storage::create_backend;
-    use scalo::dlq::{Dlq, DlqConfig, DlqEntry, DlqMode, FileDlqConfig, KafkaDlqConfig};
+    use scalo::dlq::{Dlq, DlqConfig, DlqEntry, DlqMode, FileDlqConfig};
     use scalo::memory::{MemoryGuard, MemoryGuardConfig, UsageSource};
     use scalo::scaling::{ScalingPressure, ScalingPressureConfig};
     use scalo::transport::{DeadLetterReason, SinkConfirmation};
-    use std::future::Future;
+    use std::num::NonZeroUsize;
     use std::path::Path;
-    use std::pin::Pin;
     use std::sync::Arc;
     use std::sync::atomic::AtomicU64;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -2607,6 +2638,27 @@ mod tests {
     fn the_held_record_cap_is_a_quarter_of_memory_at_32_bytes_a_record() {
         assert_eq!(held_record_cap(1024 * 1024 * 1024), 8 * 1024 * 1024);
         assert_eq!(held_record_cap(0), 1, "a zero limit still caps");
+    }
+
+    /// Waiting uploads are capped at two for each writer, at least 2,048, and
+    /// never at more than a quarter of the memory limit holds at 8 KiB each.
+    #[test]
+    fn the_waiting_upload_cap_follows_the_writers_within_memory() {
+        const GIB: u64 = 1024 * 1024 * 1024;
+        for (max_writers, memory, cap) in [
+            (1024, GIB, 2048),
+            (1, GIB, 2048),
+            (5000, GIB, 10_000),
+            (1_000_000, GIB, 32_768),
+            (1024, 32 * 1024 * 1024, 1024),
+            (1024, 0, 1),
+        ] {
+            assert_eq!(
+                waiting_upload_cap(max_writers, memory),
+                cap,
+                "{max_writers} writers, {memory} bytes"
+            );
+        }
     }
 
     /// Retries back off to a ceiling, each within 20% either side of its
@@ -2816,12 +2868,26 @@ mod tests {
         unreachable!("the offsets never run out")
     }
 
+    /// What an upload task shares on `config`, over `dlq`.
+    fn uploader(config: &Config, metrics: &Arc<ArchiverMetrics>, dlq: &Arc<Dlq>) -> Uploader {
+        let sink = Arc::new(SinkCircuit {
+            open: AtomicBool::new(false),
+            scaling: Arc::new(ScalingPressure::new(
+                ScalingPressureConfig::default(),
+                crate::scaling_components(),
+            )),
+            metrics: Arc::clone(metrics),
+        });
+        Uploader::new(config, &sink, dlq)
+    }
+
     /// An upload that takes a while and records the most running at once.
     struct CountedUpload {
         running: Arc<AtomicUsize>,
         most: Arc<AtomicUsize>,
     }
 
+    #[async_trait]
     impl PendingUpload for CountedUpload {
         fn path(&self) -> &'static str {
             "counted"
@@ -2831,48 +2897,19 @@ mod tests {
             0
         }
 
-        fn attempt<'life0, 'async_trait>(
-            &'life0 self,
-        ) -> Pin<Box<dyn Future<Output = dfe_archiver_core::Result<()>> + Send + 'async_trait>>
-        where
-            'life0: 'async_trait,
-            Self: 'async_trait,
-        {
-            Box::pin(async move {
-                let now = self.running.fetch_add(1, Ordering::SeqCst) + 1;
-                self.most.fetch_max(now, Ordering::SeqCst);
-                tokio::time::sleep(Duration::from_millis(50)).await;
-                self.running.fetch_sub(1, Ordering::SeqCst);
-                Ok(())
-            })
+        async fn attempt(&self) -> Result<()> {
+            let now = self.running.fetch_add(1, Ordering::SeqCst) + 1;
+            self.most.fetch_max(now, Ordering::SeqCst);
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            self.running.fetch_sub(1, Ordering::SeqCst);
+            Ok(())
         }
 
-        fn block<'life0, 'async_trait>(
-            &'life0 self,
-            _index: usize,
-        ) -> Pin<
-            Box<
-                dyn Future<Output = dfe_archiver_core::Result<Option<Vec<u8>>>>
-                    + Send
-                    + 'async_trait,
-            >,
-        >
-        where
-            'life0: 'async_trait,
-            Self: 'async_trait,
-        {
-            Box::pin(async { Ok(None) })
+        async fn block(&self, _index: usize) -> Result<Option<Vec<u8>>> {
+            Ok(None)
         }
 
-        fn discard<'life0, 'async_trait>(
-            &'life0 self,
-        ) -> Pin<Box<dyn Future<Output = ()> + Send + 'async_trait>>
-        where
-            'life0: 'async_trait,
-            Self: 'async_trait,
-        {
-            Box::pin(async {})
-        }
+        async fn discard(&self) {}
     }
 
     /// `buffer.writer_parallelism` bounds the upload attempts running at once:
@@ -2883,24 +2920,8 @@ mod tests {
             scalo::metrics::MetricsConfig::offline("archiver"),
         );
         let metrics = Arc::new(ArchiverMetrics::register(&manager, "test"));
-        let sink = Arc::new(SinkCircuit {
-            open: AtomicBool::new(false),
-            scaling: Arc::new(ScalingPressure::new(
-                ScalingPressureConfig::default(),
-                crate::scaling_components(),
-            )),
-            metrics: Arc::clone(&metrics),
-        });
         let most_at_once = async |config: Config| {
-            let uploader = Arc::new(Uploader {
-                slots: upload_slots(&config),
-                sink: Arc::clone(&sink),
-                metrics: Arc::clone(&metrics),
-                backend: "memory",
-                dlq: Arc::new(Dlq::disabled()),
-                compression: config.compression,
-                block_limit: config.max_block_bytes(),
-            });
+            let uploader = Arc::new(uploader(&config, &metrics, &Arc::new(Dlq::disabled())));
             let running = Arc::new(AtomicUsize::new(0));
             let most = Arc::new(AtomicUsize::new(0));
             let mut uploads = tokio::task::JoinSet::new();
@@ -2913,6 +2934,7 @@ mod tests {
                     offsets: OffsetSet::default(),
                     records: 1,
                     destination: "events".to_string(),
+                    record_ends: RecordEnds::new(),
                 };
                 uploads.spawn(upload_until_settled(file, Arc::clone(&uploader)));
             }
@@ -2941,6 +2963,7 @@ mod tests {
         quarantined: Arc<AtomicBool>,
     }
 
+    #[async_trait]
     impl PendingUpload for UnreadableUpload {
         fn path(&self) -> &'static str {
             "events/gone.jsonl"
@@ -2950,60 +2973,23 @@ mod tests {
             10
         }
 
-        fn attempt<'life0, 'async_trait>(
-            &'life0 self,
-        ) -> Pin<Box<dyn Future<Output = dfe_archiver_core::Result<()>> + Send + 'async_trait>>
-        where
-            'life0: 'async_trait,
-            Self: 'async_trait,
-        {
-            Box::pin(async move {
-                self.attempts.fetch_add(1, Ordering::SeqCst);
-                Err(Error::unreadable_with(
-                    "opening the staged copy of events/gone.jsonl failed",
-                    std::io::Error::from(std::io::ErrorKind::NotFound),
-                ))
-            })
+        async fn attempt(&self) -> Result<()> {
+            self.attempts.fetch_add(1, Ordering::SeqCst);
+            Err(Error::unreadable_with(
+                "opening the staged copy of events/gone.jsonl failed",
+                std::io::Error::from(std::io::ErrorKind::NotFound),
+            ))
         }
 
-        fn block<'life0, 'async_trait>(
-            &'life0 self,
-            _index: usize,
-        ) -> Pin<
-            Box<
-                dyn Future<Output = dfe_archiver_core::Result<Option<Vec<u8>>>>
-                    + Send
-                    + 'async_trait,
-            >,
-        >
-        where
-            'life0: 'async_trait,
-            Self: 'async_trait,
-        {
-            Box::pin(async { Ok(None) })
+        async fn block(&self, _index: usize) -> Result<Option<Vec<u8>>> {
+            Ok(None)
         }
 
-        fn discard<'life0, 'async_trait>(
-            &'life0 self,
-        ) -> Pin<Box<dyn Future<Output = ()> + Send + 'async_trait>>
-        where
-            'life0: 'async_trait,
-            Self: 'async_trait,
-        {
-            Box::pin(async {})
-        }
+        async fn discard(&self) {}
 
-        fn quarantine<'life0, 'async_trait>(
-            &'life0 self,
-        ) -> Pin<Box<dyn Future<Output = bool> + Send + 'async_trait>>
-        where
-            'life0: 'async_trait,
-            Self: 'async_trait,
-        {
-            Box::pin(async move {
-                self.quarantined.store(true, Ordering::SeqCst);
-                true
-            })
+        async fn quarantine(&self) -> bool {
+            self.quarantined.store(true, Ordering::SeqCst);
+            true
         }
     }
 
@@ -3015,22 +3001,8 @@ mod tests {
             scalo::metrics::MetricsConfig::offline("archiver"),
         );
         let metrics = Arc::new(ArchiverMetrics::register(&manager, "test"));
-        let uploader = Arc::new(Uploader {
-            slots: upload_slots(&Config::default()),
-            sink: Arc::new(SinkCircuit {
-                open: AtomicBool::new(false),
-                scaling: Arc::new(ScalingPressure::new(
-                    ScalingPressureConfig::default(),
-                    crate::scaling_components(),
-                )),
-                metrics: Arc::clone(&metrics),
-            }),
-            metrics,
-            backend: "memory",
-            dlq: Arc::new(Dlq::disabled()),
-            compression: Config::default().compression,
-            block_limit: Config::default().max_block_bytes(),
-        });
+        let dlq = Arc::new(Dlq::disabled());
+        let uploader = Arc::new(uploader(&Config::default(), &metrics, &dlq));
         let attempts = Arc::new(AtomicUsize::new(0));
         let quarantined = Arc::new(AtomicBool::new(false));
         let file = PendingFile {
@@ -3041,6 +3013,7 @@ mod tests {
             offsets: OffsetSet::default(),
             records: 7,
             destination: "events".to_string(),
+            record_ends: RecordEnds::new(),
         };
 
         let settled =
@@ -3055,15 +3028,16 @@ mod tests {
         );
         assert_eq!(settled.errored_records, 7, "the records are withheld");
         assert_eq!(settled.delivered_records + settled.dropped_records, 0);
-        assert!(
-            manager
-                .render()
-                .lines()
-                .any(|line| line
-                    == r#"archiver_staged_files_quarantined_total{reason="unreadable"} 1"#),
-            "{}",
-            manager.render()
-        );
+        let rendered = manager.render();
+        for expected in [
+            r#"archiver_staged_files_quarantined_total{reason="unreadable"} 1"#,
+            "archiver_archive_errors_total 1",
+        ] {
+            assert!(
+                rendered.lines().any(|line| line == expected),
+                "no {expected}:\n{rendered}"
+            );
+        }
     }
 
     /// The default spool directory is absolute, because the container working
@@ -3121,6 +3095,7 @@ mod tests {
         discarded: AtomicBool,
     }
 
+    #[async_trait]
     impl PendingUpload for BlockUpload {
         fn path(&self) -> &'static str {
             "events/2026/archive-0001-token.jsonl.zst"
@@ -3130,55 +3105,26 @@ mod tests {
             0
         }
 
-        fn attempt<'life0, 'async_trait>(
-            &'life0 self,
-        ) -> Pin<Box<dyn Future<Output = dfe_archiver_core::Result<()>> + Send + 'async_trait>>
-        where
-            'life0: 'async_trait,
-            Self: 'async_trait,
-        {
-            Box::pin(async { Ok(()) })
+        async fn attempt(&self) -> Result<()> {
+            Ok(())
         }
 
-        fn block<'life0, 'async_trait>(
-            &'life0 self,
-            index: usize,
-        ) -> Pin<
-            Box<
-                dyn Future<Output = dfe_archiver_core::Result<Option<Vec<u8>>>>
-                    + Send
-                    + 'async_trait,
-            >,
-        >
-        where
-            'life0: 'async_trait,
-            Self: 'async_trait,
-        {
-            Box::pin(async move { Ok(self.blocks.get(index).cloned()) })
+        async fn block(&self, index: usize) -> Result<Option<Vec<u8>>> {
+            Ok(self.blocks.get(index).cloned())
         }
 
-        fn discard<'life0, 'async_trait>(
-            &'life0 self,
-        ) -> Pin<Box<dyn Future<Output = ()> + Send + 'async_trait>>
-        where
-            'life0: 'async_trait,
-            Self: 'async_trait,
-        {
-            Box::pin(async move { self.discarded.store(true, Ordering::SeqCst) })
+        async fn discard(&self) {
+            self.discarded.store(true, Ordering::SeqCst);
         }
     }
 
-    /// Dead-letter a refused file of `records` records in plain `blocks`
-    /// through a file DLQ, and return what it settled and the entries the DLQ
-    /// holds.
-    async fn dead_letter_blocks(blocks: &[&[u8]], records: u64) -> (Settled, Vec<DlqEntry>, bool) {
-        dead_letter_blocks_within(blocks, records, Config::default().max_block_bytes()).await
-    }
-
-    /// As [`dead_letter_blocks`], with each block allowed `block_limit` plain bytes.
-    async fn dead_letter_blocks_within(
+    /// Dead-letter a refused file of `records` records in plain `blocks`, each
+    /// allowed `block_limit` bytes, through a file DLQ. Returns what it settled,
+    /// the entries the DLQ holds and whether the file left the spool.
+    async fn dead_letter_blocks(
         blocks: &[&[u8]],
         records: u64,
+        record_ends: &RecordEnds,
         block_limit: usize,
     ) -> (Settled, Vec<DlqEntry>, bool) {
         let manager = scalo::metrics::MetricsManager::with_config(
@@ -3211,26 +3157,15 @@ mod tests {
             discarded: AtomicBool::new(false),
         };
         let uploader = Uploader {
-            slots: upload_slots(&Config::default()),
-            sink: Arc::new(SinkCircuit {
-                open: AtomicBool::new(false),
-                scaling: Arc::new(ScalingPressure::new(
-                    ScalingPressureConfig::default(),
-                    crate::scaling_components(),
-                )),
-                metrics: Arc::clone(&metrics),
-            }),
-            metrics,
-            backend: "memory",
-            dlq: Arc::clone(&dlq),
-            compression,
             block_limit,
+            ..uploader(&Config::default(), &metrics, &dlq)
         };
         let refusal = Error::refused("the store refused the object");
         let file = RefusedFile {
             upload: &upload,
             records,
             destination: "events",
+            record_ends,
             refusal: &refusal,
         };
         let settled = dead_letter_refused_file(&file, OffsetSet::default(), &uploader).await;
@@ -3250,69 +3185,69 @@ mod tests {
         (settled, entries, upload.discarded.load(Ordering::SeqCst))
     }
 
-    /// A refused file of one record per line goes to the DLQ a record at a
-    /// time, carrying the destination a batch carries, not the file path.
+    /// A refused file goes to the DLQ a record at a time, carrying the
+    /// destination a batch carries, not the file path. A payload with a newline
+    /// of its own, text or binary, never goes in pieces: a block whose records
+    /// can't be told apart goes whole, and only that block.
     #[tokio::test]
     async fn a_refused_file_goes_to_the_dlq_a_record_at_a_time() {
-        let (settled, entries, discarded) =
-            dead_letter_blocks(&[b"{\"id\":0}\n{\"id\":1}\n", b"{\"id\":2}\n"], 3).await;
-
-        let payloads: Vec<&[u8]> = entries
-            .iter()
-            .map(|entry| entry.payload.as_slice())
-            .collect();
-        assert_eq!(
-            payloads,
-            vec![&b"{\"id\":0}"[..], b"{\"id\":1}", b"{\"id\":2}"]
-        );
-        assert!(
-            entries
-                .iter()
-                .all(|entry| entry.destination.as_deref() == Some("events")),
-            "{entries:?}"
-        );
-        assert_eq!(settled.rejected_records, 3);
-        assert_eq!(settled.dropped_records, 0);
-        assert!(
-            discarded,
-            "the staged copy is removed once the DLQ holds it"
-        );
-    }
-
-    /// A payload holding a newline of its own, text or binary, would split
-    /// across entries line by line, so each block of a file holding more lines
-    /// than records goes to the DLQ whole, as one entry.
-    #[tokio::test]
-    async fn a_payload_with_its_own_newline_never_reaches_the_dlq_in_pieces() {
-        // A binary payload carrying a 0x0a byte, beside a pretty-printed JSON record.
+        let (zero, one): (&[u8], &[u8]) = (b"{\"id\":0}", b"{\"id\":1}");
+        let pretty: &[u8] = b"{\"id\":2,\n  \"note\":\"two lines\"}";
         let binary: &[u8] = &[0x81, 0xa2, b'i', b'd', 0x0a];
-        let mut second = b"{\"id\":1,\n  \"note\":\"two lines\"}\n".to_vec();
-        second.extend_from_slice(binary);
-        second.push(b'\n');
-        let first: &[u8] = b"{\"id\":0}\n";
+        let first = [zero, b"\n", one, b"\n"].concat();
+        let second = [pretty, b"\n", binary, b"\n"].concat();
+        let ends = vec![pretty.len() + 1, second.len()];
+        // The DLQ writes a JSON object on one line, its line breaks as spaces.
+        let one_line: &[u8] = b"{\"id\":2,   \"note\":\"two lines\"}";
+        let cases: [(&str, u64, RecordEnds, Vec<&[u8]>); 3] = [
+            (
+                "ends kept",
+                4,
+                RecordEnds::from([(1, ends)]),
+                vec![zero, one, one_line, binary],
+            ),
+            (
+                "ends not kept",
+                4,
+                RecordEnds::from([(1, Vec::new())]),
+                vec![zero, one, &second],
+            ),
+            (
+                "a recovered file, which knows no records",
+                0,
+                RecordEnds::new(),
+                vec![&first, &second],
+            ),
+        ];
+        for (case, records, record_ends, expected) in cases {
+            let (settled, entries, discarded) = dead_letter_blocks(
+                &[&first, &second],
+                records,
+                &record_ends,
+                Config::default().max_block_bytes(),
+            )
+            .await;
 
-        let (settled, entries, discarded) = dead_letter_blocks(&[first, &second], 3).await;
-
-        let payloads: Vec<&[u8]> = entries
-            .iter()
-            .map(|entry| entry.payload.as_slice())
-            .collect();
-        // The DLQ trims a block that is one whole JSON object.
-        assert_eq!(
-            payloads,
-            vec![first.trim_ascii_end(), second.as_slice()],
-            "one entry a block, each block whole"
-        );
-        assert!(
-            entries
+            let payloads: Vec<&[u8]> = entries
                 .iter()
-                .all(|entry| entry.reason.contains("whole block")
-                    && entry.destination.as_deref() == Some("events")),
-            "{entries:?}"
-        );
-        assert_eq!(settled.rejected_records, 3);
-        assert_eq!(settled.dropped_records, 0);
-        assert!(discarded);
+                .map(|entry| entry.payload.as_slice())
+                .collect();
+            assert_eq!(payloads, expected, "{case}");
+            for entry in &entries {
+                assert_eq!(entry.destination.as_deref(), Some("events"), "{case}");
+                assert_eq!(
+                    entry.reason.contains("whole block"),
+                    entry.payload == first || entry.payload == second,
+                    "{case}: {}",
+                    entry.reason
+                );
+            }
+            // Two lines of `first`, and two each of `pretty` and `binary`.
+            let settles = if records == 0 { 6 } else { records };
+            assert_eq!(settled.rejected_records, settles, "{case}");
+            assert_eq!(settled.dropped_records, 0, "{case}");
+            assert!(discarded, "{case}: the DLQ holds it, so the copy goes");
+        }
     }
 
     /// A refused file holds blocks of at most the block limit, so one that
@@ -3329,7 +3264,8 @@ mod tests {
             (block.len() + 1, true),
         ];
         for (limit, read_back) in cases {
-            let (settled, entries, discarded) = dead_letter_blocks_within(&[block], 2, limit).await;
+            let (settled, entries, discarded) =
+                dead_letter_blocks(&[block], 2, &RecordEnds::new(), limit).await;
             assert_eq!(
                 entries.len(),
                 if read_back { 2 } else { 0 },
@@ -3528,8 +3464,7 @@ mod tests {
         assert_eq!(restart_required_changes(&old, &new), vec!["kafka"]);
     }
 
-    /// Every section the archiver snapshots has to be named, including the DLQ
-    /// that is compared as JSON.
+    /// Every section the archiver snapshots has to be named.
     #[test]
     fn test_every_startup_bound_section_is_reported() {
         let old = Config::default();
@@ -3556,76 +3491,6 @@ mod tests {
                 "dlq"
             ]
         );
-    }
-
-    /// An entry over the only backend's ceiling is screened out before any
-    /// write, with its reason, and the entries around it still go to the write.
-    #[tokio::test]
-    async fn a_dead_letter_no_backend_can_hold_is_screened_out_with_its_reason() {
-        let mut kafka = scalo::transport::KafkaConfig {
-            brokers: vec!["127.0.0.1:1".to_string()],
-            group: String::new(),
-            ..scalo::transport::KafkaConfig::default()
-        };
-        kafka.sizing.producer.message_max_bytes = Some(4096);
-        let config = DlqConfig {
-            mode: DlqMode::KafkaOnly,
-            file: FileDlqConfig {
-                enabled: false,
-                ..FileDlqConfig::default()
-            },
-            kafka: KafkaDlqConfig {
-                enabled: true,
-                ..KafkaDlqConfig::default()
-            },
-            ..DlqConfig::default()
-        };
-        let dlq = Dlq::spawn(
-            &config,
-            "dfe-archiver",
-            Some(&kafka),
-            CancellationToken::new(),
-        )
-        .expect("dlq");
-        let entry =
-            |bytes: usize| DlqEntry::new("dfe-archiver", "storage_write_failed", vec![b'x'; bytes]);
-
-        let Screened { writable, refused } = screen_dead_letters(
-            &dlq,
-            vec![(entry(100), 0), (entry(8192), 1), (entry(200), 2)],
-        );
-
-        assert_eq!(
-            writable.iter().map(|(_, tag)| *tag).collect::<Vec<_>>(),
-            vec![0, 2],
-            "the entries under the ceiling are written, each with its tag"
-        );
-        assert!(
-            matches!(
-                refused.as_slice(),
-                [(DeadLetterReason::TooLarge { bytes, limit }, 1)] if *limit == 4096 - 128 && bytes > limit
-            ),
-            "{refused:?}"
-        );
-
-        // Ten records over the ceiling together, each well under it alone.
-        let whole = screen_dead_letters(&dlq, vec![(entry(10 * 1000), ())]);
-        assert_eq!(whole.refused.len(), 1, "the batch as one entry is refused");
-        let per_record = screen_dead_letters(&dlq, (0..10).map(|i| (entry(1000), i)).collect());
-        assert_eq!(
-            per_record.writable.len(),
-            10,
-            "every record fits on its own"
-        );
-        assert!(per_record.refused.is_empty(), "{:?}", per_record.refused);
-
-        assert!(
-            screen_dead_letters(&Dlq::disabled(), vec![(entry(8192), ())])
-                .refused
-                .is_empty(),
-            "a disabled DLQ refuses nothing"
-        );
-        dlq.shutdown().await.expect("dlq shutdown");
     }
 
     /// `kafka.librdkafka_overrides` in the config file reaches the DLQ
@@ -3673,17 +3538,14 @@ mod tests {
         let dlq = spawn_dlq(&config).expect("dlq");
         let payload = vec![b'x'; 600 * 1024];
 
-        let Screened { writable, refused } = screen_dead_letters(
-            &dlq,
-            vec![(
-                DlqEntry::new("dfe-archiver", "storage_write_failed", payload.clone()),
-                (),
-            )],
-        );
+        let screened = dlq.screen([(
+            DlqEntry::new("dfe-archiver", "storage_write_failed", payload.clone()),
+            (),
+        )]);
 
-        assert!(refused.is_empty(), "{refused:?}");
-        assert_eq!(writable.len(), 1, "one entry to write");
-        let (entry, ()) = &writable[0];
+        assert!(screened.refused.is_empty(), "{:?}", screened.refused);
+        assert_eq!(screened.writable.len(), 1, "one entry to write");
+        let (entry, ()) = &screened.writable[0];
         assert!(
             !entry.truncated && entry.payload == payload,
             "the DLQ copy is {} of {} bytes, truncated: {}",
@@ -3739,8 +3601,281 @@ mod tests {
         );
     }
 
-    /// The `buffer_depth` term is the larger of held records and staged bytes
-    /// over their caps, full where the inbound brake pauses intake.
+    /// An archiver on `transport` with no broker or sender behind it, archiving
+    /// to `dir/archive` with `at_once` writes at a time.
+    async fn unconnected(
+        dir: &Path,
+        transport: &str,
+        at_once: usize,
+        metrics: &Arc<ArchiverMetrics>,
+    ) -> Archiver {
+        let mut config = Config {
+            transport: transport.to_string(),
+            ..Config::default()
+        };
+        config.kafka.brokers = vec!["127.0.0.1:1".to_string()];
+        config.kafka.topics = vec!["events".to_string()];
+        config.grpc.listen = Some("127.0.0.1:0".to_string());
+        config.archive.destination = format!("file://{}", dir.join("archive").display());
+        config.archive.max_concurrent_writes = at_once;
+        config.buffer.spool_dir = dir.join("spool").display().to_string();
+        // A temporary directory can hold less than the default asks for.
+        config.buffer.min_free_spool_bytes = Some(0);
+        config.dlq.enabled = false;
+        // Reservations only, so the host's memory use adds nothing to the composite.
+        let guard = Arc::new(MemoryGuard::with_usage_source(
+            MemoryGuardConfig::default(),
+            UsageSource::Reservations,
+        ));
+        Archiver::new(
+            SharedConfig::new(config),
+            Arc::clone(metrics),
+            guard,
+            None,
+            None,
+        )
+        .await
+        .expect("archiver")
+    }
+
+    /// The unlabelled counter `name`, 0 before its first increment.
+    fn total(manager: &scalo::metrics::MetricsManager, name: &str) -> u64 {
+        let prefix = format!("archiver_{name} ");
+        manager
+            .render()
+            .lines()
+            .find_map(|line| line.strip_prefix(&prefix)?.parse().ok())
+            .unwrap_or(0)
+    }
+
+    /// One record for each of `count` destinations, as a batch each.
+    fn a_batch_each(archiver: &Archiver, count: i64) -> Vec<StagedBatch> {
+        for offset in 0..count {
+            let record = KafkaMessage::for_test(b"{}".to_vec(), "events", 0, offset);
+            let flushed = archiver.buffer.push(&format!("dest-{offset}"), record);
+            assert!(flushed.is_empty(), "one record flushed its buffer");
+        }
+        archiver.buffer.flush_all()
+    }
+
+    /// Writes that fail one after another at shutdown share one deadline, and
+    /// every record they held is released uncommitted.
+    #[tokio::test]
+    async fn writes_still_failing_at_shutdown_give_up_at_one_deadline() {
+        let manager = scalo::metrics::MetricsManager::with_config(
+            scalo::metrics::MetricsConfig::offline("archiver"),
+        );
+        let metrics = Arc::new(ArchiverMetrics::register(&manager, "test"));
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let archiver = unconnected(dir.path(), TRANSPORT_KAFKA, 2, &metrics).await;
+        std::fs::write(dir.path().join("archive"), b"").expect("block the archive directory");
+        let batches = a_batch_each(&archiver, 7);
+
+        tokio::time::pause();
+        let started = tokio::time::Instant::now();
+        archiver.shutdown();
+        archiver.write_staged(batches).await;
+        let took = started.elapsed();
+        assert!(
+            took >= DRAIN_WRITE_RETRY_LIMIT
+                && took < DRAIN_WRITE_RETRY_LIMIT + Duration::from_secs(1),
+            "seven batches, two at a time, gave up after {took:?}"
+        );
+        assert_eq!(archiver.withheld.load(Ordering::Relaxed), 7);
+        assert!(
+            !manager
+                .render()
+                .contains("archiver_messages_archived_total 7"),
+            "a withheld record was released as archived"
+        );
+    }
+
+    /// A write held on a full disk waits for the room that finished uploads
+    /// make, so their records are released while it retries.
+    #[tokio::test]
+    async fn a_finished_upload_is_released_while_a_write_retries() {
+        let manager = scalo::metrics::MetricsManager::with_config(
+            scalo::metrics::MetricsConfig::offline("archiver"),
+        );
+        let metrics = Arc::new(ArchiverMetrics::register(&manager, "test"));
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let archiver = unconnected(dir.path(), TRANSPORT_KAFKA, 2, &metrics).await;
+        std::fs::write(dir.path().join("archive"), b"").expect("block the archive directory");
+        archiver.uploads.spawn(async {
+            super::Settled {
+                delivered_records: 3,
+                ..super::Settled::default()
+            }
+        });
+
+        let failing = archiver.write_staged(a_batch_each(&archiver, 1));
+        assert!(
+            tokio::time::timeout(Duration::from_secs(1), failing)
+                .await
+                .is_err(),
+            "the write is still held"
+        );
+        let rendered = manager.render();
+        assert!(
+            rendered
+                .lines()
+                .any(|line| line == "archiver_messages_archived_total 3"),
+            "the finished upload was not released:\n{rendered}"
+        );
+    }
+
+    /// A consumer that receives nothing, paused or idle, still releases an
+    /// upload as it ends, not at the next flush tick a minute away.
+    #[tokio::test]
+    async fn a_finished_upload_is_released_while_nothing_arrives() {
+        let manager = scalo::metrics::MetricsManager::with_config(
+            scalo::metrics::MetricsConfig::offline("archiver"),
+        );
+        let metrics = Arc::new(ArchiverMetrics::register(&manager, "test"));
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let archiver = unconnected(dir.path(), TRANSPORT_KAFKA, 2, &metrics).await;
+        archiver.uploads.spawn(async {
+            super::Settled {
+                delivered_records: 3,
+                ..super::Settled::default()
+            }
+        });
+
+        let running = tokio::time::timeout(Duration::from_secs(5), archiver.run()).await;
+        assert!(running.is_err(), "the loop ended: {running:?}");
+        let rendered = manager.render();
+        assert!(
+            rendered
+                .lines()
+                .any(|line| line == "archiver_messages_archived_total 3"),
+            "the finished upload was not released:\n{rendered}"
+        );
+    }
+
+    /// `archive.max_concurrent_writes` bounds the writes of one round and the
+    /// closes of one round.
+    #[tokio::test]
+    async fn max_concurrent_writes_bounds_writes_and_closes() {
+        const LONG_ENOUGH: Duration = Duration::from_millis(500);
+        let manager = scalo::metrics::MetricsManager::with_config(
+            scalo::metrics::MetricsConfig::offline("archiver"),
+        );
+        let metrics = Arc::new(ArchiverMetrics::register(&manager, "test"));
+        let closed = || total(&manager, "files_closed_total");
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let archiver = unconnected(dir.path(), TRANSPORT_KAFKA, 2, &metrics).await;
+
+        // A write opens its destination's writer, and a failing one keeps its
+        // place in the round.
+        let archive = dir.path().join("archive");
+        std::fs::write(&archive, b"").expect("block the archive directory");
+        let failing = archiver.write_staged(a_batch_each(&archiver, 5));
+        assert!(tokio::time::timeout(LONG_ENOUGH, failing).await.is_err());
+        assert_eq!(archiver.writers.lock().len(), 2, "writes at once");
+
+        std::fs::remove_file(&archive).expect("unblock the archive directory");
+        archiver.write_staged(a_batch_each(&archiver, 5)).await;
+        assert_eq!(archiver.writers.lock().len(), 5);
+
+        // The two least recently used close first, and locked they keep their places.
+        let oldest: Vec<SharedWriter> = {
+            let writers = archiver.writers.lock();
+            writers
+                .iter()
+                .rev()
+                .take(2)
+                .map(|(_, writer)| Arc::clone(writer))
+                .collect()
+        };
+        let mut locked = Vec::new();
+        for writer in &oldest {
+            locked.push(writer.lock().await);
+        }
+        let closing = archiver.close_all_writers();
+        tokio::pin!(closing);
+        assert!(
+            tokio::time::timeout(LONG_ENOUGH, &mut closing)
+                .await
+                .is_err()
+        );
+        assert_eq!(closed(), 0, "a third close began beside two in progress");
+        drop(locked);
+        closing.await;
+        assert_eq!(closed(), 5);
+    }
+
+    /// With `archive.max_writers` open, a write for another destination opens
+    /// no file until the least recently used one has closed, and a second
+    /// batch for that destination shares its file.
+    #[tokio::test]
+    async fn a_new_destination_opens_no_file_until_the_evicted_one_closes() {
+        let manager = scalo::metrics::MetricsManager::with_config(
+            scalo::metrics::MetricsConfig::offline("archiver"),
+        );
+        let metrics = Arc::new(ArchiverMetrics::register(&manager, "test"));
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let archiver = unconnected(dir.path(), TRANSPORT_GRPC, 4, &metrics).await;
+        let cap = NonZeroUsize::new(2).expect("above zero");
+        archiver.writers.lock().resize(cap);
+        archiver.write_staged(a_batch_each(&archiver, 2)).await;
+        let oldest = {
+            let writers = archiver.writers.lock();
+            let (_, writer) = writers.peek_lru().expect("two writers are open");
+            Arc::clone(writer)
+        };
+
+        let mut batches = Vec::new();
+        for offset in 2..4 {
+            let record = KafkaMessage::for_test(b"{}".to_vec(), "events", 0, offset);
+            assert!(archiver.buffer.push("dest-new", record).is_empty());
+            batches.extend(archiver.buffer.flush_all());
+        }
+        let held = oldest.lock().await;
+        let writing = archiver.write_staged(batches);
+        tokio::pin!(writing);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(500), &mut writing)
+                .await
+                .is_err()
+        );
+        assert_eq!(total(&manager, "files_created_total"), 2);
+        drop(held);
+        writing.await;
+
+        assert_eq!(total(&manager, "files_created_total"), 3);
+        assert_eq!(total(&manager, "files_closed_total"), 1);
+        assert_eq!(total(&manager, "writer_evictions_total"), 1);
+        assert_eq!(archiver.writers.lock().len(), 2);
+    }
+
+    /// A file that fails to close as every file closes is counted, and its
+    /// records are settled to be read again.
+    #[tokio::test]
+    async fn a_close_that_fails_at_shutdown_is_counted() {
+        let manager = scalo::metrics::MetricsManager::with_config(
+            scalo::metrics::MetricsConfig::offline("archiver"),
+        );
+        let metrics = Arc::new(ArchiverMetrics::register(&manager, "test"));
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let archiver = unconnected(dir.path(), TRANSPORT_KAFKA, 2, &metrics).await;
+        archiver.write_staged(a_batch_each(&archiver, 1)).await;
+        std::fs::remove_dir_all(dir.path().join("archive")).expect("lose the open file");
+
+        let settled = archiver.close_all_writers().await;
+
+        assert_eq!(settled.errored_records, 1);
+        let rendered = manager.render();
+        assert!(
+            rendered
+                .lines()
+                .any(|line| line == "archiver_archive_errors_total 1"),
+            "the failed close was not counted:\n{rendered}"
+        );
+    }
+
+    /// The `buffer_depth` term is the largest of held records, staged bytes and
+    /// waiting uploads over their caps, full where the inbound brake pauses
+    /// intake.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn the_buffer_depth_term_reads_what_the_inbound_brake_counts() {
         let manager = scalo::metrics::MetricsManager::with_config(
@@ -3750,35 +3885,7 @@ mod tests {
 
         for transport in [TRANSPORT_KAFKA, TRANSPORT_GRPC] {
             let dir = tempfile::TempDir::new().expect("temp dir");
-            let mut config = Config {
-                transport: transport.to_string(),
-                ..Config::default()
-            };
-            // Neither a broker nor a sender is needed to build the archiver.
-            config.kafka.brokers = vec!["127.0.0.1:1".to_string()];
-            config.kafka.topics = vec!["events".to_string()];
-            config.grpc.listen = Some("127.0.0.1:0".to_string());
-            config.archive.destination = format!("file://{}", dir.path().display());
-            config.buffer.spool_dir = dir.path().join("spool").display().to_string();
-            config.dlq.enabled = false;
-            // Reservations only, so the host's memory use adds nothing to the composite.
-            let guard = Arc::new(MemoryGuard::with_usage_source(
-                MemoryGuardConfig::default(),
-                UsageSource::Reservations,
-            ));
-            let scaling = Arc::new(ScalingPressure::new(
-                ScalingPressureConfig::default(),
-                crate::scaling_components(),
-            ));
-            let archiver = Archiver::new(
-                SharedConfig::new(config),
-                Arc::clone(&metrics),
-                guard,
-                None,
-                Some(Arc::clone(&scaling)),
-            )
-            .await
-            .expect("archiver");
+            let archiver = unconnected(dir.path(), transport, 64, &metrics).await;
             let pause_above = scalo::SelfRegulationConfig::default().pause_above;
             #[expect(
                 clippy::cast_possible_truncation,
@@ -3786,29 +3893,36 @@ mod tests {
                 reason = "a fraction of a cap is a count between zero and the cap"
             )]
             let paused_at = |cap: u64| (cap as f64 * pause_above) as u64;
-            let records = paused_at(archiver.held_record_cap);
-            let bytes = paused_at(archiver.staged_bytes_cap);
+            let records = paused_at(archiver.intake_caps.held_records);
+            let bytes = paused_at(archiver.intake_caps.staged_bytes);
+            let uploads = paused_at(archiver.intake_caps.waiting_uploads);
             // A direct listener holds no offsets, so it never counts held records.
             let rows = if transport == TRANSPORT_KAFKA {
                 vec![
-                    (0, bytes, 30.0),
-                    (records / 2, 0, 15.0),
-                    (records, 0, 30.0),
-                    (records / 2, bytes, 30.0),
+                    (0, bytes, 0, 30.0),
+                    (records / 2, 0, 0, 15.0),
+                    (records, 0, 0, 30.0),
+                    (records / 2, bytes, 0, 30.0),
+                    (records / 2, 0, uploads, 30.0),
                 ]
             } else {
-                vec![(0, bytes / 2, 15.0), (0, bytes, 30.0)]
+                vec![
+                    (0, bytes / 2, 0, 15.0),
+                    (0, bytes, 0, 30.0),
+                    (0, bytes / 2, uploads, 30.0),
+                ]
             };
 
             let staged = archiver.staging.bytes();
-            for (held, staged_bytes, points) in rows {
+            for (held, staged_bytes, waiting, points) in rows {
                 archiver.held_records.store(held, Ordering::Relaxed);
                 staged.store(staged_bytes, Ordering::Relaxed);
+                archiver.waiting_uploads.store(waiting, Ordering::Relaxed);
                 archiver.refresh_gauges();
-                let composite = scaling.calculate();
+                let composite = archiver.scaling.calculate();
                 assert!(
                     (composite - points).abs() < 0.5,
-                    "{transport} holding {held} records and {staged_bytes} bytes: \
+                    "{transport} holding {held} records, {staged_bytes} bytes and {waiting} uploads: \
                      the composite reads {composite}"
                 );
             }

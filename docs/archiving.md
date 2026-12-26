@@ -57,6 +57,7 @@ There is no restore command. A file is the records, so you decompress it and put
 Check two things first:
 
 - On `kafka` with acknowledgements on, the archive is at-least-once. A record can appear in two files after a rebalance or a restart, so a replay can write it twice.
-- On `grpc` the archive is at-most-once. A kill loses what the queue and the buffers held. An open file on a `file://` destination keeps what was written to it, and on an object store the unfinished staged file is moved to quarantine, never uploaded.
+- On `grpc` with `grpc.spool.enabled` the archive is at-least-once from the moment a push is answered, for as long as the spool's volume lasts. A kill can write a record twice. With no DLQ, a record nested too deep to route is under its topic or `default`, not under its fields.
+- On `grpc` with the spool off the archive is at-most-once. A kill loses what the queue and the buffers held. An open file on a `file://` destination keeps what was written to it, and on an object store the unfinished staged file is moved to quarantine, never uploaded.
 
-Which one applies depends on the deployment profile. In DFE, the slim and mesh profiles run the archiver on `grpc` with the DLQ off, so their archive is at-most-once. The single and scale profiles run it on `kafka`.
+Which one applies depends on the deployment profile. In DFE, the slim and mesh profiles run the archiver on `grpc` with the DLQ off. Slim turns the spool on. Mesh runs several archivers with it off, so its archive is at-most-once. The single and scale profiles run it on `kafka`.

@@ -6,9 +6,8 @@
 // License:      BUSL-1.1
 // Copyright:    (c) 2026 HYPERI PTY LIMITED
 
-use compact_str::CompactString;
 use dfe_archiver_core::config::KafkaConfig;
-use dfe_archiver_core::types::{KafkaMessage, KafkaOffset};
+use dfe_archiver_core::types::KafkaMessage;
 use dfe_archiver_core::{Error, Result};
 use scalo::SelfRegulationGovernor;
 use scalo::transport::ack::{DeliveryGuarantee, EffectiveGuarantee, GuaranteeReason};
@@ -78,17 +77,10 @@ impl TransportAdapter {
         Ok(Self { transport, held })
     }
 
-    /// Receive a batch from Kafka as a `WorkBatch`, reshaped into the archiver's
-    /// per-message `KafkaMessage` model.
+    /// Receive a batch from Kafka, each record with its commit token.
     ///
-    /// The transport yields a `WorkBatch<KafkaToken>` whose first
-    /// `records.len()` commit tokens pair 1:1 with the records, in order, and
-    /// whose remaining tokens belong to records an inbound filter removed.
-    /// The pairs are zipped back into individual `KafkaMessage`s -- preserving
-    /// the per-message offset tracking the tiered buffer relies on -- and the
-    /// filtered tokens come back in `filtered`, so a held transport can release
-    /// them. Inbound-filter DLQ entries are surfaced for the caller to route
-    /// onward.
+    /// The transport's tokens pair 1:1 with its records, in order, because
+    /// [`convert_config`] sets no inbound filter to remove any.
     ///
     /// With acknowledgements off, the whole batch is committed here, before the
     /// caller sees it.
@@ -106,11 +98,7 @@ impl TransportAdapter {
                 other => Error::transport_with("recv failed", other),
             })?;
 
-        debug!(
-            count = batch.records.len(),
-            dlq = batch.dlq_entries.len(),
-            "Received batch from Kafka"
-        );
+        debug!(count = batch.records.len(), "Received batch from Kafka");
 
         if !self.held
             && !batch.commit_tokens.is_empty()
@@ -123,43 +111,25 @@ impl TransportAdapter {
             warn!(error = %e, "Commit at receipt failed");
         }
 
-        let mut tokens = batch.commit_tokens.into_iter();
         let messages: Vec<KafkaMessage> = batch
             .records
             .into_iter()
-            .zip(tokens.by_ref())
+            .zip(batch.commit_tokens)
             .map(|(record, token)| {
-                let topic = CompactString::from(token.topic.as_ref());
-                let partition = token.partition;
-                let offset = token.offset;
                 trace!(
-                    topic = %topic,
-                    partition,
-                    offset,
+                    topic = %token.topic,
+                    partition = token.partition,
+                    offset = token.offset,
                     payload_bytes = record.payload.len(),
                     "Received Kafka message"
                 );
-                KafkaMessage::new(
-                    record.key,
-                    record.payload,
-                    topic,
-                    partition,
-                    offset,
-                    record.metadata.timestamp_ms,
-                    token,
-                )
+                KafkaMessage::new(record.payload, token)
             })
             .collect();
-        let filtered = if self.held {
-            tokens.map(KafkaOffset::new).collect()
-        } else {
-            Vec::new()
-        };
 
         Ok(ReceivedBatch {
             messages,
-            filtered,
-            dlq_entries: batch.dlq_entries,
+            ..ReceivedBatch::default()
         })
     }
 
@@ -248,14 +218,9 @@ impl TransportAdapter {
 /// Public because the DLQ producer rides the SAME conversion as the consumer
 /// transport -- dead-letters must land on the broker the data came from.
 pub fn convert_config(config: &KafkaConfig) -> scalo::transport::KafkaConfig {
-    // Force librdkafka statistics on so `position_lag()` populates -- the
-    // unified ScalingPressure's Kafka inbound term and the
-    // `dfe_archiver_kafka_lag` gauge both read it, and the same statistics
-    // callback publishes the `rdkafka_*` gauges. scalo
-    // already defaults this to 5000ms when unset, but we set it EXPLICITLY (as
-    // a highest-priority override) so a future profile/default change can never
-    // silently flip it to 0 and zero the lag signal. Only an operator's own
-    // `kafka.librdkafka_overrides` entry for it replaces the 5000.
+    // `position_lag()`, and so the `kafka_lag` scaling term, and the `rdkafka_*`
+    // gauges read 0 with librdkafka's statistics off, so the interval is set
+    // here whatever scalo's default is. An operator's own entry replaces it.
     let mut librdkafka_overrides = config.librdkafka_overrides.clone();
     librdkafka_overrides
         .entry("statistics.interval.ms".to_string())

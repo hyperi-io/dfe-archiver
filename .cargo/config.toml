@@ -27,7 +27,7 @@ bench-throughput = "bench --bench throughput"
 bench-compression = "bench --bench compression"
 
 # Need Docker or an external Kafka.
-test-integration = "test --test '*' --features testcontainers"
+test-integration = "test --test '*'"
 test-external = "test --test '*' -- --ignored"
 
 doc-open = "doc --open --no-deps"

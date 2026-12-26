@@ -1,6 +1,6 @@
 // Project:   dfe-archiver
 // File:      crates/archiver/tests/common/mod.rs
-// Purpose:   Shared test utilities with dual-mode infrastructure
+// Purpose:   Shared test utilities
 // Language:  Rust
 //
 // License:      BUSL-1.1
@@ -18,6 +18,7 @@ use scalo::deployment::test_support::shared_service::{
 use scalo::transport::kafka::test_support::{KAFKA_PORT, kafka_spec};
 use std::env;
 use std::net::ToSocketAddrs;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 // -- Staged uploads ---------------------------------------------------
@@ -58,19 +59,22 @@ pub async fn upload_closed(writer: &mut ArchiveWriter) {
     }
 }
 
+/// Every file under `dir`, recursively.
+pub fn files_under(dir: &Path) -> Vec<PathBuf> {
+    walkdir::WalkDir::new(dir)
+        .into_iter()
+        .map(|entry| entry.expect("dir entry"))
+        .filter(|entry| entry.file_type().is_file())
+        .map(walkdir::DirEntry::into_path)
+        .collect()
+}
+
 // -- Reachability -----------------------------------------------------
 
 /// Is `host_port` accepting TCP connections?
 ///
-/// Tries EVERY address the name resolves to. Taking only the first one is a
-/// silent false negative on any dual-stack host: `localhost` resolves to `::1`
-/// ahead of `127.0.0.1` here, and Docker's `-p 9000:9000` publishes the IPv4
-/// mapping only, so a first-address-only probe reports a healthy service down.
-/// Measured against a running `MinIO` -- `[::1]:9000` refused, `127.0.0.1:9000`
-/// connected -- which is what made six `MinIO` tests skip and report green.
-///
-/// `timeout` is per address, so the worst case is `timeout` times the number of
-/// resolved addresses. Keep it short: these are local services.
+/// Tries every address the name resolves to, because on a host with IPv6 the
+/// first can refuse where a later one answers. `timeout` is per address.
 fn tcp_reachable(host_port: &str, timeout: Duration) -> bool {
     match host_port.to_socket_addrs() {
         Ok(mut addrs) => addrs.any(|a| std::net::TcpStream::connect_timeout(&a, timeout).is_ok()),
@@ -114,150 +118,9 @@ fn containers_available(service: &str) -> bool {
     false
 }
 
-/// Test backend mode.
-///
-/// Controlled by `TEST_MODE` in `.env`:
-/// - `"remote"` (default) -- use remote cluster endpoints from env vars
-/// - `"docker"` -- use dfe-docker infra profile (localhost, no auth, no TLS)
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TestMode {
-    Remote,
-    Docker,
-}
-
-impl TestMode {
-    pub fn detect() -> Self {
-        load_dotenv();
-        match env::var("TEST_MODE").unwrap_or_default().as_str() {
-            "docker" => Self::Docker,
-            _ => Self::Remote,
-        }
-    }
-}
-
 /// Load the workspace's own `.env`, never one in a directory above it.
 pub fn load_dotenv() {
     let _ = dotenvy::from_path(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.env"));
-}
-
-// -- Kafka ------------------------------------------------------------
-
-/// Kafka connection config for the active test mode.
-///
-/// Docker mode: `localhost:19092`, PLAINTEXT, no SASL.
-/// Remote mode: from env vars (`DFE_ARCHIVER_KAFKA_BROKERS`, `DFE_ARCHIVER_KAFKA_SASL_MECHANISM`, etc.)
-pub struct KafkaTestConfig {
-    pub brokers: String,
-    pub security_protocol: String,
-    pub sasl_mechanism: Option<String>,
-    pub sasl_user: Option<String>,
-    pub sasl_password: Option<String>,
-}
-
-impl KafkaTestConfig {
-    pub fn has_sasl(&self) -> bool {
-        self.sasl_mechanism.is_some() && self.sasl_user.is_some()
-    }
-
-    /// Check if broker is reachable via TCP
-    pub fn is_reachable(&self) -> bool {
-        let first = self.brokers.split(',').next().unwrap_or(&self.brokers);
-        tcp_reachable(first, Duration::from_secs(3))
-    }
-}
-
-pub fn kafka_test_config() -> KafkaTestConfig {
-    load_dotenv();
-    match TestMode::detect() {
-        TestMode::Docker => KafkaTestConfig {
-            brokers: "localhost:19092".into(),
-            security_protocol: "PLAINTEXT".into(),
-            sasl_mechanism: None,
-            sasl_user: None,
-            sasl_password: None,
-        },
-        TestMode::Remote => KafkaTestConfig {
-            brokers: env::var("DFE_ARCHIVER_KAFKA_BROKERS")
-                .unwrap_or_else(|_| "localhost:9092".into()),
-            security_protocol: env::var("DFE_ARCHIVER_KAFKA_SECURITY_PROTOCOL")
-                .unwrap_or_else(|_| "SASL_PLAINTEXT".into()),
-            sasl_mechanism: env::var("DFE_ARCHIVER_KAFKA_SASL_MECHANISM").ok(),
-            sasl_user: env::var("DFE_ARCHIVER_KAFKA_SASL_USER").ok(),
-            sasl_password: env::var("DFE_ARCHIVER_KAFKA_SASL_PASSWORD").ok(),
-        },
-    }
-}
-
-/// Skip test if Kafka is not available in the current test mode
-#[macro_export]
-macro_rules! skip_if_no_kafka {
-    () => {
-        let kf = $crate::common::kafka_test_config();
-        if !kf.is_reachable() {
-            eprintln!(
-                "Skipping: Kafka not reachable at {} (TEST_MODE={:?})",
-                kf.brokers,
-                $crate::common::TestMode::detect()
-            );
-            return;
-        }
-    };
-}
-
-// -- The dev stack's S3 store: a precondition rather than a fixture -----
-
-/// Host:port the `minio://` tests talk to, from `MINIO_ENDPOINT` or the dev
-/// default.
-fn minio_host_port() -> String {
-    load_dotenv();
-    let endpoint =
-        env::var("MINIO_ENDPOINT").unwrap_or_else(|_| "http://localhost:9000".to_string());
-    let addr = endpoint
-        .trim_start_matches("http://")
-        .trim_start_matches("https://")
-        .split('/')
-        .next()
-        .unwrap_or("localhost:9000")
-        .to_string();
-    if addr.contains(':') {
-        addr
-    } else {
-        format!("{addr}:9000")
-    }
-}
-
-/// Is the shared dev-stack S3 store up? Returns false having said why, and
-/// having failed the run outright in CI.
-///
-/// `archiver-s3` in `docker-compose.dev.yaml` is the DEVELOPER's stack, and it
-/// is shared -- one store serves the whole suite, and the bucket prefixes keep
-/// the tests out of each other's way. That makes it a PRECONDITION, not a
-/// fixture: bring it up with
-///
-///     docker compose -f docker-compose.dev.yaml up -d s3
-///
-/// Starting it from a test would need a `compose down` on drop, and nextest
-/// runs every test in its own PROCESS: all the `minio://` tests would race to
-/// `compose up`, several would believe they owned the container, and the first
-/// to finish would tear it down under the rest. There is no end-of-suite hook to
-/// tear a shared container down from, so the honest options are "leak it" or
-/// "do not start it".
-///
-/// The containers this suite starts for itself are the shared ones below.
-pub fn ensure_minio() -> bool {
-    let host_port = minio_host_port();
-    // 2s, and every resolved address: see `tcp_reachable`.
-    if tcp_reachable(&host_port, Duration::from_secs(2)) {
-        return true;
-    }
-    require_service_in_ci(
-        "the dev stack's S3 store",
-        &format!(
-            "nothing accepting TCP on {host_port} -- start the dev stack with \
-             `docker compose -f docker-compose.dev.yaml up -d s3`"
-        ),
-    );
-    false
 }
 
 // -- Container naming and cleanup --------------------------------------
@@ -268,19 +131,15 @@ pub fn ensure_minio() -> bool {
 // and buckets, named by `scoped`.
 //
 // A test that asserts what happens to its own container holds one alone, named
-// `dfe-archiver-test-integration-<test>-<service>`, removed when it drops.
+// `dfe-archiver-test-integration-<test>-<service>-p<pid>`, removed when it drops.
 //
 // The dev-stack containers (`archiver-s3` and friends in
 // docker-compose.dev.yaml) are deliberately NOT renamed to this scheme. They
-// belong to the developer who ran `docker compose up` and are correctly named
-// for that -- see `ensure_minio`.
+// belong to the developer who ran `docker compose up`.
 //
 // The labels go on every container, so a sweep can find them when the names are
 // not known:
 //   docker rm -f $(docker ps -aq --filter label=io.hyperi.test.suite=dfe-archiver-integration)
-
-/// Label marking every container this suite starts, for bulk cleanup.
-pub const TEST_SUITE_LABEL: (&str, &str) = ("io.hyperi.test.suite", "dfe-archiver-integration");
 
 /// What names and labels this suite's containers.
 pub const SUITE: Suite = Suite {
@@ -356,60 +215,6 @@ pub async fn in_own_process(module: &str, name: &str) -> bool {
     std::env::var_os("NEXTEST").is_none() && in_child_process(module, name).await
 }
 
-/// Container name for a container one test holds alone.
-///
-/// Pass `Some(test)` -- the owning test. `None` is the form for a container
-/// started once for a whole test binary; nothing does that.
-///
-/// Names are lowercased with non-alphanumerics collapsed to `-`, because Docker
-/// only accepts `[a-zA-Z0-9][a-zA-Z0-9_.-]*` and a Rust test path
-/// (`azure::test_azure_basic_operations`) has colons in it -- unnormalised it is
-/// rejected at create time as what reads like a Docker fault.
-#[must_use]
-pub fn container_name(test: Option<&str>, service: &str) -> String {
-    match test {
-        Some(t) => format!(
-            "dfe-archiver-test-integration-{}-{}",
-            slug(t),
-            slug(service)
-        ),
-        None => format!("dfe-archiver-test-integration-{}", slug(service)),
-    }
-}
-
-/// Remove a DEAD container holding `name`, so a leak from a killed run cannot
-/// block this one.
-///
-/// Only ever call this for a name that belongs to ONE test. On a shared name a
-/// peer may have created the container a moment ago and not started it yet, and
-/// removing that deletes the work of the run doing the right thing.
-///
-/// Never touches a RUNNING container even so. Two concurrent runs of this suite
-/// on one machine share these names, and force-removing a live one sabotages a
-/// process that did nothing wrong -- it surfaces over there as a baffling
-/// mid-test failure. Leaving it means the start here fails with "name is already
-/// in use", which says what actually happened.
-///
-/// Best-effort otherwise: no Docker, nothing to remove, or an already-gone
-/// container are all fine. A failure here must not fail the test; the start that
-/// follows reports the real problem.
-pub fn reap_stale(name: &str) {
-    let running = std::process::Command::new("docker")
-        .args(["ps", "--quiet", "--filter", &format!("name=^{name}$")])
-        .output();
-    // Non-empty stdout means a container by this name is up. Leave it alone.
-    if let Ok(out) = &running
-        && !out.stdout.is_empty()
-    {
-        return;
-    }
-    let _ = std::process::Command::new("docker")
-        .args(["rm", "--force", "--volumes", name])
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status();
-}
-
 // -- Container images ---------------------------------------------------
 
 /// The pull script nextest runs first, which holds the pins so it pulls what the fixtures start.
@@ -418,7 +223,7 @@ const PULL_SCRIPT: &str = include_str!(concat!(
     "/../../scripts/pull-test-images.sh"
 ));
 
-/// The value `scripts/pull-test-images.sh` assigns to `name`, as in `KAFKA_TAG="4.3.1"`.
+/// The value `scripts/pull-test-images.sh` assigns to `name`, as in `AZURITE_TAG="3.37.0"`.
 fn pin(name: &str) -> &'static str {
     let assignment = format!("{name}=\"");
     PULL_SCRIPT
@@ -427,29 +232,25 @@ fn pin(name: &str) -> &'static str {
         .unwrap_or_else(|| panic!("scripts/pull-test-images.sh assigns no {name}"))
 }
 
-/// Every image the pull script pulls, its variables filled in.
+/// Every image the pull script pulls under this process's environment.
 pub fn pulled_images() -> Vec<String> {
-    let listed = PULL_SCRIPT
-        .split_once("IMAGES=(\n")
-        .and_then(|(_, rest)| rest.split_once("\n)"))
-        .expect("scripts/pull-test-images.sh lists its images in IMAGES")
-        .0;
-    listed
+    let listed = std::process::Command::new(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../scripts/pull-test-images.sh"
+    ))
+    .arg("--list")
+    .output()
+    .expect("run scripts/pull-test-images.sh --list");
+    assert!(listed.status.success(), "{listed:?}");
+    String::from_utf8_lossy(&listed.stdout)
         .lines()
-        .map(|line| {
-            let mut image = line.trim().trim_matches('"').to_string();
-            while let Some((head, rest)) = image.split_once("${") {
-                let (name, tail) = rest.split_once('}').expect("a closed ${...}");
-                image = format!("{head}{}{tail}", pin(name));
-            }
-            image
-        })
+        .map(str::to_string)
         .collect()
 }
 
 /// Fail in CI on an image the run did not pull first: a pull inside a test
 /// spends its timeout.
-fn require_pulled(image: &str) {
+pub fn require_pulled(image: &str) {
     if env::var_os("CI").is_some() && env::var_os("NEXTEST").is_some() {
         let held = std::process::Command::new("docker")
             .args(["image", "inspect", image])
@@ -523,11 +324,10 @@ fn fake_gcs_spec() -> ServiceSpec {
     }
 }
 
-/// scalo's single-node broker on the image this repo pins, taking the record
-/// size broker, topic and producer agree on in a deployment.
+/// scalo's single-node broker, taking the record size broker, topic and
+/// producer agree on in a deployment.
 fn kafka_service_spec() -> ServiceSpec {
     let mut spec = kafka_spec(None);
-    spec.image = format!("apache/kafka:{}@{}", pin("KAFKA_TAG"), pin("KAFKA_DIGEST"));
     spec.env.extend(
         [
             (
@@ -607,10 +407,9 @@ fn live_azure(container: &str) -> Option<AzureFixture> {
 /// An Azure Blob target for `test`, writing into a blob container of its own
 /// named after `container`.
 ///
-/// A live account wins when `AZURE_STORAGE_ACCOUNT` names one that ANSWERS;
-/// otherwise the run's shared Azurite. Azurite is what makes the Azure backend
-/// testable with no Azure subscription: `new_azure` talks to it over the same
-/// `object_store` client it uses against Azure Blob.
+/// A live account wins when `AZURE_STORAGE_ACCOUNT` names one that answers, and
+/// the run's shared Azurite serves otherwise, through the same `object_store`
+/// client.
 ///
 /// Returns `None` when neither is available -- having failed the run in CI,
 /// where a skip would be a green job that tested nothing.
@@ -634,10 +433,8 @@ pub async fn acquire_azure_alone(test: &str, container: &str) -> Option<AzureFix
     if !containers_available("Azurite") {
         return None;
     }
-    let name = container_name(Some(test), "azurite");
-    // This name belongs to this test alone, so anything holding it is a leak.
-    reap_stale(&name);
     let spec = azurite_spec();
+    let name = shared_service::container_name(&SUITE, Some(test), spec.service);
     require_pulled(&spec.image);
     let owned =
         tokio::task::spawn_blocking(move || shared_service::start_alone(&SUITE, &spec, &name))
@@ -844,10 +641,7 @@ impl S3Fixture {
 /// on its own is not evidence of access, and the repo's `.env` sets one with no
 /// keys, which is exactly the case that has to fall through to the emulator.
 ///
-/// `LocalStack` rather than the dev-stack `MinIO` because the rest of the fleet
-/// already standardises on it (dfe-fetcher, dfe-receiver) and because the run
-/// removes its own container, which a shared compose service cannot.
-/// `MinIO` keeps its own tests: `new_minio` is a separate code path.
+/// The at-least-once tests cover `minio://`, on the same store.
 ///
 /// Returns `None` when neither is available -- having failed the run in CI.
 pub async fn acquire_s3(test: &str, bucket: &str) -> Option<S3Fixture> {
@@ -918,9 +712,8 @@ async fn localstack_endpoint() -> String {
 ///
 /// The "Ready." line the container waits on is printed by the supervisor BEFORE
 /// the edge gateway finishes binding, so a bucket create immediately after it
-/// fails with a connection error -- observed on 4 of 5 tests, the fifth passing
-/// only because it happened to be slower. Poll the health endpoint instead,
-/// which reports per-service state.
+/// can fail with a connection error. Poll the health endpoint instead, which
+/// reports per-service state.
 ///
 /// 60s ceiling, comfortably inside nextest's 120s terminate-after.
 async fn wait_for_localstack_s3(endpoint: &str) -> Result<(), String> {
@@ -949,9 +742,7 @@ async fn wait_for_localstack_s3(endpoint: &str) -> Result<(), String> {
 
 /// Create an S3 bucket, which `object_store` has no API for.
 ///
-/// Unsigned: `LocalStack` does not verify `SigV4`, so a bare PUT is enough. Verified
-/// by hand -- `PUT /<bucket>` with no Authorization header returns 200 with an
-/// `x-amz-bucket-arn`.
+/// Unsigned: `LocalStack` does not verify `SigV4`, so a bare PUT is enough.
 async fn create_s3_bucket(endpoint: &str, bucket: &str) -> Result<(), String> {
     let url = format!("{endpoint}/{bucket}");
     let response = reqwest::Client::new()
@@ -1115,8 +906,7 @@ pub async fn acquire_gcs(test: &str, bucket: &str) -> Option<GcsFixture> {
 /// fake-gcs-server only routes that path when the request's Host matches its
 /// public host, which defaults to `storage.googleapis.com`. Left alone it 404s
 /// every head, get and delete, which reads as "the object is not there" rather
-/// than "the emulator is not listening on that route". Verified by hand: 404
-/// before the call, 200 after it.
+/// than "the emulator is not listening on that route".
 ///
 /// It cannot be passed as a flag at start time because Docker assigns the
 /// published port afterwards, hence the runtime config endpoint. `externalUrl`
@@ -1312,6 +1102,19 @@ pub fn free_low_port(taken: &[u16]) -> u16 {
 const S3_STORE_USER: &str = "test";
 const S3_STORE_PASSWORD: &str = "test";
 
+/// The archiver's `minio` section for `bucket` at `endpoint`.
+fn minio_section(endpoint: &str, bucket: String) -> dfe_archiver::config::MinioConfig {
+    dfe_archiver::config::MinioConfig {
+        endpoint: endpoint.to_string(),
+        access_key: S3_STORE_USER.to_string(),
+        secret_key: dfe_archiver::config::sensitive::SensitiveString::from(
+            S3_STORE_PASSWORD.to_string(),
+        ),
+        bucket,
+        use_ssl: false,
+    }
+}
+
 /// This test's view of the run's shared `LocalStack`. The archiver reaches it
 /// through its `minio://` destination, the S3 client for an endpoint of the
 /// operator's choosing. Every method takes a bucket by its short name and uses
@@ -1332,15 +1135,7 @@ impl S3StoreFixture {
     /// The archiver's `minio` section for `bucket` on this store.
     #[must_use]
     pub fn config(&self, bucket: &str) -> dfe_archiver::config::MinioConfig {
-        dfe_archiver::config::MinioConfig {
-            endpoint: self.endpoint.clone(),
-            access_key: S3_STORE_USER.to_string(),
-            secret_key: dfe_archiver::config::sensitive::SensitiveString::from(
-                S3_STORE_PASSWORD.to_string(),
-            ),
-            bucket: self.name(bucket),
-            use_ssl: false,
-        }
+        minio_section(&self.endpoint, self.name(bucket))
     }
 
     /// A signed S3 client, for the bucket, listing and read calls
@@ -1482,21 +1277,97 @@ impl RefusingProxy {
     /// The archiver's `minio` section for `bucket`, through this proxy.
     #[must_use]
     pub fn config(&self, bucket: &str) -> dfe_archiver::config::MinioConfig {
-        dfe_archiver::config::MinioConfig {
-            endpoint: self.endpoint.clone(),
-            access_key: S3_STORE_USER.to_string(),
-            secret_key: dfe_archiver::config::sensitive::SensitiveString::from(
-                S3_STORE_PASSWORD.to_string(),
-            ),
-            bucket: scoped(bucket, &self.test),
-            use_ssl: false,
-        }
+        minio_section(&self.endpoint, scoped(bucket, &self.test))
     }
 }
 
 impl Drop for RefusingProxy {
     fn drop(&mut self) {
         self.task.abort();
+    }
+}
+
+/// A store that reads each upload and answers none until it is released. It
+/// stops when this is dropped.
+pub struct HeldStore {
+    endpoint: String,
+    released: tokio::sync::watch::Sender<bool>,
+    stored: std::sync::Arc<parking_lot::Mutex<Vec<u8>>>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl HeldStore {
+    pub async fn start() -> Self {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind the held store");
+        let endpoint = format!("http://{}", listener.local_addr().expect("its address"));
+        let (released, open) = tokio::sync::watch::channel(false);
+        let stored = std::sync::Arc::<parking_lot::Mutex<Vec<u8>>>::default();
+        let task = tokio::spawn({
+            let stored = std::sync::Arc::clone(&stored);
+            async move {
+                // Dropped with the accept loop, which ends every open connection.
+                let mut connections = tokio::task::JoinSet::new();
+                while let Ok((socket, _)) = listener.accept().await {
+                    let stored = std::sync::Arc::clone(&stored);
+                    connections.spawn(store_once_released(socket, open.clone(), stored));
+                }
+            }
+        });
+        Self {
+            endpoint,
+            released,
+            stored,
+            task,
+        }
+    }
+
+    /// The archiver's `minio` section for this store.
+    #[must_use]
+    pub fn config(&self) -> dfe_archiver::config::MinioConfig {
+        minio_section(&self.endpoint, "archive".to_string())
+    }
+
+    /// Answer every upload from now on, the waiting ones included.
+    pub fn release(&self) {
+        self.released.send_replace(true);
+    }
+
+    /// Every line of the uploads answered.
+    #[must_use]
+    pub fn lines(&self) -> Vec<String> {
+        String::from_utf8_lossy(&self.stored.lock())
+            .lines()
+            .map(str::to_string)
+            .collect()
+    }
+}
+
+impl Drop for HeldStore {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+/// Serve one client connection of a [`HeldStore`].
+async fn store_once_released(
+    socket: tokio::net::TcpStream,
+    mut released: tokio::sync::watch::Receiver<bool>,
+    stored: std::sync::Arc<parking_lot::Mutex<Vec<u8>>>,
+) {
+    use tokio::io::AsyncWriteExt;
+
+    let mut conn = tokio::io::BufReader::new(socket);
+    while let Some(request) = read_request(&mut conn).await {
+        if released.wait_for(|released| *released).await.is_err() {
+            return;
+        }
+        stored.lock().extend(request.body);
+        let answer = b"HTTP/1.1 200 OK\r\nETag: \"stored\"\r\nContent-Length: 0\r\n\r\n";
+        if conn.get_mut().write_all(answer).await.is_err() {
+            return;
+        }
     }
 }
 
@@ -1854,16 +1725,6 @@ pub async fn acquire_kafka(test: &str) -> Option<KafkaFixture> {
 }
 
 // -- Test data helpers ------------------------------------------------
-
-/// Generate unique topic name for tests
-pub fn test_topic_name(prefix: &str) -> String {
-    use std::time::{SystemTime, UNIX_EPOCH};
-    let ts = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .expect("time")
-        .as_millis();
-    format!("{prefix}-test-{ts}")
-}
 
 /// Generate test JSON message
 pub fn test_json_message(id: u64, org_id: &str, event_type: &str) -> Vec<u8> {

@@ -65,7 +65,7 @@ services:
     image: localstack/localstack:4.14@sha256:3ebc37595918b8accb852f8048fef2aff047d465167edd655528065b07bc364a
     container_name: archiver-s3
     ports:
-      - "9000:4566"   # S3 API, where .env.example points
+      - "9000:4566"   # S3 API
     environment:
       SERVICES: s3
     configs:
@@ -89,7 +89,6 @@ configs:
     content: |
       #!/bin/sh
       awslocal s3 mb s3://archive
-      awslocal s3 mb s3://archive-test
 
 networks:
   default:

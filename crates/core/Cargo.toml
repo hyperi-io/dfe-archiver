@@ -38,6 +38,7 @@ bytes = { workspace = true }
 compact_str = { workspace = true }
 dashmap = { workspace = true }
 jiff = { workspace = true }
+memchr = { workspace = true }
 parking_lot = { workspace = true }
 indexmap = { workspace = true }
 

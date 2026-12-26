@@ -380,6 +380,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "crc32c"
+version = "0.6.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7f132a176423ee852e8f0a35d43088d1850966b50745be818a88b76f64b1c6cb"
+dependencies = [
+ "rustc_version",
+]
+
+[[package]]
 name = "crc32fast"
 version = "1.5.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -484,6 +493,7 @@ dependencies = [
  "dashmap",
  "indexmap",
  "jiff",
+ "memchr",
  "parking_lot 0.13.0",
  "scalo",
  "schemars",
@@ -509,9 +519,8 @@ name = "dfe-archiver-io"
 version = "0.0.0"
 dependencies = [
  "async-trait",
- "compact_str",
+ "bytes",
  "dfe-archiver-core",
- "fs2",
  "futures",
  "humantime",
  "object_store",
@@ -519,11 +528,13 @@ dependencies = [
  "percent-encoding",
  "rand 0.10.5",
  "reqwest",
+ "rustix",
  "rustls",
  "scalo",
  "serde",
  "serde_json",
  "tokio",
+ "tokio-util",
  "tracing",
 ]
 
@@ -752,16 +763,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "afa489199eaffb1211795df1c6236ce1ad0d41a6fa45250add73e3b02420f06e"
 dependencies = [
  "percent-encoding",
-]
-
-[[package]]
-name = "fs2"
-version = "0.4.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9564fc758e15025b46aa6643b1b77d047d1a56a1aea6e01002ac0c7026876213"
-dependencies = [
- "libc",
- "winapi",
 ]
 
 [[package]]
@@ -2976,12 +2977,14 @@ dependencies = [
  "arc-swap",
  "base64 0.23.1",
  "bytes",
+ "crc32c",
  "crossbeam-epoch",
  "dashmap",
  "dirs",
  "dotenvy",
  "figment",
  "flate2",
+ "futures-util",
  "getrandom 0.4.4",
  "governor",
  "grippo",
@@ -3015,6 +3018,7 @@ dependencies = [
  "rustls-pki-types",
  "rustls-platform-verifier",
  "schemars",
+ "semver",
  "serde",
  "serde-saphyr",
  "serde_ignored",
@@ -3618,6 +3622,7 @@ dependencies = [
  "futures-sink",
  "libc",
  "pin-project-lite",
+ "slab",
  "tokio",
 ]
 

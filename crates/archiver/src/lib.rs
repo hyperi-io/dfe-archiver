@@ -18,7 +18,7 @@ pub mod config;
 pub mod contract;
 pub mod metrics;
 mod spool_limits;
-mod writers;
+mod spool_paths;
 
 pub use archiver::{Archiver, restart_required_changes};
 

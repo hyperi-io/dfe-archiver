@@ -7,8 +7,12 @@
 // Copyright:    (c) 2026 HYPERI PTY LIMITED
 
 use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 
+use crate::Error;
+use crate::archive::longest_key_tail;
 use crate::buffer::DEFAULT_SPOOL_DIR;
+use crate::routing::encoded_len;
 use scalo::compression::{Codec, Compression};
 use scalo::config::flat_env::{self, ApplyFlatEnv, Normalize};
 use scalo::config::sensitive::SensitiveString;
@@ -25,8 +29,7 @@ pub use scalo::dlq::DlqConfig;
 /// `ServiceRuntime` before the archiver exists, and are configured through the
 /// cascade (`DFE_ARCHIVER_MEMORY_*` for the guard, `--metrics-addr` /
 /// `METRICS_ADDR` / `DFE_ARCHIVER_METRICS__ADDRESS` for the listener,
-/// `DFE_ARCHIVER_SCALING__*` for the engine). A parallel `memory:` / `metrics:` /
-/// `scaling:` block here parsed, validated and reached nothing.
+/// `DFE_ARCHIVER_SCALING__*` for the engine).
 ///
 /// ## Hot-reload behavior
 ///
@@ -160,12 +163,22 @@ pub const SHORT_ROLL_INTERVAL_SECS: u64 = 300;
 /// record at receipt, which is `kafka.acknowledgements.enabled: false`.
 pub const DEFAULT_ROLL_INTERVAL_SECS: u64 = 3600;
 
+/// Where the intake spool lives under `buffer.spool_dir` when `grpc.spool.path`
+/// is unset.
+pub const INTAKE_SPOOL_DIR: &str = "intake";
+
 /// A roll interval above this, with offsets held, is warned about at startup.
 pub const HELD_OFFSETS_ROLL_WARN_SECS: u64 = 900;
 
 /// Approximate memory each held record costs: scalo's offset tracking plus the
 /// archive writer's own copy.
 pub const HELD_OFFSET_BYTES: u64 = 32;
+
+/// The longest object key S3, GCS and Azure accept, in bytes.
+pub const MAX_OBJECT_KEY_BYTES: usize = 1024;
+
+/// The longest path Linux opens, in bytes: `PATH_MAX` less its closing NUL.
+const MAX_FILE_PATH_BYTES: usize = 4095;
 
 impl Config {
     /// Whether records arrive on the Push listener rather than a broker.
@@ -190,16 +203,35 @@ impl Config {
         self.buffer.flush_bytes.saturating_add(record)
     }
 
-    /// Whether the Kafka consumer holds each offset until the archive file
-    /// holding its record completes.
+    /// Whether pushes are kept in the intake spool: only the direct transport
+    /// has one.
+    #[must_use]
+    pub fn spools_intake(&self) -> bool {
+        self.is_direct() && self.grpc.spool.enabled
+    }
+
+    /// Whether each record is held at its source until the archive file
+    /// holding it completes: the Kafka consumer keeps its offset, and the
+    /// direct transport's spool keeps the record.
     #[must_use]
     pub fn holds_offsets(&self) -> bool {
-        !self.is_direct() && self.kafka.acknowledgements.enabled
+        self.spools_intake() || (!self.is_direct() && self.kafka.acknowledgements.enabled)
+    }
+
+    /// The intake spool's directory: `grpc.spool.path` when set, otherwise one
+    /// beside the staged files, on the volume the deployment already mounts.
+    #[must_use]
+    pub fn intake_spool_dir(&self) -> PathBuf {
+        self.grpc.spool.path.as_ref().map_or_else(
+            || Path::new(&self.buffer.spool_dir).join(INTAKE_SPOOL_DIR),
+            PathBuf::from,
+        )
     }
 
     /// The roll interval in force: `archive.roll_interval_secs` when set,
     /// otherwise a default short enough to bound held-offset memory and, on
-    /// the direct transport, the records a kill loses from open files.
+    /// the direct transport with its spool off, the records a kill loses from
+    /// open files.
     #[must_use]
     pub fn roll_interval_secs(&self) -> u64 {
         self.archive
@@ -225,6 +257,25 @@ impl Config {
             fields.iter().map(|field| (*field).to_string()).collect()
         });
         routing
+    }
+
+    /// The most bytes a routed destination may take for the longest key under
+    /// it to stay within what the store, or the local filesystem, accepts.
+    #[must_use]
+    pub fn max_destination_bytes(&self) -> usize {
+        let (limit, base) = match Destination::parse(&self.archive.destination) {
+            Ok(Destination {
+                store: Store::File,
+                path,
+                ..
+            }) => (MAX_FILE_PATH_BYTES, path),
+            Ok(Destination { path, .. }) => (MAX_OBJECT_KEY_BYTES, path),
+            Err(_) => (MAX_OBJECT_KEY_BYTES, ""),
+        };
+        let base = encoded_len(base) + "/".len();
+        limit
+            .saturating_sub(base)
+            .saturating_sub(longest_key_tail(&self.archive, self.compression))
     }
 
     /// The roll interval when offsets are held for longer than
@@ -276,19 +327,57 @@ pub struct GrpcConfig {
     /// Records buffered from incoming RPCs before the sender is held.
     pub recv_buffer_size: usize,
 
-    /// Receive timeout in milliseconds (0 = non-blocking).
+    /// Milliseconds a receive waits for a first record. Must be above 0,
+    /// because an idle listener that never waits uses a whole core.
     pub recv_timeout_ms: u64,
 
     /// Maximum message size in bytes.
     pub max_message_size: usize,
 
-    /// The listener answers each push once its records are queued, with this
-    /// on or off: a record is released only when its archive file completes, at
-    /// the roll interval, long after any sender's deadline. So the archive copy
-    /// on this transport is at-most-once, and `enabled: false` only changes the
-    /// reason `pipeline_delivery_guarantee` reports, from `sink_cannot_confirm`
-    /// to `acks_disabled`.
+    /// With `spool` on, each push is answered once its records are on disk,
+    /// and this has to stay on. With it off, the listener answers once they
+    /// are queued in memory, with this on or off: a record is released only
+    /// when its archive file completes, at the roll interval, long after any
+    /// sender's deadline. The archive copy is then at-most-once, and
+    /// `enabled: false` only changes the reason `pipeline_delivery_guarantee`
+    /// reports, from `sink_cannot_confirm` to `acks_disabled`.
     pub acknowledgements: AcknowledgementsConfig,
+
+    /// Keep each pushed record on disk until its archive file is complete.
+    pub spool: GrpcSpoolConfig,
+}
+
+/// The disk spool of the direct transport.
+///
+/// A push is answered once its records are written and synced here, and they
+/// are removed once the archive files holding them are complete. A restart
+/// archives what is left, so a kill can duplicate records and lose none that
+/// were answered.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(default)]
+pub struct GrpcSpoolConfig {
+    /// Off by default: records wait in memory, and a kill loses them. On, the
+    /// directory has to outlive the pod for a lost pod's records to be kept,
+    /// and only one archiver may use it.
+    pub enabled: bool,
+
+    /// The spool's directory. Unset, it is `intake` under `buffer.spool_dir`.
+    pub path: Option<String>,
+
+    /// Bytes on disk, queued and set aside, past which pushes are refused as
+    /// `Unavailable`, until uploads free some. Unset, it is five ninths of the
+    /// spool budget, and `buffer.staged_bytes_cap` drops from eight ninths to
+    /// three. With no volume limit declared it is 5 GiB. Set it below the
+    /// volume's size, with room left for the staged and quarantined files
+    /// beside it.
+    pub max_bytes: Option<u64>,
+
+    /// Free bytes the spool's volume keeps, and it must be above 0. Pushes are
+    /// refused while less is free, and a volume smaller than this fails the
+    /// start. Unset, it is `buffer.min_free_spool_bytes` beside the staged
+    /// files, and with `path` set one ninth of that volume's own budget (1 GiB
+    /// with no limit declared).
+    pub min_free_bytes: Option<u64>,
 }
 
 impl Default for GrpcConfig {
@@ -301,6 +390,7 @@ impl Default for GrpcConfig {
             recv_timeout_ms: 100,
             max_message_size: 16 * 1024 * 1024,
             acknowledgements: AcknowledgementsConfig::default(),
+            spool: GrpcSpoolConfig::default(),
         }
     }
 }
@@ -448,21 +538,27 @@ pub struct ArchiveConfig {
     /// consumer holds offsets (`transport: kafka` with
     /// `kafka.acknowledgements.enabled`, the default) or on `transport: grpc`,
     /// and 3600 otherwise. Every record in an open file keeps about 32 bytes
-    /// of held offset in memory until the file completes, and on `grpc` a kill
-    /// loses what the open files hold. A configured value always wins, and
-    /// one above 900 with offsets held logs a warning at startup.
+    /// of held offset in memory until the file completes, and on `grpc` with
+    /// `grpc.spool` off a kill loses what the open files hold. A configured
+    /// value always wins, and one above 900 with offsets held logs a warning
+    /// at startup.
     pub roll_interval_secs: Option<u64>,
 
     /// Multipart upload chunk size in bytes (min 5MB for S3 compatibility)
     pub multipart_chunk_size: usize,
 
     /// Maximum number of archive writers open at once, one per routing
-    /// destination, evicted ones still closing included. At the cap the
-    /// least recently used writer is evicted and closed in the background,
-    /// and a write for a new destination waits for that close. Caps file
-    /// handles and bounds `dfe_archiver_unique_destinations` on
-    /// high-cardinality keys such as per-org routing.
+    /// destination. At the cap a write for a new destination first closes
+    /// the least recently used writer. Caps file handles and bounds
+    /// `dfe_archiver_unique_destinations` on high-cardinality keys such as
+    /// per-org routing.
     pub max_writers: usize,
+
+    /// Batches written at once across destinations, and files closed at once
+    /// when every file closes: at shutdown, or as the intake spool replays on
+    /// a full disk. Each write compresses one flush in memory, so a small
+    /// memory limit or a high `compression.level` wants fewer. Must be above 0.
+    pub max_concurrent_writes: usize,
 
     /// S3-specific configuration
     pub s3: Option<S3Config>,
@@ -490,18 +586,74 @@ impl ArchiveConfig {
     /// Used as the `backend` label on sink metrics.
     #[must_use]
     pub fn backend_name(&self) -> &'static str {
-        if self.destination.starts_with("s3://") {
-            "s3"
-        } else if self.destination.starts_with("gs://") || self.destination.starts_with("gcs://") {
-            "gcs"
-        } else if self.destination.starts_with("az://") || self.destination.starts_with("azure://")
-        {
-            "azure"
-        } else if self.destination.starts_with("minio://") {
-            "minio"
-        } else {
-            "file"
+        match Destination::parse(&self.destination).map(|destination| destination.store) {
+            Ok(Store::S3) => "s3",
+            Ok(Store::Minio) => "minio",
+            Ok(Store::Gcs) => "gcs",
+            Ok(Store::Azure) => "azure",
+            Ok(Store::File) | Err(_) => "file",
         }
+    }
+}
+
+/// Where an `archive.destination` writes, by its scheme.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Store {
+    /// A local directory: `file://`, or no scheme.
+    File,
+    /// `s3://`
+    S3,
+    /// `minio://`
+    Minio,
+    /// `gs://` or `gcs://`
+    Gcs,
+    /// `az://` or `azure://`
+    Azure,
+}
+
+/// An `archive.destination` taken apart.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Destination<'a> {
+    pub store: Store,
+    /// The bucket or container, empty for a local directory.
+    pub bucket: &'a str,
+    /// The local directory, or the prefix inside the bucket.
+    pub path: &'a str,
+}
+
+impl<'a> Destination<'a> {
+    /// Read `destination`.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Config`] for a URL whose scheme names no store. Read as a local
+    /// path it would archive into a directory of that name on the pod's own disk.
+    pub fn parse(destination: &'a str) -> crate::Result<Self> {
+        let (store, rest) = match destination.split_once("://") {
+            None => (Store::File, destination),
+            Some(("file", path)) => (Store::File, path),
+            Some(("s3", rest)) => (Store::S3, rest),
+            Some(("minio", rest)) => (Store::Minio, rest),
+            Some(("gs" | "gcs", rest)) => (Store::Gcs, rest),
+            Some(("az" | "azure", rest)) => (Store::Azure, rest),
+            Some(_) => {
+                return Err(Error::Config(format!(
+                    "unsupported archive.destination scheme in '{destination}' \
+                     (supported: file://, s3://, minio://, gs://, gcs://, az://, azure://, \
+                     or a bare local path)"
+                )));
+            }
+        };
+        let (bucket, path) = if store == Store::File {
+            ("", rest)
+        } else {
+            rest.split_once('/').unwrap_or((rest, ""))
+        };
+        Ok(Self {
+            store,
+            bucket,
+            path,
+        })
     }
 }
 
@@ -517,6 +669,7 @@ impl Default for ArchiveConfig {
             roll_interval_secs: None,
             multipart_chunk_size: 8 * 1024 * 1024, // 8MB
             max_writers: 1024,
+            max_concurrent_writes: 64,
             s3: None,
             gcs: None,
             azure: None,
@@ -603,13 +756,17 @@ pub struct BufferConfig {
     /// Staged bytes past which intake pauses, and it must be above 0. Unset,
     /// it is eight ninths of the spool budget, which is 90% of the size limit
     /// the deployment declares for the volume under `spool_dir` (8 GiB on the
-    /// 10Gi default). With no limit declared it is 8 GiB. Past the volume's
-    /// limit kubelet evicts the pod.
+    /// 10Gi default). With no limit declared it is 8 GiB. With `grpc.spool`
+    /// on it is three ninths, or 3 GiB. Past the volume's limit kubelet evicts
+    /// the pod.
     pub staged_bytes_cap: Option<u64>,
 
-    /// Free bytes the spool volume needs at startup when staging holds
-    /// nothing to upload. Unset, it is one ninth of the spool budget (1 GiB on
-    /// the 10Gi default), or 1 GiB with no declared limit.
+    /// Free bytes the volume under `spool_dir` needs at startup when staging
+    /// holds nothing to upload and the intake spool nothing to archive. Unset,
+    /// it is one ninth of the spool budget (1 GiB on the 10Gi default), or
+    /// 1 GiB with no declared limit. With `grpc.spool` on it must be above 0,
+    /// and it is what `grpc.spool.min_free_bytes` takes when the spool shares
+    /// this volume.
     pub min_free_spool_bytes: Option<u64>,
 
     /// Bytes the quarantine directory under `uploads/` may hold before a file
@@ -641,13 +798,16 @@ pub struct RoutingConfig {
     pub mode: String,
 
     /// Field paths for expression-based routing (dot notation)
-    /// e.g., [`_org_id`, `tags.event_type`]. Unset, they are `[_org_id]` on
-    /// `transport: kafka` and `[_source, _org_id]` on `transport: grpc`.
+    /// e.g., [`_org_id`, `tags.category`]. Unset, they are `[_org_id]` on
+    /// `transport: kafka` and `[_source, _org_id]` on `transport: grpc`. Each
+    /// combination of values gets a file of its own, so pick fields with few
+    /// distinct values.
     pub expression_fields: Option<Vec<String>>,
 
-    /// Path segment for a field the record does not carry or carries blank, and
-    /// the destination of a record with no topic under `mode: topic`. `default`
-    /// is the deployment default org that `_org_id` takes when no sender set one.
+    /// Path segment for a field the record does not carry, carries blank or
+    /// carries too long to name a folder, and the destination of a record with
+    /// no topic under `mode: topic`. `default` is the deployment default org
+    /// that `_org_id` takes when no sender set one.
     pub default_segment: String,
 }
 
@@ -890,33 +1050,34 @@ mod tests {
         assert_eq!(config.max_block_bytes(), usize::MAX);
     }
 
-    /// The backend label follows the destination's scheme, the way the
-    /// backend itself is chosen, whatever store sections the file also holds.
+    /// A destination's scheme picks its store and its label, and a scheme no
+    /// store has is refused rather than read as a local path.
     #[test]
-    fn the_backend_label_follows_the_destination_scheme() {
-        let minio = MinioConfig {
-            endpoint: "minio:9000".to_string(),
-            access_key: "key".to_string(),
-            secret_key: SensitiveString::from("secret"),
-            bucket: "archive".to_string(),
-            use_ssl: false,
-        };
-        for (destination, label) in [
-            ("s3://bucket/prefix", "s3"),
-            ("gs://bucket/prefix", "gcs"),
-            ("gcs://bucket/prefix", "gcs"),
-            ("az://container/prefix", "azure"),
-            ("azure://container/prefix", "azure"),
-            ("minio://bucket/prefix", "minio"),
-            ("file:///var/data/archive", "file"),
-            ("/var/data/archive", "file"),
+    fn a_destination_is_read_by_its_scheme() {
+        for (destination, label, bucket, path) in [
+            ("s3://bucket/a/b", "s3", "bucket", "a/b"),
+            ("s3://bucket", "s3", "bucket", ""),
+            ("gs://bucket/prefix", "gcs", "bucket", "prefix"),
+            ("gcs://bucket/prefix", "gcs", "bucket", "prefix"),
+            ("az://container/prefix", "azure", "container", "prefix"),
+            ("azure://container/prefix", "azure", "container", "prefix"),
+            ("minio://bucket/prefix", "minio", "bucket", "prefix"),
+            ("file:///var/data/archive", "file", "", "/var/data/archive"),
+            ("/var/data/archive", "file", "", "/var/data/archive"),
         ] {
+            let read = Destination::parse(destination).expect(destination);
+            assert_eq!((read.bucket, read.path), (bucket, path), "{destination}");
             let config = ArchiveConfig {
                 destination: destination.to_string(),
-                minio: Some(minio.clone()),
                 ..ArchiveConfig::default()
             };
             assert_eq!(config.backend_name(), label, "{destination}");
+        }
+        for destination in ["ftp://host/path", "S3://bucket", "://bucket"] {
+            assert!(
+                matches!(Destination::parse(destination), Err(Error::Config(_))),
+                "{destination}"
+            );
         }
     }
 }

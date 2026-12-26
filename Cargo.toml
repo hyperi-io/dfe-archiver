@@ -91,11 +91,12 @@ parking_lot = ">=0.13.0, <0.14"
 rayon = ">=1.12, <2"
 dashmap = ">=6.2.1, <7"
 compact_str = ">=0.10, <0.11"
-fs2 = ">=0.4.3, <0.5"
 indexmap = ">=2.15.0, <3"
 lru = ">=0.19.2, <0.20"
+memchr = ">=2.8.4, <3"
 metrics = ">=0.24.6, <0.25"
 percent-encoding = ">=2.3.2, <3"
+rustix = { version = ">=1.1.6, <2", features = ["fs"] }
 
 clap = { version = ">=4.6.10, <5", features = ["derive", "env"] }
 
@@ -115,7 +116,6 @@ tempfile = ">=3.27, <4"
 # Scoped env-var set/restore without the workspace-forbidden `unsafe`.
 temp-env = ">=0.3.6, <0.4"
 criterion = { version = ">=0.8.2, <0.9", features = ["html_reports", "async_tokio"] }
-proptest = ">=1.12.0, <2"
 walkdir = ">=3.1.1, <4"
 reqwest = ">=0.13.5, <0.14"
 rcgen = { version = ">=0.14.12, <0.15", default-features = false, features = ["aws_lc_rs", "pem"] }

@@ -6,13 +6,14 @@
 // License:      BUSL-1.1
 // Copyright:    (c) 2026 HYPERI PTY LIMITED
 
-use crate::types::{KafkaMessage, KafkaOffset};
+use crate::types::KafkaMessage;
 use bytes::Bytes;
 use compact_str::CompactString;
 use dashmap::DashMap;
 use indexmap::IndexMap;
 use parking_lot::Mutex;
 use scalo::metrics::FlushTrigger;
+use scalo::transport::KafkaToken;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::Instant;
 use tracing::{debug, trace};
@@ -35,9 +36,10 @@ pub struct TieredBufferConfig {
     /// size (default 100,000).
     pub hot_buffer_records: usize,
 
-    /// Bytes every destination's hot buffer may hold together. Past it the
-    /// largest buffers flush first, so `hot_buffer_size` is a ceiling per
-    /// destination rather than a figure multiplied by the destination count.
+    /// Bytes every destination's hot buffer may hold together, each record's
+    /// offset included. Past it the largest buffers flush first, so
+    /// `hot_buffer_size` is a ceiling per destination rather than a figure
+    /// multiplied by the destination count.
     pub max_hot_bytes: usize,
 
     /// Flush age for hot buffers (seconds)
@@ -56,12 +58,15 @@ impl Default for TieredBufferConfig {
     }
 }
 
+/// What a hot buffer keeps beside each record: its offset and where it ends.
+const RECORD_INDEX_BYTES: usize = size_of::<KafkaToken>() + size_of::<usize>();
+
 /// Hot buffer for a single destination (Tier 1).
 /// Appends payload+newline directly during push to avoid a separate
 /// serialisation phase at flush time. Flush is a zero-cost `std::mem::take`.
 struct HotBuffer {
     data: Vec<u8>,
-    offsets: Vec<KafkaOffset>,
+    offsets: Vec<KafkaToken>,
     record_ends: Vec<usize>,
     record_count: usize,
     first_record_at: Instant,
@@ -79,7 +84,7 @@ impl HotBuffer {
         }
     }
 
-    fn push(&mut self, payload: &[u8], offset: KafkaOffset) {
+    fn push(&mut self, payload: &[u8], offset: KafkaToken) {
         if self.is_empty() {
             self.first_record_at = Instant::now();
         }
@@ -105,6 +110,11 @@ impl HotBuffer {
 
     fn size(&self) -> usize {
         self.data.len()
+    }
+
+    /// The memory its records take, where each ends and its offset included.
+    fn held(&self) -> usize {
+        self.data.len() + self.record_count * RECORD_INDEX_BYTES
     }
 
     fn age_secs(&self) -> u64 {
@@ -157,9 +167,9 @@ pub struct StagedBatch {
     /// retried passes the same bytes again without copying them.
     pub data: Bytes,
 
-    /// Offsets of the batch's records, released once the file they are
+    /// Commit tokens of the batch's records, released once the file they are
     /// written into completes
-    pub offsets: Vec<KafkaOffset>,
+    pub offsets: Vec<KafkaToken>,
 
     /// Where each record ends in `data`, just past its newline, in the order
     /// of `offsets`. A payload may itself hold a newline, so `data` alone
@@ -177,16 +187,19 @@ impl StagedBatch {
     /// Each record as it arrived, without the newline the buffer appended,
     /// in the order of `offsets`.
     pub fn records(&self) -> impl Iterator<Item = &[u8]> {
-        let mut start = 0;
-        self.record_ends.iter().map(move |&end| {
-            let record = self
-                .data
-                .get(start..end.saturating_sub(1))
-                .unwrap_or_default();
-            start = end;
-            record
-        })
+        split_records(&self.data, &self.record_ends)
     }
+}
+
+/// Each record of a block's `data`, without the newline after it, by the
+/// `ends` it was buffered with.
+pub fn split_records<'a>(data: &'a [u8], ends: &[usize]) -> impl Iterator<Item = &'a [u8]> {
+    let mut start = 0;
+    ends.iter().map(move |&end| {
+        let record = data.get(start..end.saturating_sub(1)).unwrap_or_default();
+        start = end;
+        record
+    })
 }
 
 /// Tiered buffer manager
@@ -254,7 +267,7 @@ impl TieredBufferManager {
                 );
                 self.stats
                     .current_hot_bytes
-                    .fetch_sub(buffer.size(), Ordering::Relaxed);
+                    .fetch_sub(buffer.held(), Ordering::Relaxed);
                 batches_to_write.push(buffer.drain(evict_key, FlushTrigger::Eviction));
                 self.stats
                     .hot_buffer_evictions
@@ -269,12 +282,12 @@ impl TieredBufferManager {
             HotBuffer::new()
         });
 
-        let payload_size = payload.len() + 1; // payload + newline
+        let record_size = payload.len() + 1 + RECORD_INDEX_BYTES; // payload + newline
         entry.push(&payload, offset);
         drop(payload); // free Kafka allocation immediately
         self.stats
             .current_hot_bytes
-            .fetch_add(payload_size, Ordering::Relaxed);
+            .fetch_add(record_size, Ordering::Relaxed);
 
         trace!(
             destination = %key,
@@ -301,7 +314,7 @@ impl TieredBufferManager {
                 bytes = entry.size(),
                 "Hot buffer flush"
             );
-            let flush_bytes = entry.size();
+            let flush_bytes = entry.held();
             let batch = entry.drain(key, trigger);
             self.stats
                 .current_hot_bytes
@@ -323,7 +336,7 @@ impl TieredBufferManager {
                 .hot_buffers
                 .iter()
                 .filter(|entry| !entry.is_empty())
-                .max_by_key(|entry| entry.size())
+                .max_by_key(|entry| entry.held())
                 .map(|entry| entry.key().clone());
             let Some(key) = largest else {
                 break;
@@ -331,7 +344,7 @@ impl TieredBufferManager {
             let Some(mut entry) = self.hot_buffers.get_mut(&key) else {
                 break;
             };
-            let bytes = entry.size();
+            let bytes = entry.held();
             debug!(
                 destination = %key,
                 bytes,
@@ -363,7 +376,7 @@ impl TieredBufferManager {
                 );
                 self.stats
                     .current_hot_bytes
-                    .fetch_sub(entry.size(), Ordering::Relaxed);
+                    .fetch_sub(entry.held(), Ordering::Relaxed);
                 batches.push(entry.drain(key.clone(), FlushTrigger::Shutdown));
             }
         }
@@ -388,7 +401,7 @@ impl TieredBufferManager {
                 );
                 self.stats
                     .current_hot_bytes
-                    .fetch_sub(entry.size(), Ordering::Relaxed);
+                    .fetch_sub(entry.held(), Ordering::Relaxed);
                 batches.push(entry.drain(key, FlushTrigger::Age));
             }
         }
@@ -418,7 +431,7 @@ impl TieredBufferManager {
     /// from the running total.
     #[cfg(test)]
     fn held_bytes(&self) -> usize {
-        self.hot_buffers.iter().map(|entry| entry.size()).sum()
+        self.hot_buffers.iter().map(|entry| entry.held()).sum()
     }
 }
 
@@ -577,12 +590,9 @@ mod tests {
         }
         let batches = manager.flush_all();
         assert_eq!(batches[0].offsets.len(), 5);
-        for (i, offset) in batches[0].offsets.iter().enumerate() {
-            #[allow(clippy::cast_possible_wrap)]
-            {
-                assert_eq!(offset.offset(), i as i64);
-            }
-            assert_eq!(offset.topic(), "topic");
+        for (offset, token) in (0..).zip(&batches[0].offsets) {
+            assert_eq!(token.offset, offset);
+            assert_eq!(&*token.topic, "topic");
         }
     }
 
@@ -638,7 +648,7 @@ mod tests {
 
         let mut offsets: Vec<i64> = batches
             .iter()
-            .flat_map(|batch| batch.offsets.iter().map(KafkaOffset::offset))
+            .flat_map(|batch| batch.offsets.iter().map(|token| token.offset))
             .collect();
         offsets.sort_unstable();
         assert_eq!(
@@ -656,12 +666,35 @@ mod tests {
         );
     }
 
+    /// Small records take more memory for their offsets than for their bytes,
+    /// and the cap bounds the two together.
+    #[test]
+    fn the_cap_counts_the_offset_kept_with_each_record() {
+        const CAP: usize = 64 * 1024;
+        let mut config = config_with(10, 1024 * 1024);
+        config.max_hot_bytes = CAP;
+        let manager = TieredBufferManager::new(config);
+
+        let flushed = (0..50_000)
+            .map(|offset| manager.push("dest", make_message(b"{}", "t", offset)))
+            .find(|batches| !batches.is_empty())
+            .expect("the cap flushes a buffer far short of its flush size");
+
+        let record = b"{}\n".len() + size_of::<KafkaToken>() + size_of::<usize>();
+        assert_eq!(
+            flushed[0].record_count,
+            CAP / record + 1,
+            "flushed by the first record past the cap"
+        );
+    }
+
     /// At the cap the largest buffer flushes, and a smaller one keeps filling.
     #[test]
     fn the_largest_buffer_flushes_first_at_the_cap() {
+        let record = b"123456789\n".len() + RECORD_INDEX_BYTES;
         let mut config = config_with(10, 1024 * 1024);
-        // Four records of ten bytes pass it.
-        config.max_hot_bytes = 39;
+        // The fourth record passes it.
+        config.max_hot_bytes = 4 * record - 1;
         let manager = TieredBufferManager::new(config);
 
         for offset in 0..3 {
@@ -675,7 +708,7 @@ mod tests {
         assert_eq!(flushed[0].trigger, FlushTrigger::Size);
         assert_eq!(
             manager.held_bytes(),
-            10,
+            record,
             "the small buffer keeps its record"
         );
     }
@@ -704,27 +737,44 @@ mod tests {
         assert_eq!(manager.stats().current_hot_bytes, manager.held_bytes());
     }
 
+    /// A buffer's age runs from the first record it holds, so an idle spell
+    /// before that record doesn't count and a later record doesn't restart it.
     #[test]
-    fn a_first_record_after_an_idle_spell_waits_for_its_batch() {
+    fn a_buffer_ages_from_its_first_record() {
         let mut config = config_with(10, 1024 * 1024);
         config.hot_buffer_age_secs = 30;
         let manager = TieredBufferManager::new(config);
+        let a_minute_passes = || {
+            manager
+                .hot_buffers
+                .get_mut("dest")
+                .expect("a drained buffer stays")
+                .first_record_at = Instant::now()
+                .checked_sub(Duration::from_secs(60))
+                .expect("the host has been up for a minute");
+        };
         let before = manager.push("dest", make_message(b"before", "t", 0));
         assert!(before.is_empty());
         manager.flush_all();
-        let minute_ago = Instant::now()
-            .checked_sub(Duration::from_secs(60))
-            .expect("the host has been up for a minute");
-        manager
-            .hot_buffers
-            .get_mut("dest")
-            .expect("a drained buffer stays")
-            .first_record_at = minute_ago;
+        a_minute_passes();
 
         let pushed = manager.push("dest", make_message(b"after", "t", 1));
         assert!(pushed.is_empty(), "the first record flushed on its own");
         assert!(manager.flush_aged().is_empty());
-        assert_eq!(manager.flush_all()[0].record_count, 1);
+
+        a_minute_passes();
+        let pushed = manager.push("dest", make_message(b"later", "t", 2));
+        assert_eq!(pushed.len(), 1, "the second record restarted the age");
+        assert_eq!(pushed[0].record_count, 2);
+        assert_eq!(pushed[0].trigger, FlushTrigger::Age);
+
+        let pushed = manager.push("dest", make_message(b"quiet", "t", 3));
+        assert!(pushed.is_empty());
+        a_minute_passes();
+        let aged = manager.flush_aged();
+        assert_eq!(aged.len(), 1, "no later record, so the timer flushes it");
+        assert_eq!(aged[0].record_count, 1);
+        assert_eq!(aged[0].trigger, FlushTrigger::Age);
     }
 
     /// No more than `max_hot_buffers` destinations buffer at once, and the

@@ -7,16 +7,11 @@
 // Copyright:    (c) 2026 HYPERI PTY LIMITED
 
 // Runs against LocalStack, so the S3 write path is exercised with no AWS
-// account and no manual setup -- just Docker. `common::acquire_s3` prefers a
-// live bucket when DFE_ARCHIVER_S3_BUCKET comes with credentials.
+// account, only Docker. `common::acquire_s3` prefers a live bucket when
+// DFE_ARCHIVER_S3_BUCKET comes with credentials. `at_least_once.rs` covers the
+// `minio://` destination.
 //
-// LocalStack rather than the dev-stack MinIO: the rest of the fleet already
-// standardises on it, and a per-test container cleans itself up where a shared
-// compose service cannot. `minio.rs` still covers `new_minio`, which is its own
-// code path.
-//
-// These are deliberately NOT #[ignore]d. Ignoring them is what kept the S3
-// backend at zero automated coverage.
+// Never #[ignore] these: no other test writes to an `s3://` store.
 
 #[allow(unused_imports)]
 use crate::common;
@@ -143,7 +138,7 @@ async fn test_s3_archive_roundtrip() {
     writer.close().await.expect("close");
     common::upload_closed(&mut writer).await;
 
-    // A clean close proves nothing if nothing reads the object back.
+    // A clean close alone doesn't show the object landed.
     let verify = ObjectStoreBackend::new_s3(
         &s3.config,
         &StoreTransport::default(),

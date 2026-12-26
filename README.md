@@ -35,7 +35,7 @@ Without a writable spool directory the archiver does not start, and the default,
 
 ## Configuration
 
-Settings load through a cascade: `DFE_ARCHIVER_*` environment variables, then `.env` (read only when no config file is named), then the config file, then defaults. `--config` names the file, and the other flags set logging and the metrics address ([docs/configuration.md](docs/configuration.md#scalo-runtime-variables)). The pipeline reads its config at startup, so a change to any section below but `kafka.batch_size` takes a restart, and a reload logs the sections that need one. Keys nest on two underscores (`DFE_ARCHIVER_GRPC__LISTEN`), and the common ones have a short name (`DFE_ARCHIVER_KAFKA_BROKERS`).
+Settings load through a cascade: `DFE_ARCHIVER_*` environment variables, then the config file, then defaults. With no config file named, `.env` fills in what the environment doesn't set. `--config` names the file, and the other flags set logging and the metrics address ([docs/configuration.md](docs/configuration.md#scalo-runtime-variables)). The pipeline reads its config at startup, so a change to any section below but `kafka.batch_size` takes a restart, and a reload logs the sections that need one. Keys nest on two underscores (`DFE_ARCHIVER_GRPC__LISTEN`), and the common ones have a short name (`DFE_ARCHIVER_KAFKA_BROKERS`).
 
 | Key | What it sets | Default |
 |-----|--------------|---------|
@@ -44,7 +44,8 @@ Settings load through a cascade: `DFE_ARCHIVER_*` environment variables, then `.
 | `archive.destination` | `file:///path`, `s3://bucket/prefix`, `minio://bucket/prefix`, `gs://bucket/prefix` or `az://container/prefix` | none, idles |
 | `compression.codec` | `zstd`, `lz4`, `snappy`, `gzip` or `none` | `zstd` |
 | `archive.roll_size_bytes`, `archive.roll_interval_secs` | When a file closes | 1 GiB, and 300 s when Kafka offsets are held or on `grpc`, else 3600 |
-| `buffer.spool_dir` and its three caps | Where staged uploads wait, and how much disk they may take | `/var/spool/dfe/archiver`, and 80%, 10% and 10% of the volume's declared size limit |
+| `grpc.spool` | Keep pushed records on disk until their file completes | off |
+| `buffer.spool_dir` and its three caps | Where staged uploads wait, and how much disk they may take | `/var/spool/dfe/archiver`, and 80%, 10% and 10% of its volume |
 
 Each store takes a block (`archive.s3`, `archive.minio`, `archive.gcs`, `archive.azure`) for the endpoint and credentials. [docs/config-schema.yaml](docs/config-schema.yaml) lists every archiver key with its type and default, and [docs/configuration.md](docs/configuration.md) the cascade and every environment variable.
 
@@ -82,13 +83,14 @@ archive:
 
 ## Documentation
 
-- [docs/archiving.md](docs/archiving.md): what a file holds, where it goes, how long it stays and how to restore.
+- [docs/archiving.md](docs/archiving.md): what a file holds, where it goes, retention and restore.
 - [docs/internals.md](docs/internals.md): the pipeline, buffers and writers, rolling and scaling.
 - [docs/storage.md](docs/storage.md): routing, compression and the storage backends.
 - [docs/delivery.md](docs/delivery.md): at-least-once delivery, the DLQ, shutdown, restart and disk protection.
+- [docs/intake-spool.md](docs/intake-spool.md): how `grpc` intake keeps pushed records on disk.
 - [docs/configuration.md](docs/configuration.md): the config cascade and every environment variable.
 - [docs/metrics.md](docs/metrics.md): every metric the archiver records itself.
-- [docs/architecture.md](docs/architecture.md): the parts, how a record flows through them, and why it is built this way.
+- [docs/architecture.md](docs/architecture.md): the parts, how a record flows through them, and why.
 - [docs/design.md](docs/design.md): how it is built and released, and the decisions behind it.
 - [docs/testing.md](docs/testing.md): the test tiers and the containers they start.
 

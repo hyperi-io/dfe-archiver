@@ -7,8 +7,12 @@
 // Copyright:    (c) 2026 HYPERI PTY LIMITED
 
 use dfe_archiver_core::archive::{PATH_TEMPLATE_PLACEHOLDERS, unknown_placeholders};
-use dfe_archiver_core::config::{Config, ENV_PREFIX, TRANSPORT_GRPC, TRANSPORT_KAFKA};
+use dfe_archiver_core::config::{
+    BufferConfig, Config, Destination, ENV_PREFIX, GrpcConfig, TRANSPORT_GRPC, TRANSPORT_KAFKA,
+};
+use dfe_archiver_core::routing::encoded_len;
 use dfe_archiver_core::{Error, Result};
+use dfe_archiver_io::MAX_SPOOLED_RECORD_BYTES;
 use scalo::compression::{Accepts, Codec};
 use tracing::info;
 
@@ -114,6 +118,14 @@ pub fn validate_config(config: &Config) -> Result<()> {
                 "grpc.listen is required when transport is 'grpc'".to_string(),
             ));
         }
+        if config.grpc.recv_timeout_ms == 0 {
+            return Err(Error::Config(
+                "grpc.recv_timeout_ms must be at least 1: at 0 a receive returns at once, \
+                 and an idle listener uses a whole core"
+                    .to_string(),
+            ));
+        }
+        require_spool(&config.grpc, &config.buffer)?;
     } else {
         if config.kafka.brokers.is_empty() {
             return Err(Error::Config("kafka.brokers cannot be empty".to_string()));
@@ -151,6 +163,8 @@ pub fn validate_config(config: &Config) -> Result<()> {
             "buffer.spool_dir cannot be empty".to_string(),
         ));
     }
+
+    Destination::parse(&config.archive.destination)?;
 
     // An unsupported placeholder is not substituted and not dropped: it reaches
     // the object store as literal braces in the key, baked into every object
@@ -204,9 +218,68 @@ pub fn validate_config(config: &Config) -> Result<()> {
         ));
     }
 
+    require_key_room(config)?;
     require_dlq_topic_names(config)?;
 
     Ok(())
+}
+
+/// Refuse a layout whose key is too long before a record adds to it: with
+/// every folder at `routing.default_segment` no file could be opened.
+fn require_key_room(config: &Config) -> Result<()> {
+    let routing = config.effective_routing();
+    let folders = if routing.mode == "expression" {
+        routing.expression_fields.as_ref().map_or(1, Vec::len)
+    } else {
+        1
+    };
+    let shortest = folders * (encoded_len(&routing.default_segment) + 1) - 1;
+    let room = config.max_destination_bytes();
+    if shortest > room {
+        return Err(Error::Config(format!(
+            "archive.destination and archive.path_template leave {room} bytes for the routed folders, and routing.default_segment in each takes {shortest}: shorten one of them"
+        )));
+    }
+    Ok(())
+}
+
+/// Refuse an intake spool that could take no push, or would answer a push it
+/// had not kept.
+fn require_spool(grpc: &GrpcConfig, buffer: &BufferConfig) -> Result<()> {
+    let spool = &grpc.spool;
+    if !spool.enabled {
+        return Ok(());
+    }
+    let fault = if !grpc.acknowledgements.enabled {
+        "grpc.spool.enabled needs grpc.acknowledgements.enabled: a push is answered once the spool holds it"
+            .to_string()
+    } else if spool
+        .path
+        .as_ref()
+        .is_some_and(|path| path.trim().is_empty())
+    {
+        "grpc.spool.path cannot be empty: leave it unset for the default".to_string()
+    } else if spool.max_bytes == Some(0) {
+        "grpc.spool.max_bytes must be greater than 0: pushes are refused once the spool reaches it"
+            .to_string()
+    } else if let Some(key) = [
+        ("grpc.spool.min_free_bytes", spool.min_free_bytes),
+        ("buffer.min_free_spool_bytes", buffer.min_free_spool_bytes),
+    ]
+    .into_iter()
+    .find_map(|(key, set)| (set == Some(0)).then_some(key))
+    {
+        format!(
+            "{key} must be greater than 0 with grpc.spool.enabled: a spool that fills its volume leaves no room for the archive files that empty it"
+        )
+    } else if grpc.max_message_size > MAX_SPOOLED_RECORD_BYTES {
+        format!(
+            "grpc.max_message_size cannot pass {MAX_SPOOLED_RECORD_BYTES} with grpc.spool.enabled: a larger record does not fit one spool entry"
+        )
+    } else {
+        return Ok(());
+    };
+    Err(Error::Config(fault))
 }
 
 /// Refuse a zero for a count the pipeline cannot run at zero.
@@ -232,6 +305,11 @@ fn require_counts(config: &Config) -> Result<()> {
             config.buffer.writer_parallelism,
             "buffer.writer_parallelism",
             "how many object-store uploads run at once",
+        ),
+        (
+            config.archive.max_concurrent_writes,
+            "archive.max_concurrent_writes",
+            "how many batches are written at once, and files closed at once when every file closes",
         ),
     ] {
         if value == 0 {
@@ -481,12 +559,14 @@ mod tests {
     /// naming the variable. A name in another case reads as that codec.
     #[test]
     fn an_unknown_codec_in_the_environment_is_refused() {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let path = dir.path().join("config.yaml");
+        std::fs::write(&path, "kafka:\n  brokers: [\"localhost:9092\"]\n").expect("write config");
+        let path = path.display().to_string();
         let name = format!("{ENV_PREFIX}_COMPRESSION_CODEC");
         for (value, valid) in [("gzip", true), ("GZIP", true), ("", true), ("gzp", false)] {
-            let result =
-                temp_env::with_var(&name, Some(value), || refuse_unknown_codec_env(ENV_PREFIX));
-            match result {
-                Ok(()) => assert!(valid, "{value:?} accepted"),
+            match temp_env::with_var(&name, Some(value), || load_config(Some(&path))) {
+                Ok(_) => assert!(valid, "{value:?} accepted"),
                 Err(e) => {
                     assert!(!valid, "{value:?}: {e}");
                     assert!(e.to_string().contains(&name), "{e}");
@@ -523,9 +603,8 @@ mod tests {
         }
     }
 
-    /// The compression block takes `codec` and `level` and nothing else, and
-    /// reads the codec in lower case, so a key the setting no longer has or a
-    /// spelling it doesn't know stops the load at that name.
+    /// The compression block takes `codec`, in lower case, and `level`. Any
+    /// other key or spelling stops the load at that name.
     #[test]
     fn a_compression_block_with_an_unknown_key_or_codec_fails_the_load() {
         let dir = tempfile::TempDir::new().expect("temp dir");
@@ -549,8 +628,7 @@ mod tests {
         }
     }
 
-    /// An unset level takes the codec's default, so a file that names only a
-    /// codec gets gzip 6 where it once got 3.
+    /// An unset level takes the named codec's default, not zstd's.
     #[test]
     fn a_compression_block_naming_only_a_codec_takes_the_codecs_default_level() {
         let dir = tempfile::TempDir::new().expect("temp dir");
@@ -621,6 +699,16 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_destination_no_store_answers_to_fails() {
+        let mut config = Config::default();
+        config.kafka.brokers = vec!["localhost:9092".to_string()];
+        config.archive.destination = "ftp://host/archive".to_string();
+
+        let err = validate_config(&config).expect_err("ftp:// names no store");
+        assert!(err.to_string().contains("archive.destination"), "{err}");
+    }
+
     /// With no topics named the bus form discovers every topic `topic_exclude` keeps, so a destination is all it needs.
     #[test]
     fn test_the_bus_form_has_work_with_or_without_topics() {
@@ -682,6 +770,81 @@ mod tests {
         validate_config(&config).expect("a direct config with no grpc block is valid");
         assert_eq!(config.grpc.listen.as_deref(), Some("0.0.0.0:6000"));
         assert_eq!(config.grpc.listen_tls, None, "no section serves plaintext");
+    }
+
+    /// A spool that could take no push, or whose pushes are answered before it
+    /// holds them, is refused with the key to change.
+    #[test]
+    fn an_intake_spool_that_cannot_keep_a_push_is_refused() {
+        let cases = [
+            ("spool: {enabled: true}", None),
+            (
+                "spool: {enabled: true, path: /data/intake, max_bytes: 1}",
+                None,
+            ),
+            ("spool: {enabled: true}, max_message_size: 66060288", None),
+            (
+                "spool: {enabled: true}, max_message_size: 66060289",
+                Some("grpc.max_message_size"),
+            ),
+            (
+                "spool: {enabled: true}, acknowledgements: {enabled: false}",
+                Some("grpc.acknowledgements.enabled"),
+            ),
+            ("spool: {enabled: true, path: ' '}", Some("grpc.spool.path")),
+            (
+                "spool: {enabled: true, max_bytes: 0}",
+                Some("grpc.spool.max_bytes"),
+            ),
+            (
+                "spool: {enabled: true, min_free_bytes: 0}",
+                Some("grpc.spool.min_free_bytes"),
+            ),
+            // Off, none of it is read.
+            (
+                "spool: {max_bytes: 0, min_free_bytes: 0}, acknowledgements: {enabled: false}",
+                None,
+            ),
+        ];
+        for (grpc, refused) in cases {
+            let config: Config = scalo::yaml::from_str(
+                &format!("transport: grpc\ngrpc: {{{grpc}}}\n"),
+                "config.yaml",
+                scalo::yaml::Profile::Config,
+            )
+            .expect(grpc);
+            match (validate_config(&config), refused) {
+                (Ok(()), None) => {}
+                (Err(e), Some(key)) => assert!(e.to_string().contains(key), "{grpc}: {e}"),
+                (got, _) => panic!("{grpc}: {got:?}"),
+            }
+        }
+
+        let mut config = Config {
+            transport: TRANSPORT_GRPC.to_string(),
+            ..Config::default()
+        };
+        config.buffer.min_free_spool_bytes = Some(0);
+        validate_config(&config).expect("no spool to leave room for");
+        config.grpc.spool.enabled = true;
+        let refused = validate_config(&config).expect_err("no room to archive a full spool");
+        assert!(
+            refused.to_string().contains("buffer.min_free_spool_bytes"),
+            "{refused}"
+        );
+    }
+
+    /// The spool is `intake` beside the staged files unless a path is set.
+    #[test]
+    fn the_intake_spool_lives_beside_the_staged_files_by_default() {
+        let mut config = Config::default();
+        config.buffer.spool_dir = "/data".to_string();
+        assert_eq!(
+            config.intake_spool_dir(),
+            std::path::Path::new("/data/intake")
+        );
+        config.grpc.spool.path = Some("/other".to_string());
+        assert_eq!(config.intake_spool_dir(), std::path::Path::new("/other"));
     }
 
     /// A `grpc.listen_tls` section loads into scalo's server TLS config.
@@ -758,8 +921,9 @@ mod tests {
     }
 
     /// A zero size or record threshold would flush every record on its own,
-    /// zero upload slots would never upload, and a zero batch receives nothing
-    /// while the listener keeps answering pushes, on either transport.
+    /// zero upload slots would never upload, zero writes at once would never
+    /// write, and a zero batch receives nothing while the listener keeps
+    /// answering pushes, on either transport.
     #[test]
     fn a_zero_count_or_size_fails() {
         let keys = [
@@ -767,6 +931,7 @@ mod tests {
             "buffer.flush_bytes",
             "buffer.flush_records",
             "buffer.writer_parallelism",
+            "archive.max_concurrent_writes",
         ];
         for transport in [TRANSPORT_KAFKA, TRANSPORT_GRPC] {
             for key in keys {
@@ -778,10 +943,39 @@ mod tests {
                     "kafka.batch_size" => config.kafka.batch_size = 0,
                     "buffer.flush_bytes" => config.buffer.flush_bytes = 0,
                     "buffer.flush_records" => config.buffer.flush_records = 0,
-                    _ => config.buffer.writer_parallelism = 0,
+                    "buffer.writer_parallelism" => config.buffer.writer_parallelism = 0,
+                    _ => config.archive.max_concurrent_writes = 0,
                 }
                 let err = validate_config(&config).expect_err(key);
                 assert!(err.to_string().contains(key), "{transport}: {err}");
+            }
+        }
+    }
+
+    /// A zero wait makes every receive return at once, so an idle listener's
+    /// loop never sleeps. `kafka` doesn't read the key.
+    #[test]
+    fn a_zero_receive_wait_fails_on_grpc() {
+        for (transport, recv_timeout_ms, valid) in [
+            (TRANSPORT_GRPC, 0, false),
+            (TRANSPORT_GRPC, 1, true),
+            (TRANSPORT_KAFKA, 0, true),
+        ] {
+            let mut config = Config {
+                transport: transport.to_string(),
+                ..Config::default()
+            };
+            config.grpc.recv_timeout_ms = recv_timeout_ms;
+            let checked = validate_config(&config);
+            assert_eq!(
+                checked.is_ok(),
+                valid,
+                "{transport} {recv_timeout_ms}: {checked:?}"
+            );
+            if let Err(e) = checked {
+                let message = e.to_string();
+                assert!(message.contains("grpc.recv_timeout_ms"), "{message}");
+                assert!(message.contains("at least 1"), "{message}");
             }
         }
     }
@@ -903,9 +1097,7 @@ mod tests {
         );
     }
 
-    /// `{topic}` and `{date}` were advertised by the field's own doc comment
-    /// and neither exists, so a template carrying one wrote literal braces into
-    /// every object key.
+    /// An unsupported placeholder would reach every object key as literal braces.
     #[test]
     fn test_unsupported_path_template_placeholder_fails() {
         let mut config = Config::default();
@@ -934,6 +1126,28 @@ mod tests {
             "{year}/{month}/{day}/{hour}/{minute}/{timestamp}/{seq}".to_string();
 
         validate_config(&config).expect("every supported placeholder is valid");
+    }
+
+    /// A layout is refused once its shortest key is past the store's limit, and
+    /// a local destination has a longer one.
+    #[test]
+    fn a_layout_with_no_room_for_a_key_is_refused() {
+        let mut config = Config::default();
+        config.kafka.brokers = vec!["localhost:9092".to_string()];
+        config.archive.destination = "s3://archive/logs".to_string();
+        let room = config.max_destination_bytes();
+        let template = config.archive.path_template.clone();
+        // The one default field takes `default`.
+        let spare = room - "default".len();
+        config.archive.path_template = "k".repeat(spare) + &template;
+        validate_config(&config).expect("the shortest key fits exactly");
+
+        config.archive.path_template = "k".repeat(spare + 1) + &template;
+        let err = validate_config(&config).expect_err("one byte past it");
+        assert!(err.to_string().contains("archive.path_template"), "{err}");
+
+        config.archive.destination = "file:///archive/logs".to_string();
+        validate_config(&config).expect("a local path may be longer");
     }
 
     /// Both ack-capable sections default on, and each turns off on its own.
@@ -998,6 +1212,12 @@ mod tests {
             None,
             "no offset is held on the direct transport, so nothing to warn about"
         );
+
+        // The spool holds each record until its file completes, as Kafka does.
+        let mut spooled = configured;
+        spooled.grpc.spool.enabled = true;
+        assert!(spooled.holds_offsets());
+        assert_eq!(spooled.long_held_roll_interval(), Some(3600));
     }
 
     /// An operator's roll interval is respected even with offsets held, and a

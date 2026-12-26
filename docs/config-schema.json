@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "title": "Config",
-  "description": "Root configuration for dfe-archiver.\n\nCovers the archiver's own sections only. The memory guard, the metrics\nlistener and the scaling-pressure engine are scalo's, built by\n`ServiceRuntime` before the archiver exists, and are configured through the\ncascade (`DFE_ARCHIVER_MEMORY_*` for the guard, `--metrics-addr` /\n`METRICS_ADDR` / `DFE_ARCHIVER_METRICS__ADDRESS` for the listener,\n`DFE_ARCHIVER_SCALING__*` for the engine). A parallel `memory:` / `metrics:` /\n`scaling:` block here parsed, validated and reached nothing.\n\n## Hot-reload behavior\n\n**Hot-reloaded**, because the pipeline re-reads it from the shared config:\n- `kafka.batch_size` -- once per receive\n\n**Requires pod restart** -- everything else. `Archiver` snapshots the config\nat construction into `startup_config`, so a reload of `transport`,\n`kafka.*`, `grpc.*`, `archive.*`, `buffer.*`, `routing.*`, `compression.*`\nor `dlq.*` is accepted and validated but does not reach the running\npipeline. `restart_required_changes` names those sections, and\nthe reloader warns instead of reporting a reload.",
+  "description": "Root configuration for dfe-archiver.\n\nCovers the archiver's own sections only. The memory guard, the metrics\nlistener and the scaling-pressure engine are scalo's, built by\n`ServiceRuntime` before the archiver exists, and are configured through the\ncascade (`DFE_ARCHIVER_MEMORY_*` for the guard, `--metrics-addr` /\n`METRICS_ADDR` / `DFE_ARCHIVER_METRICS__ADDRESS` for the listener,\n`DFE_ARCHIVER_SCALING__*` for the engine).\n\n## Hot-reload behavior\n\n**Hot-reloaded**, because the pipeline re-reads it from the shared config:\n- `kafka.batch_size` -- once per receive\n\n**Requires pod restart** -- everything else. `Archiver` snapshots the config\nat construction into `startup_config`, so a reload of `transport`,\n`kafka.*`, `grpc.*`, `archive.*`, `buffer.*`, `routing.*`, `compression.*`\nor `dlq.*` is accepted and validated but does not reach the running\npipeline. `restart_required_changes` names those sections, and\nthe reloader warns instead of reporting a reload.",
   "type": "object",
   "properties": {
     "transport": {
@@ -66,6 +66,12 @@
         "max_message_size": 16777216,
         "acknowledgements": {
           "enabled": true
+        },
+        "spool": {
+          "enabled": false,
+          "path": null,
+          "max_bytes": null,
+          "min_free_bytes": null
         }
       }
     },
@@ -80,6 +86,7 @@
         "roll_interval_secs": null,
         "multipart_chunk_size": 8388608,
         "max_writers": 1024,
+        "max_concurrent_writes": 64,
         "s3": null,
         "gcs": null,
         "azure": null,
@@ -618,7 +625,7 @@
           "default": 10000
         },
         "recv_timeout_ms": {
-          "description": "Receive timeout in milliseconds (0 = non-blocking).",
+          "description": "Milliseconds a receive waits for a first record. Must be above 0,\nbecause an idle listener that never waits uses a whole core.",
           "type": "integer",
           "format": "uint64",
           "minimum": 0,
@@ -632,10 +639,20 @@
           "default": 16777216
         },
         "acknowledgements": {
-          "description": "The listener answers each push once its records are queued, with this\non or off: a record is released only when its archive file completes, at\nthe roll interval, long after any sender's deadline. So the archive copy\non this transport is at-most-once, and `enabled: false` only changes the\nreason `pipeline_delivery_guarantee` reports, from `sink_cannot_confirm`\nto `acks_disabled`.",
+          "description": "With `spool` on, each push is answered once its records are on disk,\nand this has to stay on. With it off, the listener answers once they\nare queued in memory, with this on or off: a record is released only\nwhen its archive file completes, at the roll interval, long after any\nsender's deadline. The archive copy is then at-most-once, and\n`enabled: false` only changes the reason `pipeline_delivery_guarantee`\nreports, from `sink_cannot_confirm` to `acks_disabled`.",
           "$ref": "#/$defs/AcknowledgementsConfig",
           "default": {
             "enabled": true
+          }
+        },
+        "spool": {
+          "description": "Keep each pushed record on disk until its archive file is complete.",
+          "$ref": "#/$defs/GrpcSpoolConfig",
+          "default": {
+            "enabled": false,
+            "path": null,
+            "max_bytes": null,
+            "min_free_bytes": null
           }
         }
       }
@@ -758,6 +775,45 @@
         }
       ]
     },
+    "GrpcSpoolConfig": {
+      "description": "The disk spool of the direct transport.\n\nA push is answered once its records are written and synced here, and they\nare removed once the archive files holding them are complete. A restart\narchives what is left, so a kill can duplicate records and lose none that\nwere answered.",
+      "type": "object",
+      "properties": {
+        "enabled": {
+          "description": "Off by default: records wait in memory, and a kill loses them. On, the\ndirectory has to outlive the pod for a lost pod's records to be kept,\nand only one archiver may use it.",
+          "type": "boolean",
+          "default": false
+        },
+        "path": {
+          "description": "The spool's directory. Unset, it is `intake` under `buffer.spool_dir`.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "max_bytes": {
+          "description": "Bytes on disk, queued and set aside, past which pushes are refused as\n`Unavailable`, until uploads free some. Unset, it is five ninths of the\nspool budget, and `buffer.staged_bytes_cap` drops from eight ninths to\nthree. With no volume limit declared it is 5 GiB. Set it below the\nvolume's size, with room left for the staged and quarantined files\nbeside it.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0,
+          "default": null
+        },
+        "min_free_bytes": {
+          "description": "Free bytes the spool's volume keeps, and it must be above 0. Pushes are\nrefused while less is free, and a volume smaller than this fails the\nstart. Unset, it is `buffer.min_free_spool_bytes` beside the staged\nfiles, and with `path` set one ninth of that volume's own budget (1 GiB\nwith no limit declared).",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0,
+          "default": null
+        }
+      }
+    },
     "ArchiveConfig": {
       "description": "Archive output configuration",
       "type": "object",
@@ -785,7 +841,7 @@
           "default": 1073741824
         },
         "roll_interval_secs": {
-          "description": "Rolling trigger: interval in seconds. Unset, it is 300 while the Kafka\nconsumer holds offsets (`transport: kafka` with\n`kafka.acknowledgements.enabled`, the default) or on `transport: grpc`,\nand 3600 otherwise. Every record in an open file keeps about 32 bytes\nof held offset in memory until the file completes, and on `grpc` a kill\nloses what the open files hold. A configured value always wins, and\none above 900 with offsets held logs a warning at startup.",
+          "description": "Rolling trigger: interval in seconds. Unset, it is 300 while the Kafka\nconsumer holds offsets (`transport: kafka` with\n`kafka.acknowledgements.enabled`, the default) or on `transport: grpc`,\nand 3600 otherwise. Every record in an open file keeps about 32 bytes\nof held offset in memory until the file completes, and on `grpc` with\n`grpc.spool` off a kill loses what the open files hold. A configured\nvalue always wins, and one above 900 with offsets held logs a warning\nat startup.",
           "type": [
             "integer",
             "null"
@@ -802,11 +858,18 @@
           "default": 8388608
         },
         "max_writers": {
-          "description": "Maximum number of archive writers open at once, one per routing\ndestination, evicted ones still closing included. At the cap the\nleast recently used writer is evicted and closed in the background,\nand a write for a new destination waits for that close. Caps file\nhandles and bounds `dfe_archiver_unique_destinations` on\nhigh-cardinality keys such as per-org routing.",
+          "description": "Maximum number of archive writers open at once, one per routing\ndestination. At the cap a write for a new destination first closes\nthe least recently used writer. Caps file handles and bounds\n`dfe_archiver_unique_destinations` on high-cardinality keys such as\nper-org routing.",
           "type": "integer",
           "format": "uint",
           "minimum": 0,
           "default": 1024
+        },
+        "max_concurrent_writes": {
+          "description": "Batches written at once across destinations, and files closed at once\nwhen every file closes: at shutdown, or as the intake spool replays on\na full disk. Each write compresses one flush in memory, so a small\nmemory limit or a high `compression.level` wants fewer. Must be above 0.",
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0,
+          "default": 64
         },
         "s3": {
           "description": "S3-specific configuration",
@@ -1060,7 +1123,7 @@
           "default": "/var/spool/dfe/archiver"
         },
         "staged_bytes_cap": {
-          "description": "Staged bytes past which intake pauses, and it must be above 0. Unset,\nit is eight ninths of the spool budget, which is 90% of the size limit\nthe deployment declares for the volume under `spool_dir` (8 GiB on the\n10Gi default). With no limit declared it is 8 GiB. Past the volume's\nlimit kubelet evicts the pod.",
+          "description": "Staged bytes past which intake pauses, and it must be above 0. Unset,\nit is eight ninths of the spool budget, which is 90% of the size limit\nthe deployment declares for the volume under `spool_dir` (8 GiB on the\n10Gi default). With no limit declared it is 8 GiB. With `grpc.spool`\non it is three ninths, or 3 GiB. Past the volume's limit kubelet evicts\nthe pod.",
           "type": [
             "integer",
             "null"
@@ -1070,7 +1133,7 @@
           "default": null
         },
         "min_free_spool_bytes": {
-          "description": "Free bytes the spool volume needs at startup when staging holds\nnothing to upload. Unset, it is one ninth of the spool budget (1 GiB on\nthe 10Gi default), or 1 GiB with no declared limit.",
+          "description": "Free bytes the volume under `spool_dir` needs at startup when staging\nholds nothing to upload and the intake spool nothing to archive. Unset,\nit is one ninth of the spool budget (1 GiB on the 10Gi default), or\n1 GiB with no declared limit. With `grpc.spool` on it must be above 0,\nand it is what `grpc.spool.min_free_bytes` takes when the spool shares\nthis volume.",
           "type": [
             "integer",
             "null"
@@ -1101,7 +1164,7 @@
           "default": "expression"
         },
         "expression_fields": {
-          "description": "Field paths for expression-based routing (dot notation)\ne.g., [`_org_id`, `tags.event_type`]. Unset, they are `[_org_id]` on\n`transport: kafka` and `[_source, _org_id]` on `transport: grpc`.",
+          "description": "Field paths for expression-based routing (dot notation)\ne.g., [`_org_id`, `tags.category`]. Unset, they are `[_org_id]` on\n`transport: kafka` and `[_source, _org_id]` on `transport: grpc`. Each\ncombination of values gets a file of its own, so pick fields with few\ndistinct values.",
           "type": [
             "array",
             "null"
@@ -1112,7 +1175,7 @@
           "default": null
         },
         "default_segment": {
-          "description": "Path segment for a field the record does not carry or carries blank, and\nthe destination of a record with no topic under `mode: topic`. `default`\nis the deployment default org that `_org_id` takes when no sender set one.",
+          "description": "Path segment for a field the record does not carry, carries blank or\ncarries too long to name a folder, and the destination of a record with\nno topic under `mode: topic`. `default` is the deployment default org\nthat `_org_id` takes when no sender set one.",
           "type": "string",
           "default": "default"
         }

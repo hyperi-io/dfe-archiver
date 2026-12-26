@@ -43,7 +43,7 @@ scalo = { workspace = true, features = [
     # kafka and grpc are the only transports `validate_config` accepts.
     "transport-kafka", "transport-grpc", "tiered-sink",
     # dlq-kafka: the file DLQ is a no-op on the charts' read-only rootfs.
-    "scaling", "governor", "expression", "deployment", "config-schema", "cli-service", "memory", "health", "shutdown", "dlq", "dlq-kafka", "version-check",
+    "scaling", "governor", "expression", "deployment", "config-schema", "cli-service", "memory", "health", "shutdown", "dlq", "dlq-kafka", "version-check", "runtime",
 ] }
 
 tokio = { workspace = true }
@@ -62,11 +62,13 @@ parking_lot = { workspace = true }
 rayon = { workspace = true }
 
 [dev-dependencies]
+# The drain deadline's test runs on a paused clock.
+tokio = { workspace = true, features = ["test-util"] }
+async-trait = { workspace = true }
 jiff = { workspace = true }
 tempfile = { workspace = true }
 temp-env = { workspace = true }
 criterion = { workspace = true }
-proptest = { workspace = true }
 bytes = { workspace = true }
 dotenvy = { workspace = true }
 tracing-subscriber = { workspace = true }

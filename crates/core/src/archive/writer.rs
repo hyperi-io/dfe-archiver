@@ -8,31 +8,15 @@
 
 use crate::compression::{Compression, compress_block};
 use crate::config::ArchiveConfig;
-use crate::storage::{Closed, PendingUpload, StorageBackend};
-use crate::types::{KafkaOffset, OffsetSet};
+use crate::routing::encoded_len;
+use crate::storage::{Closed, PendingUpload, StorageBackend, unique_token};
+use crate::types::OffsetSet;
 use crate::{Error, Result};
 use bytes::Bytes;
 use jiff::Timestamp;
-use std::hash::BuildHasher;
-use std::sync::atomic::{AtomicU64, Ordering};
+use scalo::transport::KafkaToken;
+use std::collections::BTreeMap;
 use tracing::{debug, info};
-
-const MAX_OPEN_RETRIES: u32 = 10_000;
-
-/// A file-name component unique to one writer.
-///
-/// An object-store `create` stages the file locally and never asks the store
-/// whether the key is taken, so two writers on the same destination and window
-/// -- two replicas, or an evicted writer still closing beside its replacement
-/// -- would otherwise pick the same key, and the later upload would replace
-/// the earlier object.
-fn writer_token() -> String {
-    static NEXT: AtomicU64 = AtomicU64::new(0);
-    let n = NEXT.fetch_add(1, Ordering::Relaxed);
-    // RandomState is seeded from the OS, so the value differs between processes as well as writers.
-    let hash = std::hash::RandomState::new().hash_one((std::process::id(), n));
-    format!("{hash:016x}")
-}
 
 /// A file complete on local disk and still to reach the store, with the
 /// records it holds.
@@ -45,7 +29,15 @@ pub struct PendingFile {
     pub records: u64,
     /// The routed destination the file's records were written for.
     pub destination: String,
+    /// Where its records end, for the blocks whose lines don't say.
+    pub record_ends: RecordEnds,
 }
+
+/// Where each record of a block ends, just past its newline, keyed by the
+/// block's place in its file. It names only the blocks with a payload that
+/// holds a newline of its own, and an empty list is a block whose records
+/// can't be told apart.
+pub type RecordEnds = BTreeMap<usize, Vec<usize>>;
 
 impl std::fmt::Debug for PendingFile {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -198,6 +190,29 @@ pub fn unknown_placeholders(template: &str) -> Vec<String> {
     unknown
 }
 
+/// The most bytes a key takes after `<routed destination>/`, with every time
+/// and file number at its widest.
+#[must_use]
+pub fn longest_key_tail(config: &ArchiveConfig, compression: Compression) -> usize {
+    const NUMBER: usize = "18446744073709551615".len();
+    const TOKEN: usize = "0123456789abcdef".len();
+
+    let mut stem = config.path_template.clone();
+    for placeholder in PATH_TEMPLATE_PLACEHOLDERS {
+        let width = match placeholder {
+            "{year}" => "-9999".len(),
+            "{timestamp}" | "{seq}" => NUMBER,
+            _ => 2,
+        };
+        stem = stem.replace(placeholder, &"0".repeat(width));
+    }
+    let codec = compression
+        .codec
+        .extension()
+        .map_or(0, |extension| ".".len() + extension.len());
+    encoded_len(&stem) + "--.".len() + NUMBER + TOKEN + encoded_len(&config.file_extension) + codec
+}
+
 /// Stats returned from an appended block (for metrics wiring)
 #[derive(Debug, Clone)]
 pub struct FlushStats {
@@ -205,6 +220,8 @@ pub struct FlushStats {
     pub compressed_bytes: u64,
     /// Bytes before compression
     pub uncompressed_bytes: u64,
+    /// Newlines in the block, more than its records when a payload holds one
+    pub lines: usize,
     /// Time spent in the compressor
     pub compression_duration_secs: f64,
 }
@@ -245,6 +262,8 @@ struct ArchiveState {
     path: String,
     compressed_bytes: u64,
     uncompressed_bytes: u64,
+    blocks: usize,
+    record_ends: RecordEnds,
     created_at: Timestamp,
 }
 
@@ -255,8 +274,8 @@ pub struct ArchiveWriter {
     compression: Compression,
     storage: Box<dyn StorageBackend + Send + Sync>,
     state: Option<ArchiveState>,
+    /// Files this writer has named.
     file_seq: u64,
-    last_stem: Option<String>,
     /// Files opened since the caller last drained the count. This crate owns no
     /// metrics, so the writer counts and the archiver crate records.
     files_opened: u64,
@@ -265,6 +284,12 @@ pub struct ArchiveWriter {
     /// returned `CloseStats` would drop a roll and undercount the closes.
     rolls: Vec<CloseStats>,
     /// The file-name component no other writer shares.
+    ///
+    /// An object-store `create` stages the file locally and never asks the
+    /// store whether the key is taken, so two writers on the same destination
+    /// and window -- two replicas, or a writer reopened after an eviction --
+    /// would otherwise pick the same key, and the later upload would replace the
+    /// earlier object.
     token: String,
     /// Offsets of the records appended to the open file.
     held: OffsetSet,
@@ -291,10 +316,9 @@ impl ArchiveWriter {
             storage,
             state: None,
             file_seq: 0,
-            last_stem: None,
             files_opened: 0,
             rolls: Vec::new(),
-            token: writer_token(),
+            token: unique_token(),
             held: OffsetSet::default(),
             held_records: 0,
             settled: Settled::default(),
@@ -315,7 +339,7 @@ impl ArchiveWriter {
     /// Call once their records are appended to the file. With no file open
     /// the offsets are settled errored, so they are read again rather than
     /// released on a file their records never reached.
-    pub fn hold(&mut self, offsets: impl IntoIterator<Item = KafkaOffset>, records: u64) {
+    pub fn hold(&mut self, offsets: impl IntoIterator<Item = KafkaToken>, records: u64) {
         if self.state.is_some() {
             self.held.extend(offsets);
             self.held_records += records;
@@ -325,17 +349,28 @@ impl ArchiveWriter {
         }
     }
 
+    /// Keep where the records of the block just appended end, for a block with
+    /// a payload that holds a newline of its own. Empty `ends` mark its
+    /// records as ones that can't be told apart.
+    pub fn keep_record_ends(&mut self, ends: Vec<usize>) {
+        if let Some(state) = self.state.as_mut() {
+            state
+                .record_ends
+                .insert(state.blocks.saturating_sub(1), ends);
+        }
+    }
+
     /// Take what the writer's files came to since the last call, resetting it.
     pub fn take_settled(&mut self) -> Settled {
         std::mem::take(&mut self.settled)
     }
 
-    /// Complete the file at `path` and settle what it holds: delivered when
-    /// it is durable, a pending upload when it still has to reach the store.
-    async fn finish(&mut self, path: &str) -> Result<()> {
+    /// Complete the file `state` describes and settle what it holds: delivered
+    /// when it is durable, a pending upload when it still has to reach the store.
+    async fn finish(&mut self, state: &mut ArchiveState) -> Result<()> {
         let mut offsets = std::mem::take(&mut self.held);
         let records = std::mem::take(&mut self.held_records);
-        match self.storage.close(path).await {
+        match self.storage.close(&state.path).await {
             Ok(Closed::Durable) => {
                 self.settled.delivered.append(&mut offsets);
                 self.settled.delivered_records += records;
@@ -347,6 +382,7 @@ impl ArchiveWriter {
                     offsets,
                     records,
                     destination: self.destination.clone(),
+                    record_ends: std::mem::take(&mut state.record_ends),
                 });
                 Ok(())
             }
@@ -442,11 +478,13 @@ impl ArchiveWriter {
         let compression = self.compression;
 
         let compress_start = std::time::Instant::now();
-        let compressed = tokio::task::spawn_blocking(move || compress_block(compression, &block))
-            .await
-            .map_err(|e| {
-                crate::Error::Compression(format!("compression task join failed: {e}"))
-            })??;
+        let (compressed, lines) = tokio::task::spawn_blocking(move || {
+            let lines = memchr::memchr_iter(b'\n', &block).count();
+            (compress_block(compression, &block), lines)
+        })
+        .await
+        .map_err(|e| crate::Error::Compression(format!("compression task join failed: {e}")))?;
+        let compressed = compressed?;
         let compression_duration_secs = compress_start.elapsed().as_secs_f64();
         let compressed_bytes = compressed.len() as u64;
 
@@ -460,6 +498,7 @@ impl ArchiveWriter {
         }
         state.compressed_bytes += compressed_bytes;
         state.uncompressed_bytes += uncompressed_bytes;
+        state.blocks += 1;
         debug!(
             path = %state.path,
             uncompressed = uncompressed_bytes,
@@ -471,6 +510,7 @@ impl ArchiveWriter {
         Ok(Some(FlushStats {
             compressed_bytes,
             uncompressed_bytes,
+            lines,
             compression_duration_secs,
         }))
     }
@@ -514,62 +554,23 @@ impl ArchiveWriter {
 
     /// Roll to a new file, recording the closed file in `rolls`.
     async fn roll(&mut self, trigger: &'static str) -> Result<()> {
-        if let Some(state) = self.state.take() {
-            if state.compressed_bytes == 0 {
-                self.discard_empty(&state.path).await;
-                return self.open_new_file().await;
-            }
-            let compressed_bytes = state.compressed_bytes;
-            let records = self.held_records;
-            self.finish(&state.path).await?;
-            info!(
-                path = %state.path,
-                file_size = compressed_bytes,
-                uncompressed = state.uncompressed_bytes,
-                records,
-                trigger,
-                "Closed archive file"
-            );
-            self.rolls.push(CloseStats {
-                compressed_bytes,
-                records,
-                trigger: Some(trigger),
-            });
-        }
-
-        self.open_new_file().await?;
-        Ok(())
+        let closed = self.close_file(Some(trigger)).await?;
+        self.rolls.extend(closed);
+        self.open_new_file().await
     }
 
-    /// Open a new archive file - iterates through existing sequence numbers
+    /// Open a new archive file.
     async fn open_new_file(&mut self) -> Result<()> {
         let now = Timestamp::now();
-        let stem = self.path_stem(&now);
-
-        if self.last_stem.as_deref() != Some(stem.as_str()) {
-            self.file_seq = 0;
-            self.last_stem = Some(stem);
-        }
-
-        let mut retries = 0;
-        let path = loop {
-            self.file_seq += 1;
-            let path = self.generate_path(&now);
-
-            match self.storage.create(&path).await {
-                Ok(()) => break path,
-                Err(crate::Error::AlreadyExists { .. }) if retries < MAX_OPEN_RETRIES => {
-                    retries += 1;
-                    info!(path = %path, "Archive file exists - advancing sequence");
-                }
-                Err(e) => return Err(e),
-            }
-        };
+        let path = self.next_path(&now);
+        self.storage.create(&path).await?;
 
         self.state = Some(ArchiveState {
             path: path.clone(),
             compressed_bytes: 0,
             uncompressed_bytes: 0,
+            blocks: 0,
+            record_ends: RecordEnds::new(),
             created_at: now,
         });
         self.files_opened += 1;
@@ -590,6 +591,15 @@ impl ArchiveWriter {
         path = path.replace("{timestamp}", &timestamp.as_second().to_string());
 
         path
+    }
+
+    /// The path of the writer's next file, which none of its files has had.
+    ///
+    /// The number runs on across windows, because a clock set back brings an
+    /// earlier window's stem round again.
+    fn next_path(&mut self, timestamp: &Timestamp) -> String {
+        self.file_seq += 1;
+        self.generate_path(timestamp)
     }
 
     fn generate_path(&self, timestamp: &Timestamp) -> String {
@@ -616,7 +626,12 @@ impl ArchiveWriter {
     ///
     /// Returns an error when the finishing of the file fails.
     pub async fn close(&mut self) -> Result<Option<CloseStats>> {
-        let Some(state) = self.state.take() else {
+        self.close_file(None).await
+    }
+
+    /// [`Self::close`], with what `trigger` rolled the file, if anything did.
+    async fn close_file(&mut self, trigger: Option<&'static str>) -> Result<Option<CloseStats>> {
+        let Some(mut state) = self.state.take() else {
             return Ok(None);
         };
         let compressed_bytes = state.compressed_bytes;
@@ -625,18 +640,19 @@ impl ArchiveWriter {
             return Ok(None);
         }
         let records = self.held_records;
-        self.finish(&state.path).await?;
+        self.finish(&mut state).await?;
         info!(
             path = %state.path,
             file_size = compressed_bytes,
             uncompressed = state.uncompressed_bytes,
             records,
-            "Closed archive writer"
+            trigger,
+            "Closed archive file"
         );
         Ok(Some(CloseStats {
             compressed_bytes,
             records,
-            trigger: None,
+            trigger,
         }))
     }
 
@@ -656,14 +672,11 @@ impl ArchiveWriter {
     ///
     /// Returns an error when [`Self::close`] fails.
     pub async fn close_if_aged(&mut self) -> Result<Option<CloseStats>> {
-        let Some(trigger) = self.should_roll() else {
+        let trigger = self.should_roll();
+        if trigger.is_none() {
             return Ok(None);
-        };
-
-        Ok(self.close().await?.map(|stats| CloseStats {
-            trigger: Some(trigger),
-            ..stats
-        }))
+        }
+        self.close_file(trigger).await
     }
 
     /// Expose `generate_path` for testing
@@ -692,7 +705,7 @@ mod tests {
     use crate::storage::StorageBackend;
     use async_trait::async_trait;
     use std::collections::HashMap;
-    use std::sync::atomic::AtomicU32;
+    use std::sync::atomic::{AtomicU32, Ordering};
     use std::sync::{Arc, Mutex};
 
     /// What a mock's `close` answers.
@@ -805,9 +818,7 @@ mod tests {
         async fn create(&self, path: &str) -> Result<()> {
             let mut files = self.shared.files.lock().expect("lock");
             if files.contains_key(path) {
-                return Err(crate::Error::AlreadyExists {
-                    path: path.to_string(),
-                });
+                return Err(std::io::Error::from(std::io::ErrorKind::AlreadyExists).into());
             }
             files.insert(path.to_string(), Vec::new());
             Ok(())
@@ -1035,7 +1046,7 @@ mod tests {
         assert_eq!(backend.file_count(), 1);
         assert!(after_first > 0);
 
-        // Second writer on the same hour (ensure sequence is advanced)
+        // Second writer on the same hour
         let mut second = test_writer_on(&backend, policy, "none");
         second
             .append_block(block(b"after_restart\n"))
@@ -1055,37 +1066,24 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn test_seq_resets_when_path_stem_changes() {
-        let backend = MockBackend::new();
-        // `{timestamp}` gives a different stem each second
+    /// An object store replaces the object at a key used twice, so a clock set
+    /// back to an earlier window must not bring one of its keys round again.
+    #[test]
+    fn a_clock_set_back_repeats_no_path() {
         let mut writer = test_writer_with_template(
-            &backend,
+            &MockBackend::new(),
             RollingPolicy::default(),
             "none",
             "data/{timestamp}",
         );
+        let early = Timestamp::from_second(1_773_585_000).expect("timestamp");
+        let late = Timestamp::from_second(1_773_585_001).expect("timestamp");
 
-        writer
-            .append_block(block(b"first\n"))
-            .await
-            .expect("append");
-        let first = writer.test_current_path().expect("open file").to_string();
-        assert!(first.contains("-0001-"), "expected -0001: {first}");
-
-        writer.close().await.expect("close");
-        tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
-        writer
-            .append_block(block(b"second\n"))
-            .await
-            .expect("append");
-
-        let second = writer.test_current_path().expect("open file");
-        assert_ne!(first, second, "stem should have changed");
-        assert!(
-            second.contains("-0001-"),
-            "sequence should restart in a new stem, got {second}"
-        );
+        let paths: std::collections::HashSet<String> = [early, late, early]
+            .iter()
+            .map(|now| writer.next_path(now))
+            .collect();
+        assert_eq!(paths.len(), 3, "{paths:?}");
     }
 
     #[test]
@@ -1293,16 +1291,9 @@ mod tests {
         assert!(a.contains("-0000-") && b.contains("-0000-"), "{a} / {b}");
     }
 
-    fn offsets(partition: i32, range: std::ops::Range<i64>) -> Vec<KafkaOffset> {
+    fn offsets(partition: i32, range: std::ops::Range<i64>) -> Vec<KafkaToken> {
         range
-            .map(|offset| {
-                KafkaOffset::from(&crate::types::KafkaMessage::for_test(
-                    Vec::new(),
-                    "events",
-                    partition,
-                    offset,
-                ))
-            })
+            .map(|offset| KafkaToken::new(Arc::from("events"), partition, offset))
             .collect()
     }
 
@@ -1336,7 +1327,7 @@ mod tests {
     }
 
     /// A file that still has to reach the store is not delivered at close:
-    /// its offsets and records travel with the upload.
+    /// its offsets, its records and where they end travel with the upload.
     #[tokio::test]
     async fn a_staged_file_hands_its_offsets_to_the_upload() {
         let mut writer = writer_on(&MockBackend::new().on_close(OnClose::Staged));
@@ -1344,7 +1335,15 @@ mod tests {
             .append_block(block(b"staged\n"))
             .await
             .expect("append");
-        writer.hold(offsets(1, 4..6), 2);
+        writer.hold(offsets(1, 4..5), 1);
+        let stats = writer
+            .append_block(block(b"two\nlines\n"))
+            .await
+            .expect("append")
+            .expect("a block with bytes");
+        assert_eq!(stats.lines, 2);
+        writer.hold(offsets(1, 5..6), 1);
+        writer.keep_record_ends(vec![10]);
 
         writer.close().await.expect("close");
         let settled = writer.take_settled();
@@ -1353,6 +1352,11 @@ mod tests {
         assert_eq!(settled.uploads.len(), 1);
         assert_eq!(settled_offsets(&settled.uploads[0].offsets), vec![4, 5]);
         assert_eq!(settled.uploads[0].records, 2);
+        assert_eq!(
+            settled.uploads[0].record_ends,
+            RecordEnds::from([(1, vec![10])]),
+            "the second block's"
+        );
     }
 
     /// A file the store refused for good is dropped with its reason, never
@@ -1591,5 +1595,25 @@ mod tests {
             !path.contains('{') && !path.contains('}'),
             "an advertised placeholder survived into the key: {path}"
         );
+    }
+
+    /// No file's key runs past the length its destination was given room beside.
+    #[test]
+    fn no_key_is_longer_than_the_longest_key_tail() {
+        let template = PATH_TEMPLATE_PLACEHOLDERS.join("/");
+        for codec in ["none", "zstd", "snappy"] {
+            let mut writer = test_writer_with_template(
+                &MockBackend::new(),
+                RollingPolicy::default(),
+                codec,
+                &template,
+            );
+            writer.file_seq = u64::MAX;
+            let longest = longest_key_tail(&writer.config, writer.compression);
+            for at in [Timestamp::MIN, Timestamp::MAX, Timestamp::now()] {
+                let path = writer.test_generate_path(&at);
+                assert!(path.len() <= longest, "{codec}: {path} is past {longest}");
+            }
+        }
     }
 }

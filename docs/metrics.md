@@ -14,10 +14,7 @@ The metrics listener, `0.0.0.0:9090` by default, serves `/metrics`, `/livez`, `/
 
 ## Counters
 
-Each counter only rises while the process runs:
-
-<details>
-<summary>The archiver's counters and what each counts</summary>
+Every counter starts at 0 with the process.
 
 | Metric | What it counts |
 |---|---|
@@ -34,44 +31,50 @@ Each counter only rises while the process runs:
 | `writer_evictions_total` | Writers closed because `archive.max_writers` was reached |
 | `hot_buffer_evictions_total` | Hot buffers flushed early to free a slot for a new one |
 | `flush_operations_total` | Batches written into archive files |
-| `archive_errors_total` | Failed write, close and upload attempts while running |
+| `archive_errors_total` | Failed write, close and upload attempts |
 | `kafka_commit_errors_total` | Offset releases the transport failed |
 | `routing_errors_total` | Records routing could not read, archived under their topic |
 | `routing_fallback_total{field}` | Expression-routing fields a record lacked, by field path |
-| `staged_files_recovered_total` | Staged files a previous process left, uploaded by this one |
+| `staged_files_recovered_total` | Complete staged files from a previous process, at startup |
 | `staged_files_quarantined_total{reason}` | Staged files moved to quarantine, by reason |
 | `staged_files_removed_total{reason}` | Staged files removed at startup, by reason |
+| `intake_spool_replayed_total` | Records an earlier process left there, replayed by this one |
+| `intake_spool_refused_total` | Pushed records the intake spool could not keep |
+| `intake_spool_missing_total` | Records known missing from the spool, a lower bound |
 
-</details>
+## Reason labels
 
-The `reason` labels:
-
-- `messages_dropped_total`: `refused` (the store or the codec, with the DLQ off), `dlq_too_large`, `too_deep` (with the DLQ off) or `unreplayable` (written nowhere, on `grpc` or with acknowledgements off).
+- `messages_dropped_total`: `refused` (the store or the codec, with the DLQ off), `dlq_too_large`, `too_deep` (with the DLQ and the intake spool off) or `unreplayable` (written nowhere, on `grpc` with the intake spool off or with acknowledgements off).
 - `staged_files_quarantined_total`: `unreadable`, `incomplete`, `corrupt` or `no_store`.
 - `staged_files_removed_total`: `replayed` or `quarantine_full`.
 
 ## Gauges
 
-`kafka_lag` isn't inflated by the commit an open file holds. The buffer, upload, scaling and rate gauges are set after each batch and about once a second without one. While a failed local write is retried, the retry loop sets them, at most about 5 s apart. With `grpc.recv_timeout_ms` at 0, an idle listener sets them on the `buffer.flush_age_secs` timer instead.
+`kafka_lag` isn't inflated by the commit an open file holds. The `intake_spool_*` series are set with `grpc.spool.enabled` alone, and a held record there is one handed on whose archive file isn't complete. Records an earlier process left and this one hasn't replayed show in `intake_spool_backlog_bytes`. The buffer, upload, scaling and rate gauges are set after each batch and about once a second without one. While a failed local write is retried, the retry loop sets them, at most about 5 s apart. A `grpc.recv_timeout_ms` above 1000 slows an idle listener to the shorter of that timeout and `buffer.flush_age_secs`.
 
 | Metric | What it holds |
 |---|---|
 | `kafka_lag` | Records past this pod's read position, all partitions |
 | `pipeline_delivery_guarantee{guarantee,reason}` | 1 for the delivery guarantee in force |
 | `hot_buffers_active` | Hot buffers, at most 64, empty ones included |
-| `hot_buffers_bytes` | Bytes in the hot buffers |
+| `hot_buffers_bytes` | Bytes in the hot buffers, 48 more a record included |
 | `buffer_bytes` | The same value as `hot_buffers_bytes` |
 | `buffer_records` | Records in the hot buffers |
 | `unique_destinations` | Archive writers open, one per destination |
 | `uploads_pending` | Staged files the store hasn't confirmed |
-| `staged_bytes` | Bytes staged and not yet uploaded |
+| `staged_bytes` | Disk taken by files and manifests not yet uploaded |
+| `intake_spool_bytes` | Bytes the intake spool holds on disk |
+| `intake_spool_backlog_bytes` | The part of those bytes not yet replayed |
+| `intake_spool_records` | Held records handed on from the intake spool |
+| `intake_spool_oldest_seconds` | Age of the oldest block not archived, backlog included |
+| `intake_spool_set_aside` | Damaged parts set aside and still on the volume |
 | `compression_ratio` | Compressed over uncompressed bytes of the last batch written |
 | `events_per_second` | Records received per second, 0 when none arrive |
 | `pipeline_last_batch_timestamp_seconds` | Unix time of the last batch processed |
 
 ## Histograms
 
-What each histogram observes:
+A batch is one buffer flush. A file holds many.
 
 | Metric | What it measures |
 |---|---|
@@ -82,10 +85,12 @@ What each histogram observes:
 
 ## Shared scalo series
 
-The archiver also feeds these series from scalo's metric groups:
+The archiver also feeds these series, which other scalo services share:
 
 - Records: `records_received_total`, `records_delivered_total`, `records_processed_total`, `records_dlq_total` and `records_error_total`.
 - Sink, by `backend`: `sink_duration_seconds` and `sink_errors_total`.
-- Buffer: `buffer_flush_total`, `buffer_flush_duration_seconds` and `buffer_flush_trigger_total`.
+- Buffer: `buffer_flush_total`, `buffer_flush_duration_seconds` and `buffer_flush_trigger_total{trigger}`.
 - Consumer: `consumer_poll_duration_seconds` and `offsets_committed_total`.
 - Memory: `memory_used_bytes` and `memory_limit_bytes`.
+- Transport, by `transport`: `transport_send_duration_seconds` (`storage`) and `transport_send_errors_total` (`http`), both on writes to the archive.
+- State: `pipeline_ready`, `scaling_circuit_open` and `scaling_memory_pressure`.

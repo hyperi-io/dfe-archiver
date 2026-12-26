@@ -208,7 +208,7 @@ flowchart LR
 
 *Figure 2. L4 Detail -- CI build and release. The gate checks plan, quality, test and build, and the commit check and release tail report separately.* Up: L4 Detail -- CI checks, above.
 
-The commit check runs on landing: a push to `main` or a pull request. A push or pull request that changes only docs skips quality and test, unless the push releases.
+The commit check runs on landing: a push to `main` or a pull request. A pull request that changes only docs skips quality and test. A push that changes only docs starts no workflow. A release from one needs a dispatch.
 
 - Plan predicts the version and which jobs run.
 - Quality runs fmt, clippy, audit and deny.
@@ -220,8 +220,6 @@ A schedule run tests and publishes nothing. A release needs a `Release: true` tr
 
 ## Release artefacts
 
-A release puts its artefacts here:
-
 - Container image: `ghcr.io/hyperi-io/dfe-archiver`, for `linux/amd64` and `linux/arm64`.
 - Binaries: hyperi-ci's `release.destinations.binaries`, Cloudflare R2 (`downloads.hyperi.io`) by default, under `dfe-archiver/v<version>/` and `dfe-archiver/latest/`.
 - Helm chart: the thin chart hyperi-ci assembles from the deployment contract on the scalo-service library, pushed to `release.helm.registry`, `oci://ghcr.io/hyperi-io/charts` by default.
@@ -230,8 +228,6 @@ A release puts its artefacts here:
 The binaries are `dfe-archiver-linux-amd64` and `dfe-archiver-linux-arm64`. Each has a `<binary>.sha256` beside it, in the format `sha256sum -c` reads.
 
 ## Design decisions
-
-Each choice, why, and what was rejected:
 
 - scalo for config, logging, metrics, the transports, the DLQ and scaling. It gives the same patterns as the other DFE apps and less code here. Rejected: direct rdkafka and a bespoke config system.
 - zstd at level 3 by default, with LZ4, Snappy and gzip. zstd gives the best ratio at an acceptable speed, LZ4 suits speed-critical work and gzip compatibility. Rejected: brotli and lzma, both too slow.

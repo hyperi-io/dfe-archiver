@@ -133,13 +133,15 @@ async fn the_buffer_depth_term_is_full_at_the_configured_pause() {
         scalo::scaling::ScalingPressureConfig::default(),
         dfe_archiver::scaling_components(),
     );
-    pressure.set_component("buffer_depth", 0.5);
-
-    let composite = pressure.calculate();
-    assert!(
-        (composite - 30.0).abs() < 0.5,
-        "at the configured pause the composite reads {composite}"
-    );
+    // Half the pause scores half, so the term saturates at the pause and not below it.
+    for (depth, points) in [(0.25, 15.0), (0.5, 30.0)] {
+        pressure.set_component("buffer_depth", depth);
+        let composite = pressure.calculate();
+        assert!(
+            (composite - points).abs() < 0.5,
+            "at a depth of {depth} the composite reads {composite}"
+        );
+    }
 }
 
 /// `.env.example` must not name a memory-guard variable the guard cannot read.
@@ -164,23 +166,53 @@ fn env_example_memory_guard_names_carry_the_contract_env_prefix() {
     );
 }
 
-/// Load the fixture YAML and validate it parses + validates
+/// Every config the repo ships loads and validates: the quick start's, the one
+/// the PGO workload writes, and the fixture.
 #[test]
-fn test_fixture_config_loads_and_validates() {
-    let yaml = std::fs::read_to_string(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/tests/fixtures/valid_config.yaml"
-    ))
-    .expect("read fixture");
+fn every_config_the_repo_ships_loads_and_validates() {
+    let read = |path: &str| {
+        std::fs::read_to_string(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(path))
+            .unwrap_or_else(|e| panic!("{path}: {e}"))
+    };
+    let workload = read("../../scripts/pgo-workload.sh");
+    let workload = workload
+        .split_once("<<YAML\n")
+        .and_then(|(_, rest)| rest.split_once("\nYAML\n"))
+        .expect("the PGO workload writes its config from a heredoc")
+        .0;
+    let cases = [
+        (
+            "valid_config.yaml",
+            read("tests/fixtures/valid_config.yaml"),
+            "localhost:9092",
+            "dfe-archiver",
+            "file:///var/data/archive",
+        ),
+        (
+            "config.dev.yaml",
+            read("../../config.dev.yaml"),
+            "localhost:19092",
+            "dfe-archiver-dev",
+            "file://./data/archive",
+        ),
+        (
+            "pgo-workload.sh",
+            workload.to_string(),
+            "localhost:19092",
+            "pgo-workload",
+            "file://$ARCHIVE_DIR",
+        ),
+    ];
+    for (name, yaml, broker, group, destination) in cases {
+        let config: Config = scalo::yaml::from_str(&yaml, name, scalo::yaml::Profile::Config)
+            .unwrap_or_else(|e| panic!("{name}: {e}"));
+        validate_config(&config).unwrap_or_else(|e| panic!("{name}: {e}"));
 
-    let config: Config = scalo::yaml::from_str(&yaml, "config.yaml", scalo::yaml::Profile::Config)
-        .expect("parse YAML");
-    validate_config(&config).expect("fixture config should validate");
-
-    assert_eq!(config.kafka.brokers, vec!["localhost:9092"]);
-    assert_eq!(config.kafka.group_id, "dfe-archiver");
-    assert_eq!(config.compression.codec, Codec::Zstd);
-    assert_eq!(config.archive.destination, "file:///var/data/archive");
+        assert_eq!(config.kafka.brokers, vec![broker], "{name}");
+        assert_eq!(config.kafka.group_id, group, "{name}");
+        assert_eq!(config.compression.codec, Codec::Zstd, "{name}");
+        assert_eq!(config.archive.destination, destination, "{name}");
+    }
 }
 
 /// Default config (with brokers populated) validates
@@ -303,9 +335,22 @@ fn every_flat_env_name_is_read_under_the_contract_prefix() {
     assert_eq!(deployment_contract().env_prefix, ENV_PREFIX);
 
     for (suffix, value) in FLAT_ENV_CASES {
-        let name = format!("{ENV_PREFIX}_{suffix}");
+        // Every other name is unset, so one the developer exported can't stand in for this one.
+        let vars: Vec<(String, Option<&str>)> = FLAT_ENV_CASES
+            .iter()
+            .map(|(name, _)| {
+                (
+                    format!("{ENV_PREFIX}_{name}"),
+                    (*name == suffix).then_some(value),
+                )
+            })
+            .collect();
         let mut config = Config::default();
-        temp_env::with_var(&name, Some(value), || config.apply_flat_env(ENV_PREFIX));
-        assert_ne!(effective(&config), baseline, "{name} reaches no setting");
+        temp_env::with_vars(vars, || config.apply_flat_env(ENV_PREFIX));
+        assert_ne!(
+            effective(&config),
+            baseline,
+            "{ENV_PREFIX}_{suffix} reaches no setting"
+        );
     }
 }
