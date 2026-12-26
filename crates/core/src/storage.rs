@@ -8,6 +8,18 @@
 
 use crate::Result;
 use async_trait::async_trait;
+use std::hash::BuildHasher;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+/// Sixteen hex digits no other file name takes, in this process or another.
+#[must_use]
+pub fn unique_token() -> String {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let n = NEXT.fetch_add(1, Ordering::Relaxed);
+    // RandomState is seeded from the OS, so a restarted PID 1 still names its files apart.
+    let hash = std::hash::RandomState::new().hash_one((std::process::id(), n));
+    format!("{hash:016x}")
+}
 
 /// A completed file on local disk, waiting to reach the store.
 #[async_trait]

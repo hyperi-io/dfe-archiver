@@ -10,7 +10,9 @@ use async_trait::async_trait;
 use dfe_archiver_core::config::{
     ArchiveConfig, AzureConfig, Destination, GcsConfig, MinioConfig, S3Config, Store,
 };
-use dfe_archiver_core::storage::{Closed, PendingUpload, RecoveredFile, StorageBackend, confine};
+use dfe_archiver_core::storage::{
+    Closed, PendingUpload, RecoveredFile, StorageBackend, confine, unique_token,
+};
 use dfe_archiver_core::{Error, Result};
 use futures::{StreamExt, TryStreamExt};
 use object_store::aws::{AmazonS3Builder, AmazonS3ConfigKey};
@@ -413,21 +415,12 @@ impl Staging {
     /// A local file name no other staged file shares, this process's or a
     /// previous one's whose files are still here.
     fn next_file(&self) -> PathBuf {
-        static NEXT: AtomicU64 = AtomicU64::new(0);
-        static PROCESS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-        // RandomState is seeded from the OS, so a restarted PID 1 still names its files apart.
-        let process = PROCESS.get_or_init(|| {
-            std::hash::BuildHasher::hash_one(&std::hash::RandomState::new(), std::process::id())
-        });
-        let n = NEXT.fetch_add(1, Ordering::Relaxed);
-        let mut name = format!("{process:016x}-{n}");
-        if self.spooled {
-            name.push_str(SPOOLED_SUFFIX);
+        let token = unique_token();
+        self.dir.join(if self.spooled {
+            format!("{token}{SPOOLED_SUFFIX}")
         } else {
-            name.push('.');
-            name.push_str(STAGED_EXTENSION);
-        }
-        self.dir.join(name)
+            format!("{token}.{STAGED_EXTENSION}")
+        })
     }
 }
 

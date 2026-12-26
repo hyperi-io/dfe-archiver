@@ -99,9 +99,7 @@ fn write_record(record: &Path, paths: &BTreeSet<PathBuf>) -> std::io::Result<()>
         lines.push_str(&path.to_string_lossy());
         lines.push('\n');
     }
-    let partial = record.with_extension("partial");
-    std::fs::write(&partial, lines)?;
-    std::fs::rename(&partial, record)
+    scalo::io::write_durable(record, lines.as_bytes())
 }
 
 #[cfg(test)]

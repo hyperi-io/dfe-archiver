@@ -8,32 +8,15 @@
 
 use crate::compression::{Compression, compress_block};
 use crate::config::ArchiveConfig;
-use crate::storage::{Closed, PendingUpload, StorageBackend};
+use crate::storage::{Closed, PendingUpload, StorageBackend, unique_token};
 use crate::types::OffsetSet;
 use crate::{Error, Result};
 use bytes::Bytes;
 use jiff::Timestamp;
 use scalo::transport::KafkaToken;
-use std::hash::BuildHasher;
-use std::sync::atomic::{AtomicU64, Ordering};
 use tracing::{debug, info};
 
 const MAX_OPEN_RETRIES: u32 = 10_000;
-
-/// A file-name component unique to one writer.
-///
-/// An object-store `create` stages the file locally and never asks the store
-/// whether the key is taken, so two writers on the same destination and window
-/// -- two replicas, or an evicted writer still closing beside its replacement
-/// -- would otherwise pick the same key, and the later upload would replace
-/// the earlier object.
-fn writer_token() -> String {
-    static NEXT: AtomicU64 = AtomicU64::new(0);
-    let n = NEXT.fetch_add(1, Ordering::Relaxed);
-    // RandomState is seeded from the OS, so the value differs between processes as well as writers.
-    let hash = std::hash::RandomState::new().hash_one((std::process::id(), n));
-    format!("{hash:016x}")
-}
 
 /// A file complete on local disk and still to reach the store, with the
 /// records it holds.
@@ -266,6 +249,12 @@ pub struct ArchiveWriter {
     /// returned `CloseStats` would drop a roll and undercount the closes.
     rolls: Vec<CloseStats>,
     /// The file-name component no other writer shares.
+    ///
+    /// An object-store `create` stages the file locally and never asks the
+    /// store whether the key is taken, so two writers on the same destination
+    /// and window -- two replicas, or an evicted writer still closing beside
+    /// its replacement -- would otherwise pick the same key, and the later
+    /// upload would replace the earlier object.
     token: String,
     /// Offsets of the records appended to the open file.
     held: OffsetSet,
@@ -295,7 +284,7 @@ impl ArchiveWriter {
             last_stem: None,
             files_opened: 0,
             rolls: Vec::new(),
-            token: writer_token(),
+            token: unique_token(),
             held: OffsetSet::default(),
             held_records: 0,
             settled: Settled::default(),
@@ -693,7 +682,7 @@ mod tests {
     use crate::storage::StorageBackend;
     use async_trait::async_trait;
     use std::collections::HashMap;
-    use std::sync::atomic::AtomicU32;
+    use std::sync::atomic::{AtomicU32, Ordering};
     use std::sync::{Arc, Mutex};
 
     /// What a mock's `close` answers.
