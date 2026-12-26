@@ -18,7 +18,7 @@
 //! It is replayed by copying it to the tail under this start's stamp and
 //! popping the front, so a kill at any point leaves at least one copy.
 //!
-//! [`BlockSpool::front`] is the one place the front is read. It retries a read
+//! `BlockSpool::front` is the one place the front is read. It retries a read
 //! that may succeed later and sets damaged data aside, so no entry stops the
 //! ones behind it.
 
