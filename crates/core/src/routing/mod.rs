@@ -140,12 +140,11 @@ impl Router {
     /// none, or one past [`MAX_ROUTED_VALUE_BYTES`], goes under `default_segment`.
     #[must_use]
     pub fn topic_destination(&self, message: &KafkaMessage) -> CompactString {
-        if !routable_topic(&message.topic) {
-            return CompactString::from(self.config.default_segment.as_str());
-        }
-        match path_segment(&message.topic) {
-            Cow::Borrowed(_) => message.topic.clone(),
-            Cow::Owned(encoded) => CompactString::from(encoded),
+        let topic = &message.token().topic;
+        if routable_topic(topic) {
+            CompactString::from(path_segment(topic))
+        } else {
+            CompactString::from(self.config.default_segment.as_str())
         }
     }
 
@@ -161,9 +160,10 @@ impl Router {
         let fields = self.expression_fields();
         let mut destination = String::new();
         // A record pushed with no routing key, or an over-long one, has no topic folder.
-        let has_topic = routable_topic(&message.topic);
+        let topic = &message.token().topic;
+        let has_topic = routable_topic(topic);
         if has_topic {
-            destination.push_str(&path_segment(&message.topic));
+            destination.push_str(&path_segment(topic));
         }
         let mut fallback_fields = Vec::new();
 

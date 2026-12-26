@@ -519,7 +519,6 @@ version = "0.0.0"
 dependencies = [
  "async-trait",
  "bytes",
- "compact_str",
  "dfe-archiver-core",
  "fs2",
  "futures",

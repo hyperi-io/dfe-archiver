@@ -7,59 +7,29 @@
 // Copyright:    (c) 2026 HYPERI PTY LIMITED
 
 use bytes::Bytes;
-use compact_str::CompactString;
 use scalo::transport::KafkaToken;
 use scalo::transport::kafka::KafkaAssignment;
 use std::sync::Arc;
 
-/// Message received from Kafka
+/// A record as the transport received it.
 #[derive(Debug, Clone)]
 pub struct KafkaMessage {
-    /// Message key (topic for routing)
-    pub key: Option<Arc<str>>,
-
     /// Message payload, sharing the transport's buffer
     pub payload: Bytes,
 
-    /// Topic name
-    pub topic: CompactString,
-
-    /// Partition
-    pub partition: i32,
-
-    /// Offset
-    pub offset: i64,
-
-    /// Timestamp (milliseconds)
-    pub timestamp_ms: Option<i64>,
-
-    /// Commit token for at-least-once delivery
+    /// Commit token, which carries the topic, partition and offset
     pub(crate) token: KafkaToken,
 }
 
 impl KafkaMessage {
     /// Create a new message (used by transport adapters)
-    pub fn new(
-        key: Option<Arc<str>>,
-        payload: Bytes,
-        topic: CompactString,
-        partition: i32,
-        offset: i64,
-        timestamp_ms: Option<i64>,
-        token: KafkaToken,
-    ) -> Self {
-        Self {
-            key,
-            payload,
-            topic,
-            partition,
-            offset,
-            timestamp_ms,
-            token,
-        }
+    #[must_use]
+    pub fn new(payload: Bytes, token: KafkaToken) -> Self {
+        Self { payload, token }
     }
 
-    /// Get the commit token (for transport layer)
+    /// The commit token, for the topic, partition and offset.
+    #[must_use]
     pub fn token(&self) -> &KafkaToken {
         &self.token
     }
@@ -67,15 +37,10 @@ impl KafkaMessage {
     /// Create a test message (for benchmarks and tests)
     #[must_use]
     pub fn for_test(payload: impl Into<Bytes>, topic: &str, partition: i32, offset: i64) -> Self {
-        Self {
-            key: None,
-            payload: payload.into(),
-            topic: CompactString::from(topic),
-            partition,
-            offset,
-            timestamp_ms: None,
-            token: KafkaToken::new(Arc::from(topic), partition, offset),
-        }
+        Self::new(
+            payload.into(),
+            KafkaToken::new(Arc::from(topic), partition, offset),
+        )
     }
 
     /// Destructure into payload and commit token, moving the payload without copying
@@ -208,26 +173,6 @@ impl OffsetSet {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn test_kafka_message_for_test() {
-        let msg = KafkaMessage::for_test(b"hello".to_vec(), "test-topic", 0, 42);
-        assert_eq!(msg.topic.as_str(), "test-topic");
-        assert_eq!(msg.partition, 0);
-        assert_eq!(msg.offset, 42);
-        assert_eq!(&msg.payload[..], b"hello");
-        assert!(msg.key.is_none());
-        assert!(msg.timestamp_ms.is_none());
-    }
-
-    #[test]
-    fn test_kafka_message_clone() {
-        let msg = KafkaMessage::for_test(b"payload".to_vec(), "t", 1, 5);
-        let cloned = msg.clone();
-        assert_eq!(cloned.topic, msg.topic);
-        assert_eq!(cloned.offset, msg.offset);
-        assert_eq!(cloned.payload, msg.payload);
-    }
 
     #[test]
     fn test_into_parts_moves_payload() {

@@ -1473,7 +1473,7 @@ impl Archiver {
     async fn process_messages(&self, messages: Vec<dfe_archiver_core::KafkaMessage>) {
         let batch_len = messages.len();
         if tracing::enabled!(tracing::Level::DEBUG) {
-            let mut topics: Vec<&str> = messages.iter().map(|m| m.topic.as_str()).collect();
+            let mut topics: Vec<&str> = messages.iter().map(|m| &*m.token().topic).collect();
             topics.sort_unstable();
             topics.dedup();
             debug!(count = batch_len, topics = ?topics, "Received batch from Kafka");
@@ -1595,9 +1595,9 @@ impl Archiver {
                 &fallback_fields,
             );
             trace!(
-                topic = %message.topic,
-                partition = message.partition,
-                offset = message.offset,
+                topic = %message.token().topic,
+                partition = message.token().partition,
+                offset = message.token().offset,
                 destination = %destination,
                 payload_bytes = message.payload.len(),
                 "Routed message"
@@ -2399,12 +2399,10 @@ impl Archiver {
         let entries = records
             .into_iter()
             .map(|message| {
-                let source =
-                    DlqSource::kafka(message.topic.as_str(), message.partition, message.offset);
-                let destination = message.topic.to_string();
-                let (payload, _) = message.into_parts();
+                let (payload, token) = message.into_parts();
+                let source = DlqSource::kafka(&*token.topic, token.partition, token.offset);
                 DlqEntry::new("dfe-archiver", reason.as_str(), Vec::from(payload))
-                    .with_destination(destination)
+                    .with_destination(&*token.topic)
                     .with_source(source)
             })
             .collect();

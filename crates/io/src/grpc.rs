@@ -21,7 +21,6 @@
 //! runtime worker would hold up every task queued behind it.
 
 use bytes::Bytes;
-use compact_str::CompactString;
 use dfe_archiver_core::config::GrpcConfig;
 use dfe_archiver_core::types::KafkaMessage;
 use dfe_archiver_core::{Error, Result};
@@ -176,15 +175,7 @@ impl PushTransportAdapter {
             .records
             .into_iter()
             .zip(batch.commit_tokens)
-            .map(|(record, token)| {
-                message(
-                    &self.no_topic,
-                    record.key,
-                    record.payload,
-                    record.metadata.timestamp_ms,
-                    token.seq,
-                )
-            })
+            .map(|(record, token)| message(&self.no_topic, record.key, record.payload, token.seq))
             .collect();
 
         Ok(ReceivedBatch {
@@ -468,15 +459,7 @@ impl Intake {
         };
         let messages = (first..)
             .zip(records)
-            .map(|(seq, record)| {
-                message(
-                    &self.no_topic,
-                    record.key,
-                    record.payload,
-                    record.timestamp_ms,
-                    seq,
-                )
-            })
+            .map(|(seq, record)| message(&self.no_topic, record.key, record.payload, seq))
             .collect();
         let batch = ReceivedBatch {
             messages,
@@ -509,15 +492,7 @@ impl Intake {
         let messages = (first..)
             .zip(records)
             .take(stored)
-            .map(|(seq, record)| {
-                message(
-                    &self.no_topic,
-                    record.key,
-                    record.payload,
-                    record.metadata.timestamp_ms,
-                    seq,
-                )
-            })
+            .map(|(seq, record)| message(&self.no_topic, record.key, record.payload, seq))
             .collect();
         let batch = ReceivedBatch {
             messages,
@@ -549,24 +524,9 @@ impl Intake {
 
 /// A pushed record as the pipeline's message. A push stream has no partitions
 /// and no broker offsets, so `seq` stands in for the offset.
-fn message(
-    no_topic: &Arc<str>,
-    key: Option<Arc<str>>,
-    payload: Bytes,
-    timestamp_ms: Option<i64>,
-    seq: u64,
-) -> KafkaMessage {
-    let topic = key.as_ref().unwrap_or(no_topic).clone();
-    let offset = seq.cast_signed();
-    KafkaMessage::new(
-        key,
-        payload,
-        CompactString::from(topic.as_ref()),
-        0,
-        offset,
-        timestamp_ms,
-        KafkaToken::new(topic, 0, offset),
-    )
+fn message(no_topic: &Arc<str>, key: Option<Arc<str>>, payload: Bytes, seq: u64) -> KafkaMessage {
+    let topic = key.unwrap_or_else(|| Arc::clone(no_topic));
+    KafkaMessage::new(payload, KafkaToken::new(topic, 0, seq.cast_signed()))
 }
 
 /// scalo's receive-only transport config for the archiver's `grpc` section,

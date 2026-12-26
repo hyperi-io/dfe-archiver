@@ -6,7 +6,6 @@
 // License:      BUSL-1.1
 // Copyright:    (c) 2026 HYPERI PTY LIMITED
 
-use compact_str::CompactString;
 use dfe_archiver_core::config::KafkaConfig;
 use dfe_archiver_core::types::KafkaMessage;
 use dfe_archiver_core::{Error, Result};
@@ -117,25 +116,14 @@ impl TransportAdapter {
             .into_iter()
             .zip(batch.commit_tokens)
             .map(|(record, token)| {
-                let topic = CompactString::from(token.topic.as_ref());
-                let partition = token.partition;
-                let offset = token.offset;
                 trace!(
-                    topic = %topic,
-                    partition,
-                    offset,
+                    topic = %token.topic,
+                    partition = token.partition,
+                    offset = token.offset,
                     payload_bytes = record.payload.len(),
                     "Received Kafka message"
                 );
-                KafkaMessage::new(
-                    record.key,
-                    record.payload,
-                    topic,
-                    partition,
-                    offset,
-                    record.metadata.timestamp_ms,
-                    token,
-                )
+                KafkaMessage::new(record.payload, token)
             })
             .collect();
 
