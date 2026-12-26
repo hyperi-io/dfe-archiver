@@ -36,9 +36,10 @@ pub struct TieredBufferConfig {
     /// size (default 100,000).
     pub hot_buffer_records: usize,
 
-    /// Bytes every destination's hot buffer may hold together. Past it the
-    /// largest buffers flush first, so `hot_buffer_size` is a ceiling per
-    /// destination rather than a figure multiplied by the destination count.
+    /// Bytes every destination's hot buffer may hold together, each record's
+    /// offset included. Past it the largest buffers flush first, so
+    /// `hot_buffer_size` is a ceiling per destination rather than a figure
+    /// multiplied by the destination count.
     pub max_hot_bytes: usize,
 
     /// Flush age for hot buffers (seconds)
@@ -56,6 +57,9 @@ impl Default for TieredBufferConfig {
         }
     }
 }
+
+/// What a hot buffer keeps beside each record: its offset and where it ends.
+const RECORD_INDEX_BYTES: usize = size_of::<KafkaToken>() + size_of::<usize>();
 
 /// Hot buffer for a single destination (Tier 1).
 /// Appends payload+newline directly during push to avoid a separate
@@ -106,6 +110,11 @@ impl HotBuffer {
 
     fn size(&self) -> usize {
         self.data.len()
+    }
+
+    /// The memory its records take, where each ends and its offset included.
+    fn held(&self) -> usize {
+        self.data.len() + self.record_count * RECORD_INDEX_BYTES
     }
 
     fn age_secs(&self) -> u64 {
@@ -258,7 +267,7 @@ impl TieredBufferManager {
                 );
                 self.stats
                     .current_hot_bytes
-                    .fetch_sub(buffer.size(), Ordering::Relaxed);
+                    .fetch_sub(buffer.held(), Ordering::Relaxed);
                 batches_to_write.push(buffer.drain(evict_key, FlushTrigger::Eviction));
                 self.stats
                     .hot_buffer_evictions
@@ -273,12 +282,12 @@ impl TieredBufferManager {
             HotBuffer::new()
         });
 
-        let payload_size = payload.len() + 1; // payload + newline
+        let record_size = payload.len() + 1 + RECORD_INDEX_BYTES; // payload + newline
         entry.push(&payload, offset);
         drop(payload); // free Kafka allocation immediately
         self.stats
             .current_hot_bytes
-            .fetch_add(payload_size, Ordering::Relaxed);
+            .fetch_add(record_size, Ordering::Relaxed);
 
         trace!(
             destination = %key,
@@ -305,7 +314,7 @@ impl TieredBufferManager {
                 bytes = entry.size(),
                 "Hot buffer flush"
             );
-            let flush_bytes = entry.size();
+            let flush_bytes = entry.held();
             let batch = entry.drain(key, trigger);
             self.stats
                 .current_hot_bytes
@@ -327,7 +336,7 @@ impl TieredBufferManager {
                 .hot_buffers
                 .iter()
                 .filter(|entry| !entry.is_empty())
-                .max_by_key(|entry| entry.size())
+                .max_by_key(|entry| entry.held())
                 .map(|entry| entry.key().clone());
             let Some(key) = largest else {
                 break;
@@ -335,7 +344,7 @@ impl TieredBufferManager {
             let Some(mut entry) = self.hot_buffers.get_mut(&key) else {
                 break;
             };
-            let bytes = entry.size();
+            let bytes = entry.held();
             debug!(
                 destination = %key,
                 bytes,
@@ -367,7 +376,7 @@ impl TieredBufferManager {
                 );
                 self.stats
                     .current_hot_bytes
-                    .fetch_sub(entry.size(), Ordering::Relaxed);
+                    .fetch_sub(entry.held(), Ordering::Relaxed);
                 batches.push(entry.drain(key.clone(), FlushTrigger::Shutdown));
             }
         }
@@ -392,7 +401,7 @@ impl TieredBufferManager {
                 );
                 self.stats
                     .current_hot_bytes
-                    .fetch_sub(entry.size(), Ordering::Relaxed);
+                    .fetch_sub(entry.held(), Ordering::Relaxed);
                 batches.push(entry.drain(key, FlushTrigger::Age));
             }
         }
@@ -422,7 +431,7 @@ impl TieredBufferManager {
     /// from the running total.
     #[cfg(test)]
     fn held_bytes(&self) -> usize {
-        self.hot_buffers.iter().map(|entry| entry.size()).sum()
+        self.hot_buffers.iter().map(|entry| entry.held()).sum()
     }
 }
 
@@ -657,12 +666,35 @@ mod tests {
         );
     }
 
+    /// Small records take more memory for their offsets than for their bytes,
+    /// and the cap bounds the two together.
+    #[test]
+    fn the_cap_counts_the_offset_kept_with_each_record() {
+        const CAP: usize = 64 * 1024;
+        let mut config = config_with(10, 1024 * 1024);
+        config.max_hot_bytes = CAP;
+        let manager = TieredBufferManager::new(config);
+
+        let flushed = (0..50_000)
+            .map(|offset| manager.push("dest", make_message(b"{}", "t", offset)))
+            .find(|batches| !batches.is_empty())
+            .expect("the cap flushes a buffer far short of its flush size");
+
+        let record = b"{}\n".len() + size_of::<KafkaToken>() + size_of::<usize>();
+        assert_eq!(
+            flushed[0].record_count,
+            CAP / record + 1,
+            "flushed by the first record past the cap"
+        );
+    }
+
     /// At the cap the largest buffer flushes, and a smaller one keeps filling.
     #[test]
     fn the_largest_buffer_flushes_first_at_the_cap() {
+        let record = b"123456789\n".len() + RECORD_INDEX_BYTES;
         let mut config = config_with(10, 1024 * 1024);
-        // Four records of ten bytes pass it.
-        config.max_hot_bytes = 39;
+        // The fourth record passes it.
+        config.max_hot_bytes = 4 * record - 1;
         let manager = TieredBufferManager::new(config);
 
         for offset in 0..3 {
@@ -676,7 +708,7 @@ mod tests {
         assert_eq!(flushed[0].trigger, FlushTrigger::Size);
         assert_eq!(
             manager.held_bytes(),
-            10,
+            record,
             "the small buffer keeps its record"
         );
     }

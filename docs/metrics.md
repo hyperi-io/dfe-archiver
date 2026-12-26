@@ -57,7 +57,7 @@ Every counter starts at 0 with the process.
 | `kafka_lag` | Records past this pod's read position, all partitions |
 | `pipeline_delivery_guarantee{guarantee,reason}` | 1 for the delivery guarantee in force |
 | `hot_buffers_active` | Hot buffers, at most 64, empty ones included |
-| `hot_buffers_bytes` | Bytes in the hot buffers |
+| `hot_buffers_bytes` | Bytes in the hot buffers, 48 more a record included |
 | `buffer_bytes` | The same value as `hot_buffers_bytes` |
 | `buffer_records` | Records in the hot buffers |
 | `unique_destinations` | Archive writers open, one per destination |
