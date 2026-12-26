@@ -525,31 +525,9 @@ impl ArchiveWriter {
 
     /// Roll to a new file, recording the closed file in `rolls`.
     async fn roll(&mut self, trigger: &'static str) -> Result<()> {
-        if let Some(state) = self.state.take() {
-            if state.compressed_bytes == 0 {
-                self.discard_empty(&state.path).await;
-                return self.open_new_file().await;
-            }
-            let compressed_bytes = state.compressed_bytes;
-            let records = self.held_records;
-            self.finish(&state.path).await?;
-            info!(
-                path = %state.path,
-                file_size = compressed_bytes,
-                uncompressed = state.uncompressed_bytes,
-                records,
-                trigger,
-                "Closed archive file"
-            );
-            self.rolls.push(CloseStats {
-                compressed_bytes,
-                records,
-                trigger: Some(trigger),
-            });
-        }
-
-        self.open_new_file().await?;
-        Ok(())
+        let closed = self.close_file(Some(trigger)).await?;
+        self.rolls.extend(closed);
+        self.open_new_file().await
     }
 
     /// Open a new archive file.
@@ -617,6 +595,11 @@ impl ArchiveWriter {
     ///
     /// Returns an error when the finishing of the file fails.
     pub async fn close(&mut self) -> Result<Option<CloseStats>> {
+        self.close_file(None).await
+    }
+
+    /// [`Self::close`], with what `trigger` rolled the file, if anything did.
+    async fn close_file(&mut self, trigger: Option<&'static str>) -> Result<Option<CloseStats>> {
         let Some(state) = self.state.take() else {
             return Ok(None);
         };
@@ -632,12 +615,13 @@ impl ArchiveWriter {
             file_size = compressed_bytes,
             uncompressed = state.uncompressed_bytes,
             records,
-            "Closed archive writer"
+            trigger,
+            "Closed archive file"
         );
         Ok(Some(CloseStats {
             compressed_bytes,
             records,
-            trigger: None,
+            trigger,
         }))
     }
 
@@ -657,14 +641,11 @@ impl ArchiveWriter {
     ///
     /// Returns an error when [`Self::close`] fails.
     pub async fn close_if_aged(&mut self) -> Result<Option<CloseStats>> {
-        let Some(trigger) = self.should_roll() else {
+        let trigger = self.should_roll();
+        if trigger.is_none() {
             return Ok(None);
-        };
-
-        Ok(self.close().await?.map(|stats| CloseStats {
-            trigger: Some(trigger),
-            ..stats
-        }))
+        }
+        self.close_file(trigger).await
     }
 
     /// Expose `generate_path` for testing

@@ -53,8 +53,8 @@ Each destination gets a hot buffer in memory and an archive writer with one open
 - A buffer flushes at `buffer.flush_bytes` plus one record, at `buffer.flush_records`, or once its first record is `buffer.flush_age_secs` old.
 - Age is checked as records arrive and by a timer that fires every `buffer.flush_age_secs`, so with no other traffic a record can wait close to twice that.
 - All buffers together hold at most a quarter of the memory guard's limit. Past it the largest flush first, so `flush_bytes` is a ceiling per destination, never multiplied by the destination count.
-- A buffer allocates nothing until a record arrives and hands its memory to the batch it flushes. The cap counts bytes buffered, and a growing buffer's allocation can run to twice that.
-- Past `archive.max_writers` writers, the one that has gone longest without a write closes in the background and its file completes as on a roll (`writer_evictions_total`). It keeps its slot until it closes, so a write for another destination waits.
+- A buffer allocates nothing until a record arrives and hands its memory to the batch it flushes. The cap counts each record and the 48 bytes kept beside it, and a growing buffer's allocation can run to twice that.
+- Past `archive.max_writers` writers, the one that has gone longest without a write closes first and its file completes as on a roll (`writer_evictions_total`). The write that needed its place waits for that.
 - A writer hands its data to the compressor at each flush, so an idle writer holds no buffer.
 
 | Key | Default | What it sets |

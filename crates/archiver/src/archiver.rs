@@ -30,7 +30,6 @@ use crate::config::{Config, SharedConfig};
 use crate::metrics::{ArchiverMetrics, DropReason, QuarantineReason, RemovalReason};
 use crate::spool_limits::SpoolLimits;
 use crate::spool_paths::report_left_behind;
-use crate::writers::{Closing, Lookup, SharedWriter, WriterCache};
 use dfe_archiver_core::archive::{
     ArchiveWriter, CloseStats, FlushStats, PendingFile, RollingPolicy, Settled,
 };
@@ -45,6 +44,7 @@ use dfe_archiver_io::{
     BackendFactory, PushSpool, ReceivedBatch, Redelivers, SourceTransport, SpoolSettings, Staging,
 };
 use futures::StreamExt as _;
+use lru::LruCache;
 use rayon::prelude::*;
 use scalo::backoff::Backoff;
 use scalo::dlq::{Dlq, DlqEntry, DlqSource, Placement, PlacementEnd};
@@ -54,12 +54,13 @@ use scalo::parse_guard::MAX_PARSE_DEPTH;
 use scalo::scaling::ScalingPressure;
 use scalo::transport::{DeliveryStatus, KafkaToken, SinkConfirmation};
 use scalo::{AckHeldSource, SelfRegulationGovernor};
+use std::num::NonZeroUsize;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::task::Poll;
 use std::time::{Duration, Instant};
-use tokio::sync::Semaphore;
+use tokio::sync::{Mutex, OwnedMutexGuard, Semaphore};
 use tokio::task::{JoinError, JoinSet};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, instrument, trace, warn};
@@ -695,6 +696,9 @@ enum WriteStop {
     GaveUp(Error),
 }
 
+/// One destination's writer, locked for each write.
+type SharedWriter = Arc<Mutex<ArchiveWriter>>;
+
 /// Main archiver pipeline
 pub struct Archiver {
     /// Startup config snapshot, which every section but `kafka.batch_size` is read from.
@@ -709,14 +713,9 @@ pub struct Archiver {
     router: Router,
     buffer: TieredBufferManager,
     metrics: Arc<ArchiverMetrics>,
-    /// Open archive writers per destination, at most `archive.max_writers`
-    /// counting the evicted ones still closing. Each writer has its own
-    /// `tokio::Mutex`, so destinations never contend.
-    writers: Arc<WriterCache>,
-    /// Closes of LRU-evicted writers, each returning what its file settled.
-    /// Collected every cycle and awaited at drain, so an evicted file's
-    /// offsets are released once it completes and never before.
-    evictions: SettledTasks,
+    /// Archive writers by destination, at most `archive.max_writers`. Each
+    /// writer has its own `tokio::Mutex`, so destinations never contend.
+    writers: parking_lot::Mutex<LruCache<String, SharedWriter>>,
     /// Local disk where object-store files wait for their upload.
     staging: Staging,
     /// The destination's backends, every writer's on the one store client.
@@ -1035,9 +1034,9 @@ impl SettledTasks {
         .await
     }
 
-    /// Wait for every task, up to `limit` when there is one, and return what
-    /// they settled and how many were still running and are stopped.
-    async fn wait(&self, limit: Option<Duration>) -> (Settled, usize) {
+    /// Wait up to `limit` for every task, and return what they settled and how
+    /// many were still running and are stopped.
+    async fn wait(&self, limit: Duration) -> (Settled, usize) {
         let mut running = std::mem::take(&mut *self.0.lock());
         let mut settled = Settled::default();
         let ended = async {
@@ -1045,12 +1044,7 @@ impl SettledTasks {
                 settled.absorb(settled_by(joined));
             }
         };
-        match limit {
-            Some(limit) => {
-                let _ = tokio::time::timeout(limit, ended).await;
-            }
-            None => ended.await,
-        }
+        let _ = tokio::time::timeout(limit, ended).await;
         // Dropping the set stops what it still runs.
         (settled, running.len())
     }
@@ -1059,7 +1053,7 @@ impl SettledTasks {
 /// What an ended task settled.
 fn settled_by(joined: std::result::Result<Settled, JoinError>) -> Settled {
     joined.unwrap_or_else(|e| {
-        error!(error = %e, "A task closing or uploading a file did not finish; its records are read again after a restart");
+        error!(error = %e, "A task uploading a file did not finish; its records are read again after a restart");
         Settled::default()
     })
 }
@@ -1266,7 +1260,9 @@ impl Archiver {
             .map(|_| AtomicU64::new(0))
             .collect();
 
-        let writers = Arc::new(WriterCache::new(config.archive.max_writers));
+        // Unbounded first, because `new` allocates the whole cap.
+        let mut writers = LruCache::unbounded();
+        writers.resize(NonZeroUsize::new(config.archive.max_writers).unwrap_or(NonZeroUsize::MIN));
         let backends = BackendFactory::new(&config.archive, &staging)?;
         let recovered = recover_staging(&staging, transport.redelivers_staged(), &metrics)?;
         staging.ensure_room(spool_limits.min_free_spool_bytes, transport.has_backlog())?;
@@ -1302,8 +1298,7 @@ impl Archiver {
             router,
             buffer,
             metrics,
-            writers,
-            evictions: SettledTasks::default(),
+            writers: parking_lot::Mutex::new(writers),
             staging,
             backends,
             uploads: SettledTasks::default(),
@@ -1439,7 +1434,6 @@ impl Archiver {
                     // Runs after the aged batches so an active destination rolls
                     // through the write path, leaving only idle files here.
                     let mut settled = self.close_aged_writers(Busy::Wait).await;
-                    settled.absorb(self.evictions.collect());
                     settled.absorb(self.uploads.collect());
                     self.release_settled(settled).await;
                     self.staging.retry_removals().await;
@@ -1516,9 +1510,7 @@ impl Archiver {
             "Completing every open file"
         );
         self.write_staged(batches).await;
-        let (mut settled, _) = self.evictions.wait(None).await;
-        settled.absorb(self.close_all_writers().await);
-        settled
+        self.close_all_writers().await
     }
 
     /// Process a batch of messages: route -> write -> release -> update metrics.
@@ -1551,9 +1543,7 @@ impl Archiver {
 
         // Phase 3: release the offsets of durable files -- the at-least-once
         // release point.
-        let mut settled = self.evictions.collect();
-        settled.absorb(self.uploads.collect());
-        self.release_settled(settled).await;
+        self.release_uploaded().await;
 
         self.metrics.set_last_batch_timestamp();
         self.refresh_gauges();
@@ -1943,7 +1933,8 @@ impl Archiver {
             self.metrics.set_intake_spool(spool);
         }
 
-        self.metrics.set_unique_destinations(self.writers.len());
+        self.metrics
+            .set_unique_destinations(self.writers.lock().len());
 
         self.scaling
             .set_component("buffer_depth", self.intake_depth());
@@ -1959,37 +1950,56 @@ impl Archiver {
         );
     }
 
-    /// The destination's writer, created on first use.
+    /// Lock the destination's writer, created on first use.
     ///
-    /// With `archive.max_writers` open or closing, the least recently used
-    /// writer is evicted and closed in the background, and a new one waits
-    /// for that close to finish.
-    async fn writer_for(&self, destination: &str) -> SharedWriter {
-        let lookup = self
-            .writers
-            .lookup(destination, |evicted, writer, slot| {
-                self.spawn_evicted_writer_close(evicted, writer, slot);
-            })
-            .await;
-        match lookup {
-            Lookup::Open(writer) => writer,
-            Lookup::Vacant(slot) => {
-                debug!(destination, "Creating new archive writer");
-                slot.fill(destination, self.create_writer(destination))
-            }
+    /// Past `archive.max_writers` the least recently used writer closes, into
+    /// `settled`, and the new one stays locked until it has, so no batch opens
+    /// a file past the cap. A writer waits only on one older than itself, so
+    /// two never wait on each other.
+    async fn lock_writer(
+        &self,
+        destination: &str,
+        settled: &mut Settled,
+    ) -> OwnedMutexGuard<ArchiveWriter> {
+        let open = self.writers.lock().get(destination).map(Arc::clone);
+        if let Some(writer) = open {
+            return writer.lock_owned().await;
         }
+        debug!(destination, "Creating new archive writer");
+        let writer = Arc::new(Mutex::new(self.create_writer(destination)));
+        let created = Arc::clone(&writer).lock_owned().await;
+        let evicted = self.writers.lock().push(destination.to_string(), writer);
+        if let Some((evicted, writer)) = evicted {
+            debug!(destination = %evicted, "Evicting LRU archive writer");
+            self.metrics.record_writer_eviction();
+            let mut writer = writer.lock().await;
+            let closed = writer.close().await;
+            settled.absorb(settle_close(
+                &self.metrics,
+                &evicted,
+                &mut writer,
+                "evicted",
+                closed,
+            ));
+        }
+        created
     }
 
-    /// Upload and release what is finished while a write is held: `rolled` by
-    /// that write, the aged files of the writers no write holds, and the
-    /// evictions and uploads that ended.
+    /// Release what the uploads that ended settled.
+    async fn release_uploaded(&self) {
+        let settled = self.uploads.collect();
+        self.release_settled(settled).await;
+    }
+
+    /// Upload and release what is finished while a write is held: what that
+    /// write `closed`, the aged files of the writers no write holds, and the
+    /// uploads that ended.
     ///
     /// The loop is inside the write and does none of it, and a full disk frees
     /// only as the store takes files and the intake spool lets their records go.
-    async fn release_finished(&self, rolled: Settled) {
-        let mut settled = rolled;
+    async fn release_finished(&self, closed: Settled) {
+        let mut settled = closed;
         settled.absorb(self.close_aged_writers(Busy::Skip).await);
-        settled.absorb(self.evictions.collect());
         settled.absorb(self.uploads.collect());
         self.release_settled(settled).await;
         self.refresh_stale_gauges();
@@ -2075,9 +2085,10 @@ impl Archiver {
         let mut failures: u32 = 0;
         let mut settled = Settled::default();
         let outcome = {
-            let writer_arc = self.writer_for(batch.destination.as_str()).await;
             // Held across retries, so a later batch for this destination waits behind this one.
-            let mut writer = writer_arc.lock().await;
+            let mut writer = self
+                .lock_writer(batch.destination.as_str(), &mut settled)
+                .await;
             loop {
                 // Compress the batch into the file, rolling first if it is due.
                 let written = writer.append_block(batch.data.clone()).await;
@@ -2095,7 +2106,8 @@ impl Archiver {
                         break Ok(flush_stats);
                     }
                     Err(e) => {
-                        self.release_finished(writer.take_settled()).await;
+                        settled.absorb(writer.take_settled());
+                        self.release_finished(std::mem::take(&mut settled)).await;
                         if let Some(stop) = self
                             .after_write_failure(&mut failures, batch.destination.as_str(), e)
                             .await
@@ -2188,9 +2200,13 @@ impl Archiver {
     /// shutdown, and an active one overruns the interval by however long it
     /// waits for the next batch.
     async fn close_aged_writers(&self, busy: Busy) -> Settled {
-        // The parking_lot lock guards the map only, so the writers are
-        // snapshotted and it is released before awaiting any writer's mutex.
-        let writers = self.writers.snapshot();
+        // A copy, because no writer's mutex can be awaited under the map's lock.
+        let writers: Vec<(String, SharedWriter)> = {
+            let open = self.writers.lock();
+            open.iter()
+                .map(|(destination, writer)| (destination.clone(), Arc::clone(writer)))
+                .collect()
+        };
 
         let mut settled = Settled::default();
         for (dest, writer_arc) in writers {
@@ -2211,29 +2227,6 @@ impl Archiver {
             ));
         }
         settled
-    }
-
-    /// Close an LRU-evicted writer in the background, holding its `slot`
-    /// until the close finishes. The writer's own Mutex is held during close,
-    /// and a write to the same destination meanwhile goes to a fresh writer,
-    /// whose file names never collide with this one's.
-    fn spawn_evicted_writer_close(
-        &self,
-        destination: String,
-        writer_arc: SharedWriter,
-        slot: Closing,
-    ) {
-        let metrics = Arc::clone(&self.metrics);
-        debug!(destination = %destination, "Evicting LRU archive writer");
-        metrics.record_writer_eviction();
-        self.evictions.spawn(async move {
-            let mut writer = writer_arc.lock().await;
-            let closed = writer.close().await;
-            let settled = settle_close(&metrics, &destination, &mut writer, "evicted", closed);
-            drop(writer);
-            drop(slot);
-            settled
-        });
     }
 
     /// Create a new archive writer for a destination.
@@ -2289,7 +2282,7 @@ impl Archiver {
         info!(received, "Draining buffers");
         let settled = self.complete_files().await;
         self.release_settled(settled).await;
-        let (uploaded, stopped) = self.uploads.wait(Some(DRAIN_UPLOAD_LIMIT)).await;
+        let (uploaded, stopped) = self.uploads.wait(DRAIN_UPLOAD_LIMIT).await;
         if stopped > 0 {
             warn!(
                 uploads = stopped,
@@ -2337,7 +2330,10 @@ impl Archiver {
 
     /// Complete every open file, concurrently, and return what they settled.
     async fn close_all_writers(&self) -> Settled {
-        let writers = self.writers.take_all();
+        let writers: Vec<(String, SharedWriter)> = {
+            let mut open = self.writers.lock();
+            std::iter::from_fn(|| open.pop_lru()).collect()
+        };
         debug!(writer_count = writers.len(), "Closing archive writers");
 
         let closed: Vec<_> =
@@ -2557,12 +2553,12 @@ impl Archiver {
 mod tests {
     use super::Archiver;
     use super::{
-        Backoff, DRAIN_WRITE_RETRY_LIMIT, RefusedFile, SinkCircuit, UPLOAD_RETRY_FIRST,
-        UPLOAD_RETRY_MAX, Uploader, WRITE_RETRY_FIRST, WRITE_RETRY_MAX, buffer_config,
-        buffer_message, dead_letter_refused_file, held_record_cap, leased_bytes, publish_kafka_lag,
-        received_bytes, record_files_opened, record_rolls, record_routing_fallbacks,
-        restart_required_changes, sampled_reason, sink_confirmation, spawn_dlq, upload_retry_delay,
-        upload_until_settled, waiting_upload_cap,
+        Backoff, DRAIN_WRITE_RETRY_LIMIT, RefusedFile, SharedWriter, SinkCircuit,
+        UPLOAD_RETRY_FIRST, UPLOAD_RETRY_MAX, Uploader, WRITE_RETRY_FIRST, WRITE_RETRY_MAX,
+        buffer_config, buffer_message, dead_letter_refused_file, held_record_cap, leased_bytes,
+        publish_kafka_lag, received_bytes, record_files_opened, record_rolls,
+        record_routing_fallbacks, restart_required_changes, sampled_reason, sink_confirmation,
+        spawn_dlq, upload_retry_delay, upload_until_settled, waiting_upload_cap,
     };
     use crate::config::{SharedConfig, validate_config};
     use crate::metrics::ArchiverMetrics;
@@ -2585,6 +2581,7 @@ mod tests {
     use scalo::memory::{MemoryGuard, MemoryGuardConfig, UsageSource};
     use scalo::scaling::{ScalingPressure, ScalingPressureConfig};
     use scalo::transport::{DeadLetterReason, SinkConfirmation};
+    use std::num::NonZeroUsize;
     use std::path::Path;
     use std::sync::Arc;
     use std::sync::atomic::AtomicU64;
@@ -3597,6 +3594,16 @@ mod tests {
         .expect("archiver")
     }
 
+    /// The unlabelled counter `name`, 0 before its first increment.
+    fn total(manager: &scalo::metrics::MetricsManager, name: &str) -> u64 {
+        let prefix = format!("archiver_{name} ");
+        manager
+            .render()
+            .lines()
+            .find_map(|line| line.strip_prefix(&prefix)?.parse().ok())
+            .unwrap_or(0)
+    }
+
     /// One record for each of `count` destinations, as a batch each.
     fn a_batch_each(archiver: &Archiver, count: i64) -> Vec<StagedBatch> {
         for offset in 0..count {
@@ -3682,13 +3689,7 @@ mod tests {
             scalo::metrics::MetricsConfig::offline("archiver"),
         );
         let metrics = Arc::new(ArchiverMetrics::register(&manager, "test"));
-        let closed = || -> u64 {
-            manager
-                .render()
-                .lines()
-                .find_map(|line| line.strip_prefix("archiver_files_closed_total "))
-                .map_or(0, |count| count.parse().expect("a count"))
-        };
+        let closed = || total(&manager, "files_closed_total");
         let dir = tempfile::TempDir::new().expect("temp dir");
         let archiver = unconnected(dir.path(), TRANSPORT_KAFKA, 2, &metrics).await;
 
@@ -3698,16 +3699,24 @@ mod tests {
         std::fs::write(&archive, b"").expect("block the archive directory");
         let failing = archiver.write_staged(a_batch_each(&archiver, 5));
         assert!(tokio::time::timeout(LONG_ENOUGH, failing).await.is_err());
-        assert_eq!(archiver.writers.len(), 2, "writes in progress at once");
+        assert_eq!(archiver.writers.lock().len(), 2, "writes at once");
 
         std::fs::remove_file(&archive).expect("unblock the archive directory");
         archiver.write_staged(a_batch_each(&archiver, 5)).await;
-        assert_eq!(archiver.writers.len(), 5);
+        assert_eq!(archiver.writers.lock().len(), 5);
 
         // The two least recently used close first, and locked they keep their places.
-        let writers = archiver.writers.snapshot();
+        let oldest: Vec<SharedWriter> = {
+            let writers = archiver.writers.lock();
+            writers
+                .iter()
+                .rev()
+                .take(2)
+                .map(|(_, writer)| Arc::clone(writer))
+                .collect()
+        };
         let mut locked = Vec::new();
-        for (_, writer) in writers.iter().rev().take(2) {
+        for writer in &oldest {
             locked.push(writer.lock().await);
         }
         let closing = archiver.close_all_writers();
@@ -3721,6 +3730,50 @@ mod tests {
         drop(locked);
         closing.await;
         assert_eq!(closed(), 5);
+    }
+
+    /// With `archive.max_writers` open, a write for another destination opens
+    /// no file until the least recently used one has closed, and a second
+    /// batch for that destination shares its file.
+    #[tokio::test]
+    async fn a_new_destination_opens_no_file_until_the_evicted_one_closes() {
+        let manager = scalo::metrics::MetricsManager::with_config(
+            scalo::metrics::MetricsConfig::offline("archiver"),
+        );
+        let metrics = Arc::new(ArchiverMetrics::register(&manager, "test"));
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let archiver = unconnected(dir.path(), TRANSPORT_GRPC, 4, &metrics).await;
+        let cap = NonZeroUsize::new(2).expect("above zero");
+        archiver.writers.lock().resize(cap);
+        archiver.write_staged(a_batch_each(&archiver, 2)).await;
+        let oldest = {
+            let writers = archiver.writers.lock();
+            let (_, writer) = writers.peek_lru().expect("two writers are open");
+            Arc::clone(writer)
+        };
+
+        let mut batches = Vec::new();
+        for offset in 2..4 {
+            let record = KafkaMessage::for_test(b"{}".to_vec(), "events", 0, offset);
+            assert!(archiver.buffer.push("dest-new", record).is_empty());
+            batches.extend(archiver.buffer.flush_all());
+        }
+        let held = oldest.lock().await;
+        let writing = archiver.write_staged(batches);
+        tokio::pin!(writing);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(500), &mut writing)
+                .await
+                .is_err()
+        );
+        assert_eq!(total(&manager, "files_created_total"), 2);
+        drop(held);
+        writing.await;
+
+        assert_eq!(total(&manager, "files_created_total"), 3);
+        assert_eq!(total(&manager, "files_closed_total"), 1);
+        assert_eq!(total(&manager, "writer_evictions_total"), 1);
+        assert_eq!(archiver.writers.lock().len(), 2);
     }
 
     /// A file that fails to close as every file closes is counted, and its

@@ -858,7 +858,7 @@
           "default": 8388608
         },
         "max_writers": {
-          "description": "Maximum number of archive writers open at once, one per routing\ndestination, evicted ones still closing included. At the cap the\nleast recently used writer is evicted and closed in the background,\nand a write for a new destination waits for that close. Caps file\nhandles and bounds `dfe_archiver_unique_destinations` on\nhigh-cardinality keys such as per-org routing.",
+          "description": "Maximum number of archive writers open at once, one per routing\ndestination. At the cap a write for a new destination first closes\nthe least recently used writer. Caps file handles and bounds\n`dfe_archiver_unique_destinations` on high-cardinality keys such as\nper-org routing.",
           "type": "integer",
           "format": "uint",
           "minimum": 0,

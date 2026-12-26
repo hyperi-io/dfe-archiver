@@ -549,11 +549,10 @@ pub struct ArchiveConfig {
     pub multipart_chunk_size: usize,
 
     /// Maximum number of archive writers open at once, one per routing
-    /// destination, evicted ones still closing included. At the cap the
-    /// least recently used writer is evicted and closed in the background,
-    /// and a write for a new destination waits for that close. Caps file
-    /// handles and bounds `dfe_archiver_unique_destinations` on
-    /// high-cardinality keys such as per-org routing.
+    /// destination. At the cap a write for a new destination first closes
+    /// the least recently used writer. Caps file handles and bounds
+    /// `dfe_archiver_unique_destinations` on high-cardinality keys such as
+    /// per-org routing.
     pub max_writers: usize,
 
     /// Batches written at once across destinations, and files closed at once
