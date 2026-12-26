@@ -39,7 +39,7 @@ use dfe_archiver_core::compression::{Compression, decompress_block};
 use dfe_archiver_core::config::{ArchiveConfig, HELD_OFFSET_BYTES};
 use dfe_archiver_core::routing::Router;
 use dfe_archiver_core::storage::{PendingUpload, RecoveredFile, probe_sink};
-use dfe_archiver_core::types::{KafkaMessage, KafkaOffset, OffsetSet};
+use dfe_archiver_core::types::{KafkaMessage, OffsetSet};
 use dfe_archiver_core::{Error, Result};
 use dfe_archiver_io::{
     BackendFactory, PushSpool, ReceivedBatch, Redelivers, SourceTransport, SpoolSettings, Staging,
@@ -907,11 +907,6 @@ fn leased_bytes(batch: &StagedBatch) -> u64 {
     batch.data.len().saturating_sub(batch.record_count) as u64
 }
 
-/// The commit tokens of `offsets`.
-fn tokens_of(offsets: Vec<KafkaOffset>) -> Vec<KafkaToken> {
-    offsets.into_iter().map(KafkaOffset::into_token).collect()
-}
-
 /// Publish `lag`, the records past this pod's read position, to the
 /// `dfe_archiver_kafka_lag` gauge and the composite's `kafka_lag` term.
 /// `None`, from the direct transport, leaves both as they were.
@@ -1682,7 +1677,7 @@ impl Archiver {
                     );
                     let records = batch.record_count as u64;
                     self.withhold(
-                        tokens_of(batch.offsets),
+                        batch.offsets,
                         records,
                         "its local write was still failing at shutdown",
                     )
@@ -2324,7 +2319,7 @@ impl Archiver {
         let reason = error.to_string();
         if !self.dlq.is_enabled() {
             self.drop_without_dlq(
-                tokens_of(batch.offsets),
+                batch.offsets,
                 records,
                 DropReason::Refused,
                 &reason,
@@ -2336,7 +2331,7 @@ impl Archiver {
         let entries = record_dead_letters(&batch, &format!("storage_write_failed: {reason}"));
         // The entries hold their own copy, so the batch's leaves memory before the DLQ write.
         drop(batch.data);
-        let tokens = tokens_of(batch.offsets);
+        let tokens = batch.offsets;
         if entries.len() != tokens.len() {
             // An offset with no record could never be released, and would hold the commit silently.
             error!(

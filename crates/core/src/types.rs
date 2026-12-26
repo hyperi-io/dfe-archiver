@@ -78,57 +78,10 @@ impl KafkaMessage {
         }
     }
 
-    /// Destructure into payload and offset, moving the payload without copying
+    /// Destructure into payload and commit token, moving the payload without copying
     #[must_use]
-    pub fn into_parts(self) -> (Bytes, KafkaOffset) {
-        (self.payload, KafkaOffset::new(self.token))
-    }
-}
-
-/// Kafka offset for commit tracking (newtype around the scalo token)
-#[derive(Debug, Clone)]
-pub struct KafkaOffset(KafkaToken);
-
-impl KafkaOffset {
-    /// Create a new offset from a commit token
-    #[must_use]
-    pub fn new(token: KafkaToken) -> Self {
-        Self(token)
-    }
-
-    /// Topic name
-    #[must_use]
-    pub fn topic(&self) -> &str {
-        &self.0.topic
-    }
-
-    /// Partition number
-    #[must_use]
-    pub fn partition(&self) -> i32 {
-        self.0.partition
-    }
-
-    /// Offset value
-    #[must_use]
-    pub fn offset(&self) -> i64 {
-        self.0.offset
-    }
-
-    /// Consume the offset and return the inner commit token
-    #[must_use]
-    pub fn into_token(self) -> KafkaToken {
-        self.0
-    }
-
-    /// Get a reference to the commit token (for transport layer)
-    pub fn token(&self) -> &KafkaToken {
-        &self.0
-    }
-}
-
-impl From<&KafkaMessage> for KafkaOffset {
-    fn from(msg: &KafkaMessage) -> Self {
-        Self(msg.token.clone())
+    pub fn into_parts(self) -> (Bytes, KafkaToken) {
+        (self.payload, self.token)
     }
 }
 
@@ -199,13 +152,12 @@ pub struct OffsetSet {
 }
 
 impl OffsetSet {
-    /// Add `offsets`, in any order.
-    pub fn extend(&mut self, offsets: impl IntoIterator<Item = KafkaOffset>) {
+    /// Add the offsets of `tokens`, in any order.
+    pub fn extend(&mut self, tokens: impl IntoIterator<Item = KafkaToken>) {
         // Records arrive in runs from one partition, so the last group matched
         // is tried before the others are searched.
         let mut at = 0;
-        for offset in offsets {
-            let token = offset.into_token();
+        for token in tokens {
             at = push_offset(
                 &mut self.partitions,
                 at,
@@ -269,16 +221,6 @@ mod tests {
     }
 
     #[test]
-    fn test_kafka_offset_from_message() {
-        let msg = KafkaMessage::for_test(b"data".to_vec(), "events", 3, 100);
-        let offset = KafkaOffset::from(&msg);
-
-        assert_eq!(offset.topic(), "events");
-        assert_eq!(offset.partition(), 3);
-        assert_eq!(offset.offset(), 100);
-    }
-
-    #[test]
     fn test_kafka_message_clone() {
         let msg = KafkaMessage::for_test(b"payload".to_vec(), "t", 1, 5);
         let cloned = msg.clone();
@@ -291,15 +233,13 @@ mod tests {
     fn test_into_parts_moves_payload() {
         let payload: Vec<u8> = vec![1, 2, 3, 4, 5];
         let msg = KafkaMessage::for_test(payload.clone(), "t", 0, 42);
-        let (extracted_payload, offset) = msg.into_parts();
+        let (extracted_payload, token) = msg.into_parts();
         assert_eq!(extracted_payload, payload);
-        assert_eq!(offset.topic(), "t");
-        assert_eq!(offset.partition(), 0);
-        assert_eq!(offset.offset(), 42);
+        assert_eq!(token, offset("t", 0, 42));
     }
 
-    fn offset(topic: &str, partition: i32, value: i64) -> KafkaOffset {
-        KafkaOffset::from(&KafkaMessage::for_test(Vec::new(), topic, partition, value))
+    fn offset(topic: &str, partition: i32, value: i64) -> KafkaToken {
+        KafkaToken::new(Arc::from(topic), partition, value)
     }
 
     fn triples(set: &OffsetSet) -> Vec<(String, i32, i64)> {
@@ -348,7 +288,7 @@ mod tests {
             .map(|at| KafkaToken::new(Arc::from("events"), 0, at))
             .collect();
         let mut set = OffsetSet::default();
-        set.extend(handed_out.iter().cloned().map(KafkaOffset::new));
+        set.extend(handed_out.iter().cloned());
         let mut settled = OffsetSet::default();
         settled.append(&mut set);
 
@@ -393,15 +333,5 @@ mod tests {
 
         assert!(held.is_empty());
         assert_eq!(settled.len(), 3);
-    }
-
-    #[test]
-    fn test_into_token_roundtrip() {
-        let msg = KafkaMessage::for_test(b"x".to_vec(), "events", 5, 99);
-        let offset = KafkaOffset::from(&msg);
-        let token = offset.into_token();
-        assert_eq!(token.topic.as_ref(), "events");
-        assert_eq!(token.partition, 5);
-        assert_eq!(token.offset, 99);
     }
 }

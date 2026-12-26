@@ -6,13 +6,14 @@
 // License:      BUSL-1.1
 // Copyright:    (c) 2026 HYPERI PTY LIMITED
 
-use crate::types::{KafkaMessage, KafkaOffset};
+use crate::types::KafkaMessage;
 use bytes::Bytes;
 use compact_str::CompactString;
 use dashmap::DashMap;
 use indexmap::IndexMap;
 use parking_lot::Mutex;
 use scalo::metrics::FlushTrigger;
+use scalo::transport::KafkaToken;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::Instant;
 use tracing::{debug, trace};
@@ -61,7 +62,7 @@ impl Default for TieredBufferConfig {
 /// serialisation phase at flush time. Flush is a zero-cost `std::mem::take`.
 struct HotBuffer {
     data: Vec<u8>,
-    offsets: Vec<KafkaOffset>,
+    offsets: Vec<KafkaToken>,
     record_ends: Vec<usize>,
     record_count: usize,
     first_record_at: Instant,
@@ -79,7 +80,7 @@ impl HotBuffer {
         }
     }
 
-    fn push(&mut self, payload: &[u8], offset: KafkaOffset) {
+    fn push(&mut self, payload: &[u8], offset: KafkaToken) {
         if self.is_empty() {
             self.first_record_at = Instant::now();
         }
@@ -157,9 +158,9 @@ pub struct StagedBatch {
     /// retried passes the same bytes again without copying them.
     pub data: Bytes,
 
-    /// Offsets of the batch's records, released once the file they are
+    /// Commit tokens of the batch's records, released once the file they are
     /// written into completes
-    pub offsets: Vec<KafkaOffset>,
+    pub offsets: Vec<KafkaToken>,
 
     /// Where each record ends in `data`, just past its newline, in the order
     /// of `offsets`. A payload may itself hold a newline, so `data` alone
@@ -577,12 +578,9 @@ mod tests {
         }
         let batches = manager.flush_all();
         assert_eq!(batches[0].offsets.len(), 5);
-        for (i, offset) in batches[0].offsets.iter().enumerate() {
-            #[allow(clippy::cast_possible_wrap)]
-            {
-                assert_eq!(offset.offset(), i as i64);
-            }
-            assert_eq!(offset.topic(), "topic");
+        for (offset, token) in (0..).zip(&batches[0].offsets) {
+            assert_eq!(token.offset, offset);
+            assert_eq!(&*token.topic, "topic");
         }
     }
 
@@ -638,7 +636,7 @@ mod tests {
 
         let mut offsets: Vec<i64> = batches
             .iter()
-            .flat_map(|batch| batch.offsets.iter().map(KafkaOffset::offset))
+            .flat_map(|batch| batch.offsets.iter().map(|token| token.offset))
             .collect();
         offsets.sort_unstable();
         assert_eq!(

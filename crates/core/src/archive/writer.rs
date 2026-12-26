@@ -9,10 +9,11 @@
 use crate::compression::{Compression, compress_block};
 use crate::config::ArchiveConfig;
 use crate::storage::{Closed, PendingUpload, StorageBackend};
-use crate::types::{KafkaOffset, OffsetSet};
+use crate::types::OffsetSet;
 use crate::{Error, Result};
 use bytes::Bytes;
 use jiff::Timestamp;
+use scalo::transport::KafkaToken;
 use std::hash::BuildHasher;
 use std::sync::atomic::{AtomicU64, Ordering};
 use tracing::{debug, info};
@@ -315,7 +316,7 @@ impl ArchiveWriter {
     /// Call once their records are appended to the file. With no file open
     /// the offsets are settled errored, so they are read again rather than
     /// released on a file their records never reached.
-    pub fn hold(&mut self, offsets: impl IntoIterator<Item = KafkaOffset>, records: u64) {
+    pub fn hold(&mut self, offsets: impl IntoIterator<Item = KafkaToken>, records: u64) {
         if self.state.is_some() {
             self.held.extend(offsets);
             self.held_records += records;
@@ -1293,16 +1294,9 @@ mod tests {
         assert!(a.contains("-0000-") && b.contains("-0000-"), "{a} / {b}");
     }
 
-    fn offsets(partition: i32, range: std::ops::Range<i64>) -> Vec<KafkaOffset> {
+    fn offsets(partition: i32, range: std::ops::Range<i64>) -> Vec<KafkaToken> {
         range
-            .map(|offset| {
-                KafkaOffset::from(&crate::types::KafkaMessage::for_test(
-                    Vec::new(),
-                    "events",
-                    partition,
-                    offset,
-                ))
-            })
+            .map(|offset| KafkaToken::new(Arc::from("events"), partition, offset))
             .collect()
     }
 
