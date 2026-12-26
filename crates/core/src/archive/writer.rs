@@ -15,6 +15,7 @@ use crate::{Error, Result};
 use bytes::Bytes;
 use jiff::Timestamp;
 use scalo::transport::KafkaToken;
+use std::collections::BTreeMap;
 use tracing::{debug, info};
 
 /// A file complete on local disk and still to reach the store, with the
@@ -28,7 +29,15 @@ pub struct PendingFile {
     pub records: u64,
     /// The routed destination the file's records were written for.
     pub destination: String,
+    /// Where its records end, for the blocks whose lines don't say.
+    pub record_ends: RecordEnds,
 }
+
+/// Where each record of a block ends, just past its newline, keyed by the
+/// block's place in its file. It names only the blocks with a payload that
+/// holds a newline of its own, and an empty list is a block whose records
+/// can't be told apart.
+pub type RecordEnds = BTreeMap<usize, Vec<usize>>;
 
 impl std::fmt::Debug for PendingFile {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -211,6 +220,8 @@ pub struct FlushStats {
     pub compressed_bytes: u64,
     /// Bytes before compression
     pub uncompressed_bytes: u64,
+    /// Newlines in the block, more than its records when a payload holds one
+    pub lines: usize,
     /// Time spent in the compressor
     pub compression_duration_secs: f64,
 }
@@ -251,6 +262,8 @@ struct ArchiveState {
     path: String,
     compressed_bytes: u64,
     uncompressed_bytes: u64,
+    blocks: usize,
+    record_ends: RecordEnds,
     created_at: Timestamp,
 }
 
@@ -336,17 +349,28 @@ impl ArchiveWriter {
         }
     }
 
+    /// Keep where the records of the block just appended end, for a block with
+    /// a payload that holds a newline of its own. Empty `ends` mark its
+    /// records as ones that can't be told apart.
+    pub fn keep_record_ends(&mut self, ends: Vec<usize>) {
+        if let Some(state) = self.state.as_mut() {
+            state
+                .record_ends
+                .insert(state.blocks.saturating_sub(1), ends);
+        }
+    }
+
     /// Take what the writer's files came to since the last call, resetting it.
     pub fn take_settled(&mut self) -> Settled {
         std::mem::take(&mut self.settled)
     }
 
-    /// Complete the file at `path` and settle what it holds: delivered when
-    /// it is durable, a pending upload when it still has to reach the store.
-    async fn finish(&mut self, path: &str) -> Result<()> {
+    /// Complete the file `state` describes and settle what it holds: delivered
+    /// when it is durable, a pending upload when it still has to reach the store.
+    async fn finish(&mut self, state: &mut ArchiveState) -> Result<()> {
         let mut offsets = std::mem::take(&mut self.held);
         let records = std::mem::take(&mut self.held_records);
-        match self.storage.close(path).await {
+        match self.storage.close(&state.path).await {
             Ok(Closed::Durable) => {
                 self.settled.delivered.append(&mut offsets);
                 self.settled.delivered_records += records;
@@ -358,6 +382,7 @@ impl ArchiveWriter {
                     offsets,
                     records,
                     destination: self.destination.clone(),
+                    record_ends: std::mem::take(&mut state.record_ends),
                 });
                 Ok(())
             }
@@ -453,11 +478,13 @@ impl ArchiveWriter {
         let compression = self.compression;
 
         let compress_start = std::time::Instant::now();
-        let compressed = tokio::task::spawn_blocking(move || compress_block(compression, &block))
-            .await
-            .map_err(|e| {
-                crate::Error::Compression(format!("compression task join failed: {e}"))
-            })??;
+        let (compressed, lines) = tokio::task::spawn_blocking(move || {
+            let lines = memchr::memchr_iter(b'\n', &block).count();
+            (compress_block(compression, &block), lines)
+        })
+        .await
+        .map_err(|e| crate::Error::Compression(format!("compression task join failed: {e}")))?;
+        let compressed = compressed?;
         let compression_duration_secs = compress_start.elapsed().as_secs_f64();
         let compressed_bytes = compressed.len() as u64;
 
@@ -471,6 +498,7 @@ impl ArchiveWriter {
         }
         state.compressed_bytes += compressed_bytes;
         state.uncompressed_bytes += uncompressed_bytes;
+        state.blocks += 1;
         debug!(
             path = %state.path,
             uncompressed = uncompressed_bytes,
@@ -482,6 +510,7 @@ impl ArchiveWriter {
         Ok(Some(FlushStats {
             compressed_bytes,
             uncompressed_bytes,
+            lines,
             compression_duration_secs,
         }))
     }
@@ -540,6 +569,8 @@ impl ArchiveWriter {
             path: path.clone(),
             compressed_bytes: 0,
             uncompressed_bytes: 0,
+            blocks: 0,
+            record_ends: RecordEnds::new(),
             created_at: now,
         });
         self.files_opened += 1;
@@ -600,7 +631,7 @@ impl ArchiveWriter {
 
     /// [`Self::close`], with what `trigger` rolled the file, if anything did.
     async fn close_file(&mut self, trigger: Option<&'static str>) -> Result<Option<CloseStats>> {
-        let Some(state) = self.state.take() else {
+        let Some(mut state) = self.state.take() else {
             return Ok(None);
         };
         let compressed_bytes = state.compressed_bytes;
@@ -609,7 +640,7 @@ impl ArchiveWriter {
             return Ok(None);
         }
         let records = self.held_records;
-        self.finish(&state.path).await?;
+        self.finish(&mut state).await?;
         info!(
             path = %state.path,
             file_size = compressed_bytes,
@@ -1296,7 +1327,7 @@ mod tests {
     }
 
     /// A file that still has to reach the store is not delivered at close:
-    /// its offsets and records travel with the upload.
+    /// its offsets, its records and where they end travel with the upload.
     #[tokio::test]
     async fn a_staged_file_hands_its_offsets_to_the_upload() {
         let mut writer = writer_on(&MockBackend::new().on_close(OnClose::Staged));
@@ -1304,7 +1335,15 @@ mod tests {
             .append_block(block(b"staged\n"))
             .await
             .expect("append");
-        writer.hold(offsets(1, 4..6), 2);
+        writer.hold(offsets(1, 4..5), 1);
+        let stats = writer
+            .append_block(block(b"two\nlines\n"))
+            .await
+            .expect("append")
+            .expect("a block with bytes");
+        assert_eq!(stats.lines, 2);
+        writer.hold(offsets(1, 5..6), 1);
+        writer.keep_record_ends(vec![10]);
 
         writer.close().await.expect("close");
         let settled = writer.take_settled();
@@ -1313,6 +1352,11 @@ mod tests {
         assert_eq!(settled.uploads.len(), 1);
         assert_eq!(settled_offsets(&settled.uploads[0].offsets), vec![4, 5]);
         assert_eq!(settled.uploads[0].records, 2);
+        assert_eq!(
+            settled.uploads[0].record_ends,
+            RecordEnds::from([(1, vec![10])]),
+            "the second block's"
+        );
     }
 
     /// A file the store refused for good is dropped with its reason, never

@@ -802,7 +802,7 @@ async fn a_refused_batch_drops_only_the_record_no_dlq_can_hold() {
         "only the record too large on its own is dropped"
     );
     assert_eq!(counter(&manager, "messages_dlq_total"), 20);
-    assert_dead_letters_are(&kafka.read_all("dlq"), "default", 0..20);
+    assert_dead_letters_are(&kafka.read_all("dlq"), "default", &records(0..20));
     assert!(
         store.keys(BUCKET).await.is_empty(),
         "nothing reached the store"
@@ -864,7 +864,7 @@ async fn a_dead_letter_the_broker_refuses_for_its_size_is_dropped() {
     assert_eq!(dropped(&manager, "dlq_too_large"), 1);
     assert_eq!(counter(&manager, "messages_dropped_total"), 1);
     assert_eq!(counter(&manager, "messages_dlq_total"), 20);
-    assert_dead_letters_are(&kafka.read_all("dlq"), "default", 0..20);
+    assert_dead_letters_are(&kafka.read_all("dlq"), "default", &records(0..20));
 }
 
 /// A local write that fails in a way that can clear holds its batch and
@@ -1278,8 +1278,9 @@ async fn a_keyless_pushed_record_lands_under_its_source_and_org_by_default() {
 }
 
 /// A file the store refuses for good at upload is read back and dead-lettered
-/// a record at a time: every record reaches the DLQ intact, none is dropped,
-/// and the commit moves past them once the DLQ confirms them.
+/// a record at a time, one with a newline of its own included: every record
+/// reaches the DLQ intact, none is dropped, and the commit moves past them
+/// once the DLQ confirms them.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_file_the_store_refuses_at_upload_dead_letters_every_record() {
     if common::in_own_process(module_path!(), scalo::test_name!()).await {
@@ -1309,14 +1310,16 @@ async fn a_file_the_store_refuses_at_upload_dead_letters_every_record() {
     dead_letter_to(&mut config, &kafka.name("dlq"));
     let (manager, metrics) = metrics();
 
-    kafka.produce("events", &records(0..20)).await;
+    let mut sent = records(0..20);
+    sent.push(b"{\"id\":20,\n  \"note\":\"two lines\"}".to_vec());
+    kafka.produce("events", &sent).await;
     let archiver = archiver(&config, &metrics).await;
     let running = tokio::spawn({
         let archiver = Arc::clone(&archiver);
         async move { archiver.run().await }
     });
     wait_until("the commit moved past every record", || async {
-        kafka.committed(GROUP, "events") == Some(20)
+        kafka.committed(GROUP, "events") == Some(21)
     })
     .await;
     assert!(
@@ -1334,22 +1337,21 @@ async fn a_file_the_store_refuses_at_upload_dead_letters_every_record() {
         counter(&manager, "archive_errors_total") > 0,
         "an upload the store refused is a failed attempt"
     );
-    assert_eq!(counter(&manager, "messages_dlq_total"), 20);
+    assert_eq!(counter(&manager, "messages_dlq_total"), 21);
     assert_eq!(counter(&manager, "messages_archived_total"), 0);
-    assert_dead_letters_are(&kafka.read_all("dlq"), &kafka.name("events"), 0..20);
+    // The DLQ writes a JSON object on one line, its line breaks as spaces.
+    sent[20] = b"{\"id\":20,   \"note\":\"two lines\"}".to_vec();
+    assert_dead_letters_are(&kafka.read_all("dlq"), &kafka.name("events"), &sent);
     assert!(
         store.keys(BUCKET).await.is_empty(),
         "nothing reached the store"
     );
 }
 
-/// Assert the DLQ `entries` are one per record of `ids`, each intact and
-/// carrying the routed destination a batch carries, not the file path.
-fn assert_dead_letters_are(
-    entries: &[Vec<u8>],
-    destination: &str,
-    ids_expected: std::ops::Range<u64>,
-) {
+/// Assert the DLQ `entries` are one per record of `expected`, whose ids run
+/// from 0, each intact and carrying the routed destination a batch carries,
+/// not the file path.
+fn assert_dead_letters_are(entries: &[Vec<u8>], destination: &str, expected: &[Vec<u8>]) {
     let mut dead: Vec<(u64, Vec<u8>)> = entries
         .iter()
         .map(|bytes| {
@@ -1366,11 +1368,11 @@ fn assert_dead_letters_are(
     dead.sort();
     assert_eq!(
         dead.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
-        ids_expected.collect::<Vec<_>>(),
+        (0..expected.len() as u64).collect::<Vec<_>>(),
         "one dead letter per record"
     );
-    for (id, payload) in &dead {
-        assert_eq!(payload, &record(*id), "record {id} reached the DLQ intact");
+    for ((id, payload), record) in dead.iter().zip(expected) {
+        assert_eq!(payload, record, "record {id} reached the DLQ intact");
     }
 }
 
@@ -1433,7 +1435,11 @@ async fn a_file_refused_at_upload_drops_only_the_record_no_dlq_can_hold() {
     );
     assert_eq!(counter(&manager, "messages_dlq_total"), 20);
     assert_eq!(counter(&manager, "messages_archived_total"), 0);
-    assert_dead_letters_are(&kafka.read_all("dlq"), &kafka.name("events"), 0..20);
+    assert_dead_letters_are(
+        &kafka.read_all("dlq"),
+        &kafka.name("events"),
+        &records(0..20),
+    );
     assert!(
         store.keys(BUCKET).await.is_empty(),
         "nothing reached the store"

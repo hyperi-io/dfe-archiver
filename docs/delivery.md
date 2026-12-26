@@ -149,7 +149,7 @@ With `grpc.spool.enabled: true` the listener answers a push once its records are
 
 A rejection of the object itself is the one permanent store failure. That is an invalid path, a key past 1024 bytes, a name the local filesystem can't hold, or an `EntityTooLarge`, `KeyTooLongError` or `InvalidObjectName` code in the `<Code>` element of the store's response, never in the request URI, whose key segments come from records. Anything else, credentials and a missing bucket included, is retried, because retrying costs lag where dropping costs records. Routing keeps every key [within both lengths](storage.md#routing), so a record's own values never get it rejected.
 
-A file the store rejects is read back a block at a time, each block one flush, decompressed separately, and its records go to the DLQ one entry per line with the routed destination. A payload that holds a newline spans lines, so when a file holds more lines than records each block goes whole, as one entry saying so, and no record is split across entries. The file's offsets are released `Rejected` once the DLQ confirms them.
+A file the store rejects is read back a block at a time, each block one flush, and its records go to the DLQ one entry each with the routed destination. No record is split across entries. A block whose records can't be told apart goes whole, as one entry saying so: any block of a file an earlier process staged, and one with a payload that holds a newline when offsets aren't held. The file's offsets are released `Rejected` once the DLQ confirms them.
 
 A batch the codec rejects as it is written goes to the DLQ through scalo's confirming write, one entry per record, and a record's offset is released `Rejected` once the DLQ confirms its write.
 

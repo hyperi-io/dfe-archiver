@@ -493,6 +493,7 @@ dependencies = [
  "dashmap",
  "indexmap",
  "jiff",
+ "memchr",
  "parking_lot 0.13.0",
  "scalo",
  "schemars",

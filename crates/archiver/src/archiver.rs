@@ -31,9 +31,9 @@ use crate::metrics::{ArchiverMetrics, DropReason, QuarantineReason, RemovalReaso
 use crate::spool_limits::SpoolLimits;
 use crate::spool_paths::report_left_behind;
 use dfe_archiver_core::archive::{
-    ArchiveWriter, CloseStats, FlushStats, PendingFile, RollingPolicy, Settled,
+    ArchiveWriter, CloseStats, FlushStats, PendingFile, RecordEnds, RollingPolicy, Settled,
 };
-use dfe_archiver_core::buffer::{StagedBatch, TieredBufferManager};
+use dfe_archiver_core::buffer::{StagedBatch, TieredBufferManager, split_records};
 use dfe_archiver_core::compression::{Compression, decompress_block};
 use dfe_archiver_core::config::{ArchiveConfig, Destination, HELD_OFFSET_BYTES, Store};
 use dfe_archiver_core::routing::Router;
@@ -377,6 +377,7 @@ async fn upload_until_settled(file: PendingFile, uploader: Arc<Uploader>) -> Set
         offsets,
         records,
         destination,
+        record_ends,
     } = file;
     let mut attempt: u32 = 0;
     loop {
@@ -403,6 +404,7 @@ async fn upload_until_settled(file: PendingFile, uploader: Arc<Uploader>) -> Set
                     upload: upload.as_ref(),
                     records,
                     destination: &destination,
+                    record_ends: &record_ends,
                     refusal: &e,
                 };
                 return dead_letter_refused_file(&refused, offsets, &uploader).await;
@@ -454,16 +456,18 @@ async fn upload_until_settled(file: PendingFile, uploader: Arc<Uploader>) -> Set
 }
 
 /// The lines in `plain`, each ending in a newline but perhaps the last.
-fn line_count(plain: &[u8]) -> u64 {
-    plain.split_inclusive(|byte| *byte == b'\n').count() as u64
+fn lines(plain: &[u8]) -> impl Iterator<Item = &[u8]> {
+    plain.split_inclusive(|byte| *byte == b'\n')
 }
 
 /// A staged file the store refused for good, and what it holds.
 struct RefusedFile<'a> {
     upload: &'a dyn PendingUpload,
+    /// 0 for a file recovered from a previous process, which doesn't know.
     records: u64,
     /// The routed destination its records were written for.
     destination: &'a str,
+    record_ends: &'a RecordEnds,
     refusal: &'a Error,
 }
 
@@ -479,25 +483,41 @@ impl RefusedFile<'_> {
     }
 
     /// The lines across every block of the file.
-    async fn lines(&self, uploader: &Uploader) -> Result<u64> {
-        let mut lines: u64 = 0;
+    async fn line_count(&self, uploader: &Uploader) -> Result<u64> {
+        let mut count: u64 = 0;
         for index in 0.. {
             let Some(plain) = self.block(index, uploader).await? else {
                 break;
             };
-            lines += line_count(&plain);
+            count += lines(&plain).count() as u64;
         }
-        Ok(lines)
+        Ok(count)
+    }
+
+    /// Each record of the `index`th block, `plain`, or `None` when they can't
+    /// be told apart.
+    fn records_in(&self, index: usize, plain: &[u8]) -> Option<Vec<Vec<u8>>> {
+        if self.records == 0 {
+            return None;
+        }
+        let Some(ends) = self.record_ends.get(&index) else {
+            let record = |line: &[u8]| line.strip_suffix(b"\n").unwrap_or(line).to_vec();
+            return Some(lines(plain).map(record).collect());
+        };
+        // An empty list, or one that isn't this block's.
+        if ends.last() != Some(&plain.len()) {
+            return None;
+        }
+        Some(split_records(plain, ends).map(<[u8]>::to_vec).collect())
     }
 }
 
 /// Dead-letter the records of a staged file the store refused for good, read
 /// back block by block, each block one flush decompressed on its own.
 ///
-/// An archive file holds one record per line, so each line goes to the DLQ as
-/// its own entry. When the file holds more lines than records, a payload held
-/// a newline of its own, and each block goes whole as one entry instead, so no
-/// record is ever split across entries.
+/// Each record goes to the DLQ as its own entry. A block whose records can't
+/// be told apart goes whole as one entry instead, so no record is ever split
+/// across entries.
 ///
 /// The file's offsets are released `Rejected` once the DLQ confirms every
 /// entry it can hold. An entry no DLQ backend can hold is counted dropped, by
@@ -510,30 +530,21 @@ async fn dead_letter_refused_file(
     uploader: &Uploader,
 ) -> Settled {
     let path = file.upload.path();
-    let lines = match file.lines(uploader).await {
-        Ok(lines) if lines > 0 || file.records == 0 => lines,
+    // Read through first, so a copy that can't be read back sends nothing to the DLQ.
+    let line_count = match file.line_count(uploader).await {
+        Ok(count) if count > 0 || file.records == 0 => count,
         Ok(_) => {
             let empty = Error::storage("no record could be read back");
             return settle_unreadable(offsets, file, uploader, &empty).await;
         }
         Err(e) => return settle_unreadable(offsets, file, uploader, &e).await,
     };
-    let whole_blocks = lines != file.records;
-    let reason = if whole_blocks {
-        warn!(
-            path,
-            records = file.records,
-            lines,
-            "A refused file holds more lines than records: a payload held a newline of its own, so each block goes to the DLQ whole"
-        );
-        format!(
-            "storage_write_failed: {}; a record held a newline of its own, so this is a whole block of newline-joined records",
-            file.refusal
-        )
-    } else {
-        format!("storage_write_failed: {}", file.refusal)
+    let reason = format!("storage_write_failed: {}", file.refusal);
+    let entry = |reason: &str, payload: Vec<u8>| {
+        DlqEntry::new("dfe-archiver", reason, payload).with_destination(file.destination)
     };
 
+    let mut whole_blocks: u64 = 0;
     let mut written: u64 = 0;
     let mut too_large: u64 = 0;
     for index in 0.. {
@@ -542,19 +553,18 @@ async fn dead_letter_refused_file(
             Ok(None) => break,
             Err(e) => return settle_unreadable(offsets, file, uploader, &e).await,
         };
-        let entry = |payload: Vec<u8>, lines: u64| {
-            let entry = DlqEntry::new("dfe-archiver", reason.as_str(), payload)
-                .with_destination(file.destination);
-            (entry, lines)
-        };
-        let entries: Vec<(DlqEntry, u64)> = if whole_blocks {
-            let block_lines = line_count(&plain);
-            vec![entry(plain, block_lines)]
-        } else {
-            plain
-                .split_inclusive(|byte| *byte == b'\n')
-                .map(|line| entry(line.strip_suffix(b"\n").unwrap_or(line).to_vec(), 1))
+        let entries: Vec<(DlqEntry, u64)> = if let Some(records) = file.records_in(index, &plain) {
+            records
+                .into_iter()
+                .map(|record| (entry(&reason, record), 1))
                 .collect()
+        } else {
+            whole_blocks += 1;
+            let reason = format!(
+                "{reason}; its records could not be told apart, so this is a whole block of newline-joined records"
+            );
+            let count = lines(&plain).count() as u64;
+            vec![(entry(&reason, plain), count)]
         };
         let Some(placement) = uploader.place(entries).await else {
             error!(
@@ -572,12 +582,20 @@ async fn dead_letter_refused_file(
             .sum::<u64>();
     }
 
+    if whole_blocks > 0 {
+        warn!(
+            path,
+            whole_blocks,
+            "The records of some blocks of a refused file could not be told apart, so each went to the DLQ whole"
+        );
+    }
+
     file.upload.discard().await;
-    // A file recovered from a previous process does not know its record count, so its lines stand in.
+    // A recovered file's lines stand in for the records it doesn't know.
     let records = if file.records > 0 {
         file.records
     } else {
-        lines
+        line_count
     };
     // Lines stand in for records, and a whole block of them holds more lines than records.
     let dropped = too_large.min(records);
@@ -1146,6 +1164,7 @@ fn adopt_recovered(
                     offsets: OffsetSet::default(),
                     records: 0,
                     destination,
+                    record_ends: RecordEnds::new(),
                 });
             }
             Err(file) => {
@@ -2101,6 +2120,17 @@ impl Archiver {
                             Vec::new()
                         };
                         writer.hold(offsets, batch.record_count as u64);
+                        if (flush_stats.as_ref())
+                            .is_some_and(|stats| stats.lines != batch.record_count)
+                        {
+                            // The held-offset cap bounds these too, and with no offsets held nothing would.
+                            let ends = if self.transport.holds_offsets() {
+                                std::mem::take(&mut batch.record_ends)
+                            } else {
+                                Vec::new()
+                            };
+                            writer.keep_record_ends(ends);
+                        }
                         settled.absorb(writer.take_settled());
                         break Ok(flush_stats);
                     }
@@ -2563,8 +2593,9 @@ mod tests {
     use crate::metrics::ArchiverMetrics;
     use async_trait::async_trait;
     use bytes::Bytes;
-    use dfe_archiver_core::archive::Settled;
-    use dfe_archiver_core::archive::{ArchiveWriter, PendingFile, RollingPolicy};
+    use dfe_archiver_core::archive::{
+        ArchiveWriter, PendingFile, RecordEnds, RollingPolicy, Settled,
+    };
     use dfe_archiver_core::buffer::{DEFAULT_SPOOL_DIR, StagedBatch};
     use dfe_archiver_core::compression::{Codec, Compression, compress_block};
     use dfe_archiver_core::config::{
@@ -2889,6 +2920,7 @@ mod tests {
                     offsets: OffsetSet::default(),
                     records: 1,
                     destination: "events".to_string(),
+                    record_ends: RecordEnds::new(),
                 };
                 uploads.spawn(upload_until_settled(file, Arc::clone(&uploader)));
             }
@@ -2967,6 +2999,7 @@ mod tests {
             offsets: OffsetSet::default(),
             records: 7,
             destination: "events".to_string(),
+            record_ends: RecordEnds::new(),
         };
 
         let settled =
@@ -3071,17 +3104,13 @@ mod tests {
         }
     }
 
-    /// Dead-letter a refused file of `records` records in plain `blocks`
-    /// through a file DLQ, and return what it settled and the entries the DLQ
-    /// holds.
-    async fn dead_letter_blocks(blocks: &[&[u8]], records: u64) -> (Settled, Vec<DlqEntry>, bool) {
-        dead_letter_blocks_within(blocks, records, Config::default().max_block_bytes()).await
-    }
-
-    /// As [`dead_letter_blocks`], with each block allowed `block_limit` plain bytes.
-    async fn dead_letter_blocks_within(
+    /// Dead-letter a refused file of `records` records in plain `blocks`, each
+    /// allowed `block_limit` bytes, through a file DLQ. Returns what it settled,
+    /// the entries the DLQ holds and whether the file left the spool.
+    async fn dead_letter_blocks(
         blocks: &[&[u8]],
         records: u64,
+        record_ends: &RecordEnds,
         block_limit: usize,
     ) -> (Settled, Vec<DlqEntry>, bool) {
         let manager = scalo::metrics::MetricsManager::with_config(
@@ -3122,6 +3151,7 @@ mod tests {
             upload: &upload,
             records,
             destination: "events",
+            record_ends,
             refusal: &refusal,
         };
         let settled = dead_letter_refused_file(&file, OffsetSet::default(), &uploader).await;
@@ -3141,69 +3171,69 @@ mod tests {
         (settled, entries, upload.discarded.load(Ordering::SeqCst))
     }
 
-    /// A refused file of one record per line goes to the DLQ a record at a
-    /// time, carrying the destination a batch carries, not the file path.
+    /// A refused file goes to the DLQ a record at a time, carrying the
+    /// destination a batch carries, not the file path. A payload with a newline
+    /// of its own, text or binary, never goes in pieces: a block whose records
+    /// can't be told apart goes whole, and only that block.
     #[tokio::test]
     async fn a_refused_file_goes_to_the_dlq_a_record_at_a_time() {
-        let (settled, entries, discarded) =
-            dead_letter_blocks(&[b"{\"id\":0}\n{\"id\":1}\n", b"{\"id\":2}\n"], 3).await;
-
-        let payloads: Vec<&[u8]> = entries
-            .iter()
-            .map(|entry| entry.payload.as_slice())
-            .collect();
-        assert_eq!(
-            payloads,
-            vec![&b"{\"id\":0}"[..], b"{\"id\":1}", b"{\"id\":2}"]
-        );
-        assert!(
-            entries
-                .iter()
-                .all(|entry| entry.destination.as_deref() == Some("events")),
-            "{entries:?}"
-        );
-        assert_eq!(settled.rejected_records, 3);
-        assert_eq!(settled.dropped_records, 0);
-        assert!(
-            discarded,
-            "the staged copy is removed once the DLQ holds it"
-        );
-    }
-
-    /// A payload holding a newline of its own, text or binary, would split
-    /// across entries line by line, so each block of a file holding more lines
-    /// than records goes to the DLQ whole, as one entry.
-    #[tokio::test]
-    async fn a_payload_with_its_own_newline_never_reaches_the_dlq_in_pieces() {
-        // A binary payload carrying a 0x0a byte, beside a pretty-printed JSON record.
+        let (zero, one): (&[u8], &[u8]) = (b"{\"id\":0}", b"{\"id\":1}");
+        let pretty: &[u8] = b"{\"id\":2,\n  \"note\":\"two lines\"}";
         let binary: &[u8] = &[0x81, 0xa2, b'i', b'd', 0x0a];
-        let mut second = b"{\"id\":1,\n  \"note\":\"two lines\"}\n".to_vec();
-        second.extend_from_slice(binary);
-        second.push(b'\n');
-        let first: &[u8] = b"{\"id\":0}\n";
+        let first = [zero, b"\n", one, b"\n"].concat();
+        let second = [pretty, b"\n", binary, b"\n"].concat();
+        let ends = vec![pretty.len() + 1, second.len()];
+        // The DLQ writes a JSON object on one line, its line breaks as spaces.
+        let one_line: &[u8] = b"{\"id\":2,   \"note\":\"two lines\"}";
+        let cases: [(&str, u64, RecordEnds, Vec<&[u8]>); 3] = [
+            (
+                "ends kept",
+                4,
+                RecordEnds::from([(1, ends)]),
+                vec![zero, one, one_line, binary],
+            ),
+            (
+                "ends not kept",
+                4,
+                RecordEnds::from([(1, Vec::new())]),
+                vec![zero, one, &second],
+            ),
+            (
+                "a recovered file, which knows no records",
+                0,
+                RecordEnds::new(),
+                vec![&first, &second],
+            ),
+        ];
+        for (case, records, record_ends, expected) in cases {
+            let (settled, entries, discarded) = dead_letter_blocks(
+                &[&first, &second],
+                records,
+                &record_ends,
+                Config::default().max_block_bytes(),
+            )
+            .await;
 
-        let (settled, entries, discarded) = dead_letter_blocks(&[first, &second], 3).await;
-
-        let payloads: Vec<&[u8]> = entries
-            .iter()
-            .map(|entry| entry.payload.as_slice())
-            .collect();
-        // The DLQ trims a block that is one whole JSON object.
-        assert_eq!(
-            payloads,
-            vec![first.trim_ascii_end(), second.as_slice()],
-            "one entry a block, each block whole"
-        );
-        assert!(
-            entries
+            let payloads: Vec<&[u8]> = entries
                 .iter()
-                .all(|entry| entry.reason.contains("whole block")
-                    && entry.destination.as_deref() == Some("events")),
-            "{entries:?}"
-        );
-        assert_eq!(settled.rejected_records, 3);
-        assert_eq!(settled.dropped_records, 0);
-        assert!(discarded);
+                .map(|entry| entry.payload.as_slice())
+                .collect();
+            assert_eq!(payloads, expected, "{case}");
+            for entry in &entries {
+                assert_eq!(entry.destination.as_deref(), Some("events"), "{case}");
+                assert_eq!(
+                    entry.reason.contains("whole block"),
+                    entry.payload == first || entry.payload == second,
+                    "{case}: {}",
+                    entry.reason
+                );
+            }
+            // Two lines of `first`, and two each of `pretty` and `binary`.
+            let settles = if records == 0 { 6 } else { records };
+            assert_eq!(settled.rejected_records, settles, "{case}");
+            assert_eq!(settled.dropped_records, 0, "{case}");
+            assert!(discarded, "{case}: the DLQ holds it, so the copy goes");
+        }
     }
 
     /// A refused file holds blocks of at most the block limit, so one that
@@ -3220,7 +3250,8 @@ mod tests {
             (block.len() + 1, true),
         ];
         for (limit, read_back) in cases {
-            let (settled, entries, discarded) = dead_letter_blocks_within(&[block], 2, limit).await;
+            let (settled, entries, discarded) =
+                dead_letter_blocks(&[block], 2, &RecordEnds::new(), limit).await;
             assert_eq!(
                 entries.len(),
                 if read_back { 2 } else { 0 },

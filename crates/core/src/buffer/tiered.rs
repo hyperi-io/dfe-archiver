@@ -178,16 +178,19 @@ impl StagedBatch {
     /// Each record as it arrived, without the newline the buffer appended,
     /// in the order of `offsets`.
     pub fn records(&self) -> impl Iterator<Item = &[u8]> {
-        let mut start = 0;
-        self.record_ends.iter().map(move |&end| {
-            let record = self
-                .data
-                .get(start..end.saturating_sub(1))
-                .unwrap_or_default();
-            start = end;
-            record
-        })
+        split_records(&self.data, &self.record_ends)
     }
+}
+
+/// Each record of a block's `data`, without the newline after it, by the
+/// `ends` it was buffered with.
+pub fn split_records<'a>(data: &'a [u8], ends: &[usize]) -> impl Iterator<Item = &'a [u8]> {
+    let mut start = 0;
+    ends.iter().map(move |&end| {
+        let record = data.get(start..end.saturating_sub(1)).unwrap_or_default();
+        start = end;
+        record
+    })
 }
 
 /// Tiered buffer manager

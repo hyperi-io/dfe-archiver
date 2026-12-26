@@ -9,6 +9,6 @@
 mod writer;
 
 pub use writer::{
-    ArchiveWriter, CloseStats, FlushStats, PATH_TEMPLATE_PLACEHOLDERS, PendingFile, RollingPolicy,
-    Settled, longest_key_tail, unknown_placeholders,
+    ArchiveWriter, CloseStats, FlushStats, PATH_TEMPLATE_PLACEHOLDERS, PendingFile, RecordEnds,
+    RollingPolicy, Settled, longest_key_tail, unknown_placeholders,
 };
