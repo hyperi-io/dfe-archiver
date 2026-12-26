@@ -64,6 +64,7 @@ rayon = { workspace = true }
 [dev-dependencies]
 # The drain deadline's test runs on a paused clock.
 tokio = { workspace = true, features = ["test-util"] }
+async-trait = { workspace = true }
 jiff = { workspace = true }
 tempfile = { workspace = true }
 temp-env = { workspace = true }

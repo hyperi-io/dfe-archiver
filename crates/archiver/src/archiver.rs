@@ -2508,9 +2508,8 @@ mod tests {
     };
     use crate::config::{SharedConfig, validate_config};
     use crate::metrics::ArchiverMetrics;
+    use async_trait::async_trait;
     use bytes::Bytes;
-    use dfe_archiver_core::Error;
-    use dfe_archiver_core::OffsetSet;
     use dfe_archiver_core::archive::Settled;
     use dfe_archiver_core::archive::{ArchiveWriter, PendingFile, RollingPolicy};
     use dfe_archiver_core::buffer::{DEFAULT_SPOOL_DIR, StagedBatch};
@@ -2521,15 +2520,14 @@ mod tests {
     use dfe_archiver_core::routing::Router;
     use dfe_archiver_core::storage::PendingUpload;
     use dfe_archiver_core::types::KafkaMessage;
+    use dfe_archiver_core::{Error, OffsetSet, Result};
     use dfe_archiver_io::Staging;
     use dfe_archiver_io::storage::create_backend;
     use scalo::dlq::{Dlq, DlqConfig, DlqEntry, DlqMode, FileDlqConfig};
     use scalo::memory::{MemoryGuard, MemoryGuardConfig, UsageSource};
     use scalo::scaling::{ScalingPressure, ScalingPressureConfig};
     use scalo::transport::{DeadLetterReason, SinkConfirmation};
-    use std::future::Future;
     use std::path::Path;
-    use std::pin::Pin;
     use std::sync::Arc;
     use std::sync::atomic::AtomicU64;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -2769,6 +2767,7 @@ mod tests {
         most: Arc<AtomicUsize>,
     }
 
+    #[async_trait]
     impl PendingUpload for CountedUpload {
         fn path(&self) -> &'static str {
             "counted"
@@ -2778,48 +2777,19 @@ mod tests {
             0
         }
 
-        fn attempt<'life0, 'async_trait>(
-            &'life0 self,
-        ) -> Pin<Box<dyn Future<Output = dfe_archiver_core::Result<()>> + Send + 'async_trait>>
-        where
-            'life0: 'async_trait,
-            Self: 'async_trait,
-        {
-            Box::pin(async move {
-                let now = self.running.fetch_add(1, Ordering::SeqCst) + 1;
-                self.most.fetch_max(now, Ordering::SeqCst);
-                tokio::time::sleep(Duration::from_millis(50)).await;
-                self.running.fetch_sub(1, Ordering::SeqCst);
-                Ok(())
-            })
+        async fn attempt(&self) -> Result<()> {
+            let now = self.running.fetch_add(1, Ordering::SeqCst) + 1;
+            self.most.fetch_max(now, Ordering::SeqCst);
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            self.running.fetch_sub(1, Ordering::SeqCst);
+            Ok(())
         }
 
-        fn block<'life0, 'async_trait>(
-            &'life0 self,
-            _index: usize,
-        ) -> Pin<
-            Box<
-                dyn Future<Output = dfe_archiver_core::Result<Option<Vec<u8>>>>
-                    + Send
-                    + 'async_trait,
-            >,
-        >
-        where
-            'life0: 'async_trait,
-            Self: 'async_trait,
-        {
-            Box::pin(async { Ok(None) })
+        async fn block(&self, _index: usize) -> Result<Option<Vec<u8>>> {
+            Ok(None)
         }
 
-        fn discard<'life0, 'async_trait>(
-            &'life0 self,
-        ) -> Pin<Box<dyn Future<Output = ()> + Send + 'async_trait>>
-        where
-            'life0: 'async_trait,
-            Self: 'async_trait,
-        {
-            Box::pin(async {})
-        }
+        async fn discard(&self) {}
     }
 
     /// `buffer.writer_parallelism` bounds the upload attempts running at once:
@@ -2872,6 +2842,7 @@ mod tests {
         quarantined: Arc<AtomicBool>,
     }
 
+    #[async_trait]
     impl PendingUpload for UnreadableUpload {
         fn path(&self) -> &'static str {
             "events/gone.jsonl"
@@ -2881,60 +2852,23 @@ mod tests {
             10
         }
 
-        fn attempt<'life0, 'async_trait>(
-            &'life0 self,
-        ) -> Pin<Box<dyn Future<Output = dfe_archiver_core::Result<()>> + Send + 'async_trait>>
-        where
-            'life0: 'async_trait,
-            Self: 'async_trait,
-        {
-            Box::pin(async move {
-                self.attempts.fetch_add(1, Ordering::SeqCst);
-                Err(Error::unreadable_with(
-                    "opening the staged copy of events/gone.jsonl failed",
-                    std::io::Error::from(std::io::ErrorKind::NotFound),
-                ))
-            })
+        async fn attempt(&self) -> Result<()> {
+            self.attempts.fetch_add(1, Ordering::SeqCst);
+            Err(Error::unreadable_with(
+                "opening the staged copy of events/gone.jsonl failed",
+                std::io::Error::from(std::io::ErrorKind::NotFound),
+            ))
         }
 
-        fn block<'life0, 'async_trait>(
-            &'life0 self,
-            _index: usize,
-        ) -> Pin<
-            Box<
-                dyn Future<Output = dfe_archiver_core::Result<Option<Vec<u8>>>>
-                    + Send
-                    + 'async_trait,
-            >,
-        >
-        where
-            'life0: 'async_trait,
-            Self: 'async_trait,
-        {
-            Box::pin(async { Ok(None) })
+        async fn block(&self, _index: usize) -> Result<Option<Vec<u8>>> {
+            Ok(None)
         }
 
-        fn discard<'life0, 'async_trait>(
-            &'life0 self,
-        ) -> Pin<Box<dyn Future<Output = ()> + Send + 'async_trait>>
-        where
-            'life0: 'async_trait,
-            Self: 'async_trait,
-        {
-            Box::pin(async {})
-        }
+        async fn discard(&self) {}
 
-        fn quarantine<'life0, 'async_trait>(
-            &'life0 self,
-        ) -> Pin<Box<dyn Future<Output = bool> + Send + 'async_trait>>
-        where
-            'life0: 'async_trait,
-            Self: 'async_trait,
-        {
-            Box::pin(async move {
-                self.quarantined.store(true, Ordering::SeqCst);
-                true
-            })
+        async fn quarantine(&self) -> bool {
+            self.quarantined.store(true, Ordering::SeqCst);
+            true
         }
     }
 
@@ -3039,6 +2973,7 @@ mod tests {
         discarded: AtomicBool,
     }
 
+    #[async_trait]
     impl PendingUpload for BlockUpload {
         fn path(&self) -> &'static str {
             "events/2026/archive-0001-token.jsonl.zst"
@@ -3048,41 +2983,16 @@ mod tests {
             0
         }
 
-        fn attempt<'life0, 'async_trait>(
-            &'life0 self,
-        ) -> Pin<Box<dyn Future<Output = dfe_archiver_core::Result<()>> + Send + 'async_trait>>
-        where
-            'life0: 'async_trait,
-            Self: 'async_trait,
-        {
-            Box::pin(async { Ok(()) })
+        async fn attempt(&self) -> Result<()> {
+            Ok(())
         }
 
-        fn block<'life0, 'async_trait>(
-            &'life0 self,
-            index: usize,
-        ) -> Pin<
-            Box<
-                dyn Future<Output = dfe_archiver_core::Result<Option<Vec<u8>>>>
-                    + Send
-                    + 'async_trait,
-            >,
-        >
-        where
-            'life0: 'async_trait,
-            Self: 'async_trait,
-        {
-            Box::pin(async move { Ok(self.blocks.get(index).cloned()) })
+        async fn block(&self, index: usize) -> Result<Option<Vec<u8>>> {
+            Ok(self.blocks.get(index).cloned())
         }
 
-        fn discard<'life0, 'async_trait>(
-            &'life0 self,
-        ) -> Pin<Box<dyn Future<Output = ()> + Send + 'async_trait>>
-        where
-            'life0: 'async_trait,
-            Self: 'async_trait,
-        {
-            Box::pin(async move { self.discarded.store(true, Ordering::SeqCst) })
+        async fn discard(&self) {
+            self.discarded.store(true, Ordering::SeqCst);
         }
     }
 

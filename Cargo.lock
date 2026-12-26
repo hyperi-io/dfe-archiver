@@ -1245,6 +1245,7 @@ dependencies = [
 name = "dfe-archiver"
 version = "0.0.0"
 dependencies = [
+ "async-trait",
  "aws-sdk-s3",
  "base64 0.23.1",
  "bytes",
