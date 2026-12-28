@@ -243,6 +243,18 @@ impl TransportAdapter {
     }
 }
 
+const STATE_TOPIC_PREFIX: &str = "dfe_";
+const STATE_TOPIC_SUFFIX: &str = "_bookmarks";
+
+/// Whether a DFE app keeps its own state in this topic, `dfe_<app>_<what>_bookmarks`, and so
+/// it holds no events to archive.
+#[must_use]
+pub fn is_state_topic(topic: &str) -> bool {
+    topic
+        .strip_prefix(STATE_TOPIC_PREFIX)
+        .is_some_and(|rest| rest.ends_with(STATE_TOPIC_SUFFIX))
+}
+
 /// Convert local config to the scalo transport config.
 ///
 /// Public because the DLQ producer rides the SAME conversion as the consumer
@@ -261,13 +273,20 @@ pub fn convert_config(config: &KafkaConfig) -> scalo::transport::KafkaConfig {
         .entry("statistics.interval.ms".to_string())
         .or_insert_with(|| "5000".to_string());
 
+    // Added here so an operator's own `topic_exclude` can't drop it.
+    let mut topic_exclude = config.topic_exclude.clone();
+    let state_topics = format!("^{STATE_TOPIC_PREFIX}.*{STATE_TOPIC_SUFFIX}$");
+    if !topic_exclude.contains(&state_topics) {
+        topic_exclude.push(state_topics);
+    }
+
     scalo::transport::KafkaConfig {
         // An empty topic list discovers instead, so a source added after this
         // pod started is archived without a restart; scalo's refresh loop
         // subscribes when the first matching topic appears.
         auto_discover: config.topics.is_empty(),
         topic_include: config.topic_include.clone(),
-        topic_exclude: config.topic_exclude.clone(),
+        topic_exclude,
         topic_refresh_secs: config.topic_refresh_secs,
         // The archiver keeps the record as it arrived, so a source with both
         // topics is archived from the landing one -- the reverse of the
@@ -358,10 +377,47 @@ mod tests {
         let unset = convert_config(&KafkaConfig::default());
         assert!(unset.auto_discover);
         assert_eq!(unset.topic_include, Vec::<String>::new());
-        assert_eq!(
-            unset.topic_exclude,
-            scalo::transport::KafkaConfig::default().topic_exclude
-        );
+    }
+
+    /// The configured excludes are kept, and an app's state topics are always one of them.
+    #[test]
+    fn state_topics_are_excluded_whatever_the_operator_lists() {
+        const STATE: &str = "^dfe_.*_bookmarks$";
+        let list = |patterns: &[&str]| -> Vec<String> {
+            patterns.iter().map(|p| (*p).to_string()).collect()
+        };
+        let scalo_list = scalo::transport::KafkaConfig::default().topic_exclude;
+        let mut with_state = scalo_list.clone();
+        with_state.push(STATE.to_string());
+        let cases = [
+            (scalo_list, with_state),
+            (list(&["^audit_"]), list(&["^audit_", STATE])),
+            (list(&[]), list(&[STATE])),
+            (list(&[STATE, "_dlq$"]), list(&[STATE, "_dlq$"])),
+        ];
+        for (configured, want) in cases {
+            let config = KafkaConfig {
+                topic_exclude: configured,
+                ..KafkaConfig::default()
+            };
+            assert_eq!(convert_config(&config).topic_exclude, want);
+        }
+
+        let discovery = convert_config(&KafkaConfig::default());
+        let filters = scalo::transport::kafka::TopicFilters::new(
+            &discovery.topic_include,
+            &discovery.topic_exclude,
+        )
+        .expect("the default patterns compile");
+        for (topic, state) in [
+            ("dfe_receiver_wec_bookmarks", true),
+            ("filebeat_land", false),
+            ("browser_bookmarks", false),
+            ("dfe_bookmarks_land", false),
+        ] {
+            assert_eq!(filters.passes(topic), !state, "{topic}: discovery");
+            assert_eq!(super::is_state_topic(topic), state, "{topic}: by name");
+        }
     }
 
     /// An interval the operator names is theirs, not replaced by the default.

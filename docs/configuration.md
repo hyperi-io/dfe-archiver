@@ -57,9 +57,9 @@ A boolean variable takes `true`, `1`, `yes`, `false`, `0` or `no`, and anything 
 | `DFE_ARCHIVER_GRPC_ALLOW_INSECURE_TRANSPORT` | `grpc.allow_insecure_transport` | `false` |
 | `DFE_ARCHIVER_KAFKA_BROKERS` | `kafka.brokers`, comma-separated | `localhost:9092` |
 | `DFE_ARCHIVER_KAFKA_GROUP_ID` | `kafka.group_id` | `dfe-archiver` |
-| `DFE_ARCHIVER_KAFKA_TOPICS` | `kafka.topics`, comma-separated. Empty discovers | empty |
+| `DFE_ARCHIVER_KAFKA_TOPICS` | `kafka.topics`, comma-separated. Empty discovers, and a pattern or a `dfe_*_bookmarks` name is rejected | empty |
 | `DFE_ARCHIVER_KAFKA_TOPIC_INCLUDE` | `kafka.topic_include`, regexes a discovered topic must match | empty |
-| `DFE_ARCHIVER_KAFKA_TOPIC_EXCLUDE` | `kafka.topic_exclude`, regexes that drop a discovered topic | scalo's list: Kafka's internal and `_dlq` topics |
+| `DFE_ARCHIVER_KAFKA_TOPIC_EXCLUDE` | `kafka.topic_exclude`, regexes that drop a discovered topic | scalo's list: Kafka's internal and `_dlq` topics. `^dfe_.*_bookmarks$` is always added |
 | `DFE_ARCHIVER_KAFKA_TOPIC_REFRESH_SECS` | `kafka.topic_refresh_secs` | `60` |
 | `DFE_ARCHIVER_KAFKA_SECURITY_PROTOCOL` | `kafka.security_protocol` | `PLAINTEXT` |
 | `DFE_ARCHIVER_KAFKA_SASL_MECHANISM` | `kafka.sasl_mechanism` | -, `PLAIN` when a user and password are set |

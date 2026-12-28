@@ -7,8 +7,9 @@
 // Copyright:    (c) 2026 HYPERI PTY LIMITED
 
 use dfe_archiver_core::archive::{PATH_TEMPLATE_PLACEHOLDERS, unknown_placeholders};
-use dfe_archiver_core::config::{Config, ENV_PREFIX, TRANSPORT_GRPC, TRANSPORT_KAFKA};
+use dfe_archiver_core::config::{Config, ENV_PREFIX, KafkaConfig, TRANSPORT_GRPC, TRANSPORT_KAFKA};
 use dfe_archiver_core::{Error, Result};
+use dfe_archiver_io::kafka::is_state_topic;
 use scalo::compression::{Accepts, Codec};
 use tracing::info;
 
@@ -80,6 +81,50 @@ fn refuse_unknown_codec_env(prefix: &str) -> Result<()> {
     }
 }
 
+/// Refuse a consumer that can't connect, or that would read a topic no exclude list filters.
+fn validate_kafka(kafka: &KafkaConfig) -> Result<()> {
+    if kafka.brokers.is_empty() {
+        return Err(Error::Config("kafka.brokers cannot be empty".to_string()));
+    }
+
+    if kafka.group_id.is_empty() {
+        return Err(Error::Config("kafka.group_id cannot be empty".to_string()));
+    }
+
+    // librdkafka reads a name starting `^` as a pattern, which no exclude list filters.
+    if let Some(topic) = kafka
+        .topics
+        .iter()
+        .find(|topic| topic.trim().starts_with('^'))
+    {
+        return Err(Error::Config(format!(
+            "kafka.topics takes names, and '{topic}' is a pattern: name each topic, or empty \
+             kafka.topics and list all of them as patterns in kafka.topic_include"
+        )));
+    }
+
+    if let Some(topic) = kafka
+        .topics
+        .iter()
+        .find(|topic| is_state_topic(topic.trim()))
+    {
+        return Err(Error::Config(format!(
+            "kafka.topics names '{topic}', where a DFE app keeps its own state: it holds no \
+             events to archive"
+        )));
+    }
+
+    if kafka.sasl_mechanism.is_some()
+        && (kafka.sasl_username.is_none() || kafka.sasl_password.is_none())
+    {
+        return Err(Error::Config(
+            "kafka.sasl_username and kafka.sasl_password required when sasl_mechanism is set"
+                .to_string(),
+        ));
+    }
+    Ok(())
+}
+
 /// Validate configuration
 ///
 /// STRUCTURAL faults only -- a contradictory or unusable setting, which the
@@ -115,22 +160,7 @@ pub fn validate_config(config: &Config) -> Result<()> {
             ));
         }
     } else {
-        if config.kafka.brokers.is_empty() {
-            return Err(Error::Config("kafka.brokers cannot be empty".to_string()));
-        }
-
-        if config.kafka.group_id.is_empty() {
-            return Err(Error::Config("kafka.group_id cannot be empty".to_string()));
-        }
-
-        if config.kafka.sasl_mechanism.is_some()
-            && (config.kafka.sasl_username.is_none() || config.kafka.sasl_password.is_none())
-        {
-            return Err(Error::Config(
-                "kafka.sasl_username and kafka.sasl_password required when sasl_mechanism is set"
-                    .to_string(),
-            ));
-        }
+        validate_kafka(&config.kafka)?;
     }
 
     require_counts(config)?;
@@ -463,6 +493,31 @@ mod tests {
                 Err(e) => {
                     assert!(!valid, "{case}: {e}");
                     assert!(e.to_string().contains("dlq.kafka.routing"), "{case}: {e}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_state_topic_or_a_pattern_in_the_list_is_refused() {
+        let cases = [
+            (vec!["main_land"], None),
+            (vec!["my_bookmarks_land", "browser_bookmarks"], None),
+            (
+                vec!["main_land", "dfe_receiver_wec_bookmarks"],
+                Some("'dfe_receiver_wec_bookmarks'"),
+            ),
+            (vec!["main_land", "^dfe_.*"], Some("kafka.topic_include")),
+        ];
+        for (topics, refusal) in cases {
+            let mut config = Config::default();
+            config.kafka.brokers = vec!["localhost:9092".to_string()];
+            config.kafka.topics = topics.iter().map(|t| (*t).to_string()).collect();
+            match validate_config(&config) {
+                Ok(()) => assert!(refusal.is_none(), "{topics:?}: accepted"),
+                Err(e) => {
+                    let named = refusal.unwrap_or("nothing, it was to be accepted");
+                    assert!(e.to_string().contains(named), "{topics:?}: {e}");
                 }
             }
         }
