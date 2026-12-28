@@ -40,7 +40,7 @@ Settings load through a cascade: `DFE_ARCHIVER_*` environment variables, then `.
 | Key | What it sets | Default |
 |-----|--------------|---------|
 | `transport` | `kafka` (a consumer group) or `grpc` (the Push listener on `0.0.0.0:6000`) | `kafka` |
-| `kafka.brokers`, `kafka.topics` | Brokers, and the topics to read. Empty topics discover every topic, narrowed by `topic_include` and `topic_exclude` | `localhost:9092`, discover |
+| `kafka.brokers`, `kafka.topics` | Brokers, and the topics to read. Empty topics discover every topic, narrowed by `topic_include` and `topic_exclude`, bar DFE's own `dfe_*_bookmarks` | `localhost:9092`, discover |
 | `archive.destination` | `file:///path`, `s3://bucket/prefix`, `minio://bucket/prefix`, `gs://bucket/prefix` or `az://container/prefix` | none, idles |
 | `compression.codec` | `zstd`, `lz4`, `snappy`, `gzip` or `none` | `zstd` |
 | `archive.roll_size_bytes`, `archive.roll_interval_secs` | When a file closes | 1 GiB, and 300 s when Kafka offsets are held or on `grpc`, else 3600 |

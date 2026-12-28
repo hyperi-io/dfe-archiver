@@ -315,14 +315,16 @@ pub struct KafkaConfig {
     /// Consumer group ID
     pub group_id: String,
 
-    /// Topics to consume. Empty turns on scalo's broker-side auto-discovery,
+    /// Topics to consume, by name: a `^` pattern or a DFE app's own state topic,
+    /// `dfe_*_bookmarks`, fails the load. Empty turns on scalo's broker-side auto-discovery,
     /// filtered by `topic_include`/`topic_exclude` and refreshed every
     /// `topic_refresh_secs`, so a source added after this pod started is
     /// archived without a restart.
     pub topics: Vec<String>,
 
     /// Regex patterns a discovered topic must match (OR). Empty means every
-    /// topic the broker holds that `topic_exclude` does not drop.
+    /// topic the broker holds that `topic_exclude` does not drop, bar
+    /// `dfe_*_bookmarks`, where a DFE app keeps its own state.
     pub topic_include: Vec<String>,
 
     /// Regex patterns that drop a discovered topic (OR). Exclude wins over

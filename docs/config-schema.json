@@ -184,7 +184,7 @@
           "default": "dfe-archiver"
         },
         "topics": {
-          "description": "Topics to consume. Empty turns on scalo's broker-side auto-discovery,\nfiltered by `topic_include`/`topic_exclude` and refreshed every\n`topic_refresh_secs`, so a source added after this pod started is\narchived without a restart.",
+          "description": "Topics to consume, by name: a `^` pattern or a DFE app's own state topic,\n`dfe_*_bookmarks`, fails the load. Empty turns on scalo's broker-side auto-discovery,\nfiltered by `topic_include`/`topic_exclude` and refreshed every\n`topic_refresh_secs`, so a source added after this pod started is\narchived without a restart.",
           "type": "array",
           "items": {
             "type": "string"
@@ -192,7 +192,7 @@
           "default": []
         },
         "topic_include": {
-          "description": "Regex patterns a discovered topic must match (OR). Empty means every\ntopic the broker holds that `topic_exclude` does not drop.",
+          "description": "Regex patterns a discovered topic must match (OR). Empty means every\ntopic the broker holds that `topic_exclude` does not drop, bar\n`dfe_*_bookmarks`, where a DFE app keeps its own state.",
           "type": "array",
           "items": {
             "type": "string"
