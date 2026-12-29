@@ -57,7 +57,6 @@ clap = { workspace = true }
 tracing = { workspace = true }
 
 lru = { workspace = true }
-metrics = { workspace = true }
 parking_lot = { workspace = true }
 rayon = { workspace = true }
 

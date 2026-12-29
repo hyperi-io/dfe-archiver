@@ -756,8 +756,8 @@ async fn a_refused_batch_drops_only_the_record_no_dlq_can_hold() {
     // flushes the buffer as one batch.
     config.buffer.flush_age_secs = 10;
     dead_letter_to(&mut config, &kafka.name("dlq"));
-    // No payload cap, which would cut the oversize record down to one the DLQ holds.
-    config.dlq.max_payload_bytes = None;
+    // The largest payload cap, since any lower one would cut the oversize record down to one the DLQ holds.
+    config.dlq.max_payload_bytes = Some(usize::MAX);
     let (manager, metrics) = metrics();
 
     kafka.produce("events", &records(0..20)).await;
@@ -1322,8 +1322,8 @@ async fn a_file_refused_at_upload_drops_only_the_record_no_dlq_can_hold() {
     config.archive.path_template = format!("{REFUSED_SEGMENT}/{{year}}");
     config.compression = Compression::new(Codec::Zstd);
     dead_letter_to(&mut config, &kafka.name("dlq"));
-    // No payload cap, which would cut the oversize record down to one the DLQ holds.
-    config.dlq.max_payload_bytes = None;
+    // The largest payload cap, since any lower one would cut the oversize record down to one the DLQ holds.
+    config.dlq.max_payload_bytes = Some(usize::MAX);
     let (manager, metrics) = metrics();
 
     kafka.produce("events", &records(0..20)).await;

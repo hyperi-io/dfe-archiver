@@ -99,8 +99,9 @@ fn archiver_dlq_defaults() -> DlqConfig {
     dlq.file.path = std::path::PathBuf::from(DEFAULT_DLQ_DIR);
     dlq.kafka.routing = scalo::dlq::DlqRouting::Common;
     dlq.kafka.common_topic = Some("dfe_archiver_dlq".to_string());
-    // A committed dead letter's cut tail is lost, so keep it whole.
-    dlq.max_payload_bytes = None;
+    // A committed dead letter's cut tail is lost, so keep it whole. Unset cuts
+    // what Kafka is given, and `usize::MAX` is past what JSON tools hold exactly.
+    dlq.max_payload_bytes = Some(WHOLE_PAYLOAD);
     dlq
 }
 
@@ -137,6 +138,10 @@ fn overlay(base: &mut serde_json::Value, set: serde_json::Value) {
         (base, set) => *base = set,
     }
 }
+
+/// A dead letter's payload limit that no record reaches: 1 GiB, over librdkafka's
+/// largest `message.max.bytes`.
+pub const WHOLE_PAYLOAD: usize = 1 << 30;
 
 /// Where the DLQ file backend writes when the config file has no `dlq:` key.
 pub const DEFAULT_DLQ_DIR: &str = "/var/spool/dfe/dlq";
@@ -778,7 +783,9 @@ impl Config {
                 // A typo'd mode must not silently pick a backend -- cascade
                 // includes the file backend, an EROFS no-op deployed, and
                 // the archiver aborts boot when that backend fails to init.
-                tracing::warn!(mode = %v, error = %e, "unknown DFE_ARCHIVER_DLQ_MODE, using cascade");
+                scalo::config::warn_or_hold(format!(
+                    "unknown {prefix}_DLQ_MODE {v:?}, using cascade: {e}"
+                ));
                 DlqMode::Cascade
             });
         }
