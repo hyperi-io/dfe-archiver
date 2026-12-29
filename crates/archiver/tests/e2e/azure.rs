@@ -12,8 +12,7 @@
 // AZURE_STORAGE_ACCOUNT is set, so pointing these at real Azure is still a
 // matter of exporting credentials.
 //
-// These are deliberately NOT #[ignore]d. Ignoring them is what kept the Azure
-// backend at zero automated coverage for as long as it has had any.
+// Never #[ignore] these: no other test writes to an Azure store.
 
 #[allow(unused_imports)]
 use crate::common;
@@ -62,7 +61,7 @@ async fn test_azure_basic_operations() {
 ///
 /// Azure's multipart is Put Block plus Put Block List, a different API from
 /// S3's, and Azurite implements both -- so a chunked upload that only assembles
-/// correctly at close is genuinely covered here.
+/// correctly at close is covered here.
 #[tokio::test]
 async fn test_azure_multipart_large_file() {
     let (_staging_dir, staging) = common::staging();

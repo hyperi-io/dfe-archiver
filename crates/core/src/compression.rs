@@ -72,6 +72,24 @@ mod tests {
         }
     }
 
+    /// The configured level reaches the encoder.
+    #[test]
+    fn the_configured_level_changes_the_block() {
+        let records: Vec<u8> = (0..5_000)
+            .flat_map(|id| format!("{{\"id\":{id},\"event\":\"login\"}}\n").into_bytes())
+            .collect();
+        for (codec, low, high) in [(Codec::Zstd, 1, 19), (Codec::Gzip, 1, 9)] {
+            let [low, high] = [low, high].map(|level| {
+                let compression = Compression {
+                    level: Some(level),
+                    ..Compression::new(codec)
+                };
+                compress_block(compression, &records).expect("compress")
+            });
+            assert!(low != high, "{codec} wrote the same block at both levels");
+        }
+    }
+
     #[test]
     fn a_block_that_is_not_the_codecs_fails() {
         let garbage = b"this is not compressed data at all";

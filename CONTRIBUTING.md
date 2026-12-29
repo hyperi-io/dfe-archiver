@@ -6,7 +6,7 @@ This repository follows the [HyperI contributing guide](https://github.com/hyper
 
 ### What this is
 
-dfe-archiver is the sink at the end of the DFE pipeline. Records arrive from Kafka or the scalo Push gRPC listener, are buffered per destination, compressed, and written as rolling files to `file`, `s3`, `gs`, `az` or MinIO. It parses a record only to read its routing field, enriches nothing, routes between no topics and answers no queries. Not a library either -- all three crates set `publish = false`, and a release ships a container image on ghcr, Linux binaries on downloads.hyperi.io and a thin Helm chart. With nothing configured it starts and idles rather than crash-looping -- see [idle until configured](docs/internals.md#idle-until-configured).
+dfe-archiver is the sink at the end of the DFE pipeline. Records arrive from Kafka or the scalo Push gRPC listener, are buffered per destination, compressed, and written as rolling files to `file`, `s3`, `gs`, `az` or MinIO. It parses a record only to read its routing field, enriches nothing, routes between no topics and answers no queries. Not a library either -- every crate sets `publish = false`, and a release ships a container image on ghcr, Linux binaries on downloads.hyperi.io and a thin Helm chart. With nothing configured it starts and idles rather than crash-looping -- see [idle until configured](docs/internals.md#idle-until-configured).
 
 ### Where things live
 
@@ -14,7 +14,7 @@ dfe-archiver is the sink at the end of the DFE pipeline. Records arrive from Kaf
 |------|---------------|
 | `crates/core/` | Config types, the rolling writer, the hot buffers, routing, codecs, the storage trait. It records no metrics and does no I/O of its own. |
 | `crates/io/` | Kafka and gRPC transports, staging, and the object-store backends behind `create_backend`. Its dependencies, `object_store` and librdkafka through scalo, are the cold-build bottleneck. |
-| `crates/archiver/` | The binary. `archiver.rs` the pipeline loop, `main.rs` the scalo `ServiceApp` wiring, `metrics.rs` the Prometheus surface, `contract.rs` the deployment contract, `writers.rs` the writer cache, `spool_limits.rs` the spool caps. |
+| `crates/archiver/` | The binary. `archiver.rs` the pipeline loop and the open writers, `main.rs` the scalo `ServiceApp` wiring, `metrics.rs` the Prometheus surface, `contract.rs` the deployment contract, `spool_limits.rs` the spool caps. |
 | `crates/archiver/src/config/loader.rs` | `load_config` is scalo's `load_typed` on the config file and the flat `DFE_ARCHIVER_*` names, and `validate_config` refuses structural faults. |
 | `crates/archiver/src/bin/pgo_driver.rs` | The second `[[bin]]`, gated on `required-features = ["pgo-driver"]`. The gate keeps it out of the release payload: hyperi-ci skips feature-gated binaries when packaging, and verifies BOLT on the first packaged binary only. |
 | `Dockerfile` | Generated from `contract.rs`. Its header names the generator and schema version. |
@@ -110,25 +110,28 @@ The rules between the crates, which nothing may break:
 - Releasing an offset and uploading a file are never `core`'s. The writer settles the offsets held on a file as it closes, or hands them to the file's pending upload, and the caller drains both with `ArchiveWriter::take_settled`, uploads, and releases through the transport.
 - `io` depends on `core` and never on `archiver`.
 - No crate but `archiver` has a binary or reads the deployment contract, so the Dockerfile and the chart have one source.
-- No crate is publishable: all three set `publish = false`, and their version is inherited from `[workspace.package]` so the release stamp reaches every one of them.
+- No crate is publishable: every one sets `publish = false`. Each inherits its version from `[workspace.package]`, where the release stamps it.
 
 The cold build is spent on dependencies: `object_store` with its aws, gcp and azure features, `aws-lc-sys`, which compiles C, and `rdkafka-sys` through scalo, which on Linux finds librdkafka through pkg-config (its `dynamic-linking` feature). The release build points pkg-config at a static-only prefix, so the shipped binary links librdkafka statically and needs libc, libm, libgcc_s and the dynamic loader alone at run time.
 
-Change propagation follows the arrows: a `core` edit rebuilds all three, an `io` edit rebuilds `io` and `archiver`, and an `archiver` edit rebuilds itself alone.
+Change propagation follows the arrows: a `core` edit rebuilds all three, an `io` edit rebuilds `io` and `archiver`, and an `archiver` edit rebuilds itself alone. A fourth member, `dfe-archiver-bench`, depends on `core` alone and isn't in `default-members`. A plain `cargo` command skips it and a `core` edit needs `cargo nextest run -p dfe-archiver-bench` as well.
 
 ### Commands that prove a change
 
 | Command | What it covers |
 |---------|----------------|
-| `hyperi-ci check` | The pre-push gate. `make check` is the same. |
-| `cargo nextest run` | Unit, integration and container e2e. Those are not `#[ignore]`d, so it starts Kafka, LocalStack, Azurite and fake-gcs-server with the docker CLI and needs a Docker daemon. |
-| `TEST_MODE=docker cargo nextest run --run-ignored all` | Adds the Kafka and `minio://` tests, against the Redpanda and S3 store `docker compose -f docker-compose.dev.yaml up -d` starts. Without `TEST_MODE=docker` the Kafka tests read `DFE_ARCHIVER_KAFKA_BROKERS` and its SASL settings from the environment or `.env`. The GCS write tests need a real bucket: `GCS_BUCKET` with `GCS_SERVICE_ACCOUNT_KEY` or `GOOGLE_APPLICATION_CREDENTIALS`. |
-| `cargo deny check advisories` | Advisories and yanked crates. `quality.rust.audit` and `quality.rust.deny` are `blocking`, so a red advisory fails `hyperi-ci check` and CI too. |
+| `hyperi-ci check` | The pre-push gate, the same as `make check` |
+| `cargo nextest run` | Unit, integration and container e2e, on Docker |
+| `cargo nextest run --run-ignored all` | Adds the GCS write tests |
+| `cargo deny check advisories` | Advisories and yanked crates |
+
+- The GCS write tests need a live bucket ([what full leaves out](docs/testing.md#what-full-leaves-out)).
+- `quality.rust.audit` and `quality.rust.deny` are `blocking`, so an advisory fails `hyperi-ci check` and CI too.
 
 Green says less than it looks, two ways:
 
 - the `default` nextest profile sets `retries = 0` deliberately, because hyperi-ci never selects `--profile ci`. A retry there hides a real intermittent. A test pins it.
-- the `push` trigger ignores `docs/**` and `**.md`, so a docs-only push runs nothing. `pull_request` has no such filter.
+- the `push` trigger ignores `docs/**` and `**.md`, so a docs-only push starts no workflow. A docs-only pull request does start one, and its plan job skips quality and test.
 
 ### What tends to bite
 

@@ -10,4 +10,5 @@ mod tiered;
 
 pub use tiered::{
     BufferStatsSnapshot, DEFAULT_SPOOL_DIR, StagedBatch, TieredBufferConfig, TieredBufferManager,
+    split_records,
 };

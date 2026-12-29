@@ -16,4 +16,4 @@ pub mod storage;
 pub mod types;
 
 pub use error::{Error, Result};
-pub use types::{KafkaMessage, KafkaOffset, OffsetSet};
+pub use types::{KafkaMessage, OffsetSet};

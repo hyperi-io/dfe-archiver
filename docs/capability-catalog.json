@@ -26,8 +26,8 @@
           "none",
           "zstd",
           "lz4",
-          "snappy",
-          "gzip"
+          "gzip",
+          "snappy"
         ],
         "schema_path": "compression.codec"
       }

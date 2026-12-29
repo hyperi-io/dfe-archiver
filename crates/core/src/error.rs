@@ -65,10 +65,6 @@ pub enum Error {
         source: Option<BoxSource>,
     },
 
-    /// Already exists (file create was overwriting)
-    #[error("already exists: {path}")]
-    AlreadyExists { path: String },
-
     /// Compression error
     #[error("compression error: {0}")]
     Compression(String),
@@ -92,6 +88,11 @@ pub enum Error {
         "{records} records were neither archived nor dead-lettered and hold the commit below them"
     )]
     Withheld { records: u64 },
+
+    /// The task that owns the intake spool ended by itself, so nothing takes
+    /// pushes until the process restarts.
+    #[error("the intake spool's task stopped")]
+    IntakeStopped,
 
     /// Shutdown requested
     #[error("shutdown requested")]

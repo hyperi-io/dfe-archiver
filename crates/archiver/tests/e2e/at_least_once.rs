@@ -9,8 +9,7 @@
 //! At-least-once delivery, proved against a real S3-compatible store
 //! (`LocalStack`, through the `minio://` destination) and a real Kafka.
 //!
-//! Every test starts the containers it needs, mapped to host ports below 10240,
-//! and removes them when it ends. Not `#[ignore]`d, as with the other
+//! The run shares one container per service. Not `#[ignore]`d, as with the other
 //! object-store e2e tests: the default run needs a Docker daemon.
 
 use crate::common::{self, KafkaFixture, S3StoreFixture};
@@ -101,7 +100,8 @@ fn counter(manager: &MetricsManager, name: &str) -> u64 {
         .sum()
 }
 
-/// The unlabelled archiver gauge `name`, or `None` before anything set it.
+/// The unlabelled archiver gauge `name`. A registered gauge reads 0 until
+/// something sets it, so a wait for 0 alone shows nothing was published.
 fn gauge(manager: &MetricsManager, name: &str) -> Option<f64> {
     let prefix = format!("archiver_{name} ");
     manager
@@ -132,7 +132,7 @@ fn reports_guarantee(manager: &MetricsManager, guarantee: &str, reason: &str) ->
 }
 
 /// Poll `condition` every 100 ms until it holds, failing after 45 s.
-async fn wait_until<F, Fut>(what: &str, mut condition: F)
+pub(crate) async fn wait_until<F, Fut>(what: &str, mut condition: F)
 where
     F: FnMut() -> Fut,
     Fut: std::future::Future<Output = bool>,
@@ -363,6 +363,119 @@ async fn a_kill_before_roll_re_reads_the_records_the_open_file_held() {
     );
 }
 
+/// With acknowledgements off, a broker that goes away while a batch is being
+/// committed leaves the stop inside the pod's 45 s, with every record received
+/// archived.
+#[test]
+fn a_commit_at_receipt_the_broker_never_answers_does_not_hold_the_stop() {
+    run_to_shutdown(stop_while_a_commit_waits(scalo::test_name!(), false));
+}
+
+/// With acknowledgements on, the same holds for the commit that follows a
+/// completed file, in the loop and in the drain.
+#[test]
+fn a_commit_after_a_roll_the_broker_never_answers_does_not_hold_the_stop() {
+    run_to_shutdown(stop_while_a_commit_waits(scalo::test_name!(), true));
+}
+
+/// Run `test` and end its runtime as `main` does: the commit still blocks one
+/// of the runtime's threads.
+fn run_to_shutdown(test: impl Future<Output = ()>) {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(4)
+        .enable_all()
+        .build()
+        .expect("a test runtime");
+    runtime.block_on(test);
+    runtime.shutdown_background();
+}
+
+async fn stop_while_a_commit_waits(test: &str, acknowledgements: bool) {
+    const PRODUCERS: u64 = 8;
+    const EACH: u64 = 1000;
+    if common::in_own_process(module_path!(), test).await {
+        return;
+    }
+    init_logs();
+    let scope = if acknowledgements {
+        "commit_after_a_roll"
+    } else {
+        "commit_at_receipt"
+    };
+    let Some(mut kafka) = common::acquire_kafka_alone(scope).await else {
+        return;
+    };
+    kafka.create_topic("events", &[]).await;
+    let payloads: Vec<Vec<u8>> = (0..PRODUCERS * EACH).map(|id| padded(id, 8)).collect();
+    let each = usize::try_from(EACH).expect("a chunk length");
+    futures::future::join_all(
+        payloads
+            .chunks(each)
+            .map(|chunk| kafka.produce("events", chunk)),
+    )
+    .await;
+
+    let dir = tempfile::TempDir::new().expect("archive dir");
+    let mut config = direct_to_file(dir.path());
+    config.transport = dfe_archiver::config::TRANSPORT_KAFKA.to_string();
+    config.kafka.brokers = vec![kafka.bootstrap.clone()];
+    config.kafka.group_id = kafka.name(GROUP);
+    config.kafka.topics = vec![kafka.name("events")];
+    config.kafka.acknowledgements.enabled = acknowledgements;
+    if acknowledgements {
+        // Long enough that the broker goes before the first file completes.
+        config.archive.roll_interval_secs = Some(10);
+    }
+    // A commit a record, so records already fetched are still being committed when the broker goes.
+    config.kafka.batch_size = 1;
+    let (manager, metrics) = metrics();
+    let archiver = archiver(&config, &metrics).await;
+    let running = tokio::spawn({
+        let archiver = Arc::clone(&archiver);
+        async move { archiver.run().await }
+    });
+    let received = || counter(&manager, "messages_received_total");
+    wait_until("records are received", || async { received() > 0 }).await;
+
+    tokio::task::block_in_place(|| kafka.remove_broker());
+    let filed = || counter(&manager, "messages_archived_total");
+    if acknowledgements {
+        assert_eq!(filed(), 0, "a file completed before the broker went");
+        wait_until("a completed file waits on its commit", || async {
+            filed() > 0
+        })
+        .await;
+    } else {
+        wait_until("a commit holds the loop", || async {
+            let before = received();
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            received() == before
+        })
+        .await;
+        assert!(
+            received() < PRODUCERS * EACH,
+            "every record was committed before the broker went"
+        );
+    }
+
+    let stopping = Instant::now();
+    tokio::time::timeout(Duration::from_secs(40), stop(&archiver, running))
+        .await
+        .expect("the stop outlived the pod's grace period");
+    println!("stopped in {:?}", stopping.elapsed());
+    assert_eq!(
+        archived_ids(dir.path()).len() as u64,
+        received(),
+        "a record received was not archived"
+    );
+    if acknowledgements {
+        assert!(
+            counter(&manager, "kafka_commit_errors_total") > 0,
+            "a commit given up was not counted"
+        );
+    }
+}
+
 /// A graceful stop closes the listener first and writes every push it
 /// already answered: the answer is the only acknowledgement the sender gets.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -548,10 +661,21 @@ async fn a_store_that_fails_until_it_recovers_loses_nothing() {
         0,
         "a record was counted archived before its file reached the store"
     );
+    let staged = || ["uploads_pending", "staged_bytes"].map(|name| gauge(&manager, name));
+    wait_until("the gauges show the file waiting for the store", || async {
+        staged()
+            .into_iter()
+            .all(|gauge| gauge.is_some_and(|value| value > 0.0))
+    })
+    .await;
 
     store.create_bucket(BUCKET).await;
     wait_until("every record landed once the store came back", || async {
         counter(&manager, "messages_archived_total") >= 20
+    })
+    .await;
+    wait_until("the gauges show nothing waiting for the store", || async {
+        staged() == [Some(0.0); 2]
     })
     .await;
     stop(&archiver, running).await;
@@ -573,55 +697,6 @@ async fn a_store_that_fails_until_it_recovers_loses_nothing() {
     assert_eq!(counter(&manager, "messages_dropped_total"), 0);
 }
 
-/// A key the store can never accept is refused before any record is staged.
-/// With no DLQ to take the batch its records are dropped with the reason and
-/// counted, the commit moves past them, and the loop keeps running.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_key_the_store_refuses_for_good_is_dropped_and_the_commit_moves_on() {
-    if common::in_own_process(module_path!(), scalo::test_name!()).await {
-        return;
-    }
-    init_logs();
-    let Some(kafka) = common::acquire_kafka("store_refuses").await else {
-        return;
-    };
-    let Some(store) = common::acquire_s3_store("store_refuses").await else {
-        return;
-    };
-    store.create_bucket(BUCKET).await;
-    kafka.create_topic("events", &[]).await;
-
-    let spool = tempfile::TempDir::new().expect("spool");
-    let mut config = kafka_to(&kafka, &store, spool.path(), "events");
-    // Past the 1024-byte object key limit, so every file's key is refused.
-    config.archive.path_template = format!("{}/{{year}}", "k".repeat(1100));
-    let (manager, metrics) = metrics();
-
-    kafka.produce("events", &records(0..20)).await;
-    let archiver = archiver(&config, &metrics).await;
-    let running = tokio::spawn({
-        let archiver = Arc::clone(&archiver);
-        async move { archiver.run().await }
-    });
-    wait_until("the refused batch was dropped", || async {
-        counter(&manager, "messages_dropped_total") >= 20
-    })
-    .await;
-    wait_until("the commit moved past the dropped records", || async {
-        kafka.committed(GROUP, "events") == Some(20)
-    })
-    .await;
-    assert!(!running.is_finished(), "a refused object ended the loop");
-    stop(&archiver, running).await;
-
-    assert_eq!(counter(&manager, "messages_dropped_total"), 20);
-    assert_eq!(counter(&manager, "messages_archived_total"), 0);
-    assert!(
-        store.keys(BUCKET).await.is_empty(),
-        "nothing reached the store"
-    );
-}
-
 /// A batch the store refused for good and the DLQ refused too, with a refusal
 /// that can clear, ends the loop so the process exits, and nothing commits
 /// past the batch. The restart reads it again, and once the DLQ confirms it
@@ -641,9 +716,9 @@ async fn a_batch_the_dlq_refuses_ends_the_loop_and_the_restart_dead_letters_it()
     store.create_bucket(BUCKET).await;
     kafka.create_topic("events", &[]).await;
     kafka.create_topic("dlq", &[]).await;
-    // Below the DLQ producer's own ceiling, so the refusal reads as one that can clear.
+    // A compacted topic refuses a record with no key, until its cleanup policy changes.
     kafka
-        .create_topic("refusing-dlq", &[("max.message.bytes", "1024")])
+        .create_topic("refusing-dlq", &[("cleanup.policy", "compact")])
         .await;
 
     let spool = tempfile::TempDir::new().expect("spool");
@@ -672,7 +747,7 @@ async fn a_batch_the_dlq_refuses_ends_the_loop_and_the_restart_dead_letters_it()
     assert_eq!(
         kafka.records_in("refusing-dlq"),
         0,
-        "the DLQ topic took the batch, so this run tests nothing: its ceiling did not refuse"
+        "the DLQ topic took the batch, so this run tests nothing"
     );
     assert_eq!(
         kafka.committed(GROUP, "events"),
@@ -750,7 +825,8 @@ async fn a_refused_batch_drops_only_the_record_no_dlq_can_hold() {
 
     let spool = tempfile::TempDir::new().expect("spool");
     let mut config = kafka_to(&kafka, &store, spool.path(), "events");
-    // Past the 1024-byte object key limit, so every file's key is refused.
+    // Past the 1024-byte object key limit, so every file's key is refused, and
+    // with no room for a topic folder every record routes to `default`.
     config.archive.path_template = format!("{}/{{year}}", "k".repeat(1100));
     // Long enough that the small records wait for the oversize one, which
     // flushes the buffer as one batch.
@@ -789,17 +865,76 @@ async fn a_refused_batch_drops_only_the_record_no_dlq_can_hold() {
         "only the record too large on its own is dropped"
     );
     assert_eq!(counter(&manager, "messages_dlq_total"), 20);
-    assert_dead_letters_are(&kafka.read_all("dlq"), &kafka.name("events"), 0..20);
+    assert_dead_letters_are(&kafka.read_all("dlq"), "default", &records(0..20));
     assert!(
         store.keys(BUCKET).await.is_empty(),
         "nothing reached the store"
     );
 }
 
+/// A dead letter only the DLQ topic's own size limit rules out is dropped and
+/// counted as too large, and the records beside it reach the DLQ intact: the
+/// broker refuses it on every retry, so holding it would restart the archiver
+/// for ever.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_dead_letter_the_broker_refuses_for_its_size_is_dropped() {
+    if common::in_own_process(module_path!(), scalo::test_name!()).await {
+        return;
+    }
+    init_logs();
+    let Some(kafka) = common::acquire_kafka("dlq_topic_limit").await else {
+        return;
+    };
+    let Some(store) = common::acquire_s3_store("dlq_topic_limit").await else {
+        return;
+    };
+    store.create_bucket(BUCKET).await;
+    kafka.create_topic("events", &[]).await;
+    // Under the DLQ producer's ceiling, so the broker is the one to refuse.
+    kafka
+        .create_topic("dlq", &[("max.message.bytes", "1048576")])
+        .await;
+
+    let spool = tempfile::TempDir::new().expect("spool");
+    let mut config = kafka_to(&kafka, &store, spool.path(), "events");
+    // Past the 1024-byte object key limit, so every file's key is refused, and
+    // with no room for a topic folder every record routes to `default`.
+    config.archive.path_template = format!("{}/{{year}}", "k".repeat(1100));
+    // Long enough that the small records wait for the large one, which flushes
+    // the buffer as one batch.
+    config.buffer.flush_age_secs = 10;
+    dead_letter_to(&mut config, &kafka.name("dlq"));
+    config.dlq.max_payload_bytes = Some(usize::MAX);
+    let (manager, metrics) = metrics();
+
+    kafka.produce("events", &records(0..20)).await;
+    kafka.produce("events", &[padded(20, 3_000_000)]).await;
+    let archiver = archiver(&config, &metrics).await;
+    let running = tokio::spawn({
+        let archiver = Arc::clone(&archiver);
+        async move { archiver.run().await }
+    });
+    wait_until("the commit moved past every record", || async {
+        assert!(
+            !running.is_finished(),
+            "a dead letter the broker will never take ended the loop"
+        );
+        kafka.committed(GROUP, "events") == Some(21)
+    })
+    .await;
+    stop(&archiver, running).await;
+
+    assert_eq!(dropped(&manager, "dlq_too_large"), 1);
+    assert_eq!(counter(&manager, "messages_dropped_total"), 1);
+    assert_eq!(counter(&manager, "messages_dlq_total"), 20);
+    assert_dead_letters_are(&kafka.read_all("dlq"), "default", &records(0..20));
+}
+
 /// A local write that fails in a way that can clear holds its batch and
 /// retries it: nothing is dead-lettered, dropped or committed, the loop keeps
 /// running, and once the disk recovers every record lands once and the commit
-/// follows -- a 13 MB record included.
+/// follows -- a 13 MB record included. A shutdown with the disk still failing
+/// gives its records up uncommitted.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_local_write_failure_holds_the_batch_until_the_disk_recovers() {
     if common::in_own_process(module_path!(), scalo::test_name!()).await {
@@ -867,6 +1002,33 @@ async fn a_local_write_failure_holds_the_batch_until_the_disk_recovers() {
         Some(21),
         "the commit follows once the held records are archived"
     );
+    // Its consumer holds the partition until it drops.
+    drop(archiver);
+
+    let second = self::archiver(&config, &metrics).await;
+    block_staging(spool.path());
+    let failed = counter(&manager, "archive_errors_total");
+    kafka.produce("events", &records(21..41)).await;
+    let running = tokio::spawn({
+        let second = Arc::clone(&second);
+        async move { second.run().await }
+    });
+    wait_until("the second archiver's write failed", || async {
+        counter(&manager, "archive_errors_total") > failed
+    })
+    .await;
+    second.shutdown();
+    let ended = running.await.expect("loop task");
+    assert!(
+        matches!(ended, Err(dfe_archiver::Error::Withheld { records }) if records > 0),
+        "the loop must end with the withheld records, for main to exit non-zero: {ended:?}"
+    );
+    second.drain().await;
+    assert_eq!(
+        kafka.committed(GROUP, "events"),
+        Some(21),
+        "the commit passed records whose write never landed"
+    );
     assert_eq!(counter(&manager, "messages_dropped_total"), 0);
     assert_eq!(counter(&manager, "messages_dlq_total"), 0);
 }
@@ -915,17 +1077,9 @@ async fn push_to(config: &Config, key: &str, ids: std::ops::Range<u64>) {
 /// The ids of every record archived under `dir`'s `file://` archive.
 fn archived_ids(dir: &Path) -> Vec<u64> {
     let mut lines = Vec::new();
-    let mut stack = vec![dir.join("archive")];
-    while let Some(dir) = stack.pop() {
-        for entry in std::fs::read_dir(&dir).expect("read archive dir") {
-            let path = entry.expect("dir entry").path();
-            if path.is_dir() {
-                stack.push(path);
-            } else {
-                let text = std::fs::read_to_string(&path).expect("read archive file");
-                lines.extend(text.lines().map(str::to_string));
-            }
-        }
+    for path in common::files_under(&dir.join("archive")) {
+        let text = std::fs::read_to_string(&path).expect("read archive file");
+        lines.extend(text.lines().map(str::to_string));
     }
     ids(&lines)
 }
@@ -1000,6 +1154,8 @@ async fn the_gauges_follow_between_batches() {
     let mut config = direct_to_file(dir.path());
     // Past the wait below, so no age flush empties the buffer or runs the timer.
     config.buffer.flush_age_secs = 600;
+    // An idle receive outlasts the wait too, so the gauge timer alone wakes the loop.
+    config.grpc.recv_timeout_ms = 600_000;
     let (manager, metrics) = metrics();
 
     let archiver = archiver(&config, &metrics).await;
@@ -1008,9 +1164,13 @@ async fn the_gauges_follow_between_batches() {
         async move { archiver.run().await }
     });
     push_all(&config, 0..3).await;
+    let rate = || gauge(&manager, "events_per_second");
+    wait_until("the rate counted the records", || async {
+        rate().is_some_and(|rate| rate > 0.0)
+    })
+    .await;
     wait_until("the gauges show three records waiting", || async {
-        gauge(&manager, "buffer_records") == Some(3.0)
-            && gauge(&manager, "events_per_second") == Some(0.0)
+        gauge(&manager, "buffer_records") == Some(3.0) && rate() == Some(0.0)
     })
     .await;
     stop(&archiver, running).await;
@@ -1112,24 +1272,6 @@ async fn push_keyless(config: &Config, ids: std::ops::Range<u64>) {
     }
 }
 
-/// Every file under `dir`'s `file://` archive, as its path below the archive root.
-fn archived_files(dir: &Path) -> Vec<std::path::PathBuf> {
-    let root = dir.join("archive");
-    let mut files = Vec::new();
-    let mut stack = vec![root.clone()];
-    while let Some(dir) = stack.pop() {
-        for entry in std::fs::read_dir(&dir).expect("read archive dir") {
-            let path = entry.expect("dir entry").path();
-            if path.is_dir() {
-                stack.push(path);
-            } else {
-                files.push(path.strip_prefix(&root).expect("below root").to_path_buf());
-            }
-        }
-    }
-    files
-}
-
 /// With no routing config, a record pushed with no routing key lands under its
 /// `_source` and then its `_org_id`, with no topic folder above them.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1162,10 +1304,8 @@ async fn a_keyless_pushed_record_lands_under_its_source_and_org_by_default() {
         counter(&manager, "messages_archived_total") >= 3
     })
     .await;
-    wait_until("the gauges fell to zero with no further batch", || async {
-        ["hot_buffers_bytes", "uploads_pending", "events_per_second"]
-            .iter()
-            .all(|name| gauge(&manager, name) == Some(0.0))
+    wait_until("the hot buffers emptied with no further batch", || async {
+        gauge(&manager, "hot_buffers_bytes") == Some(0.0)
     })
     .await;
     assert!(
@@ -1177,9 +1317,11 @@ async fn a_keyless_pushed_record_lands_under_its_source_and_org_by_default() {
     );
     stop(&archiver, running).await;
 
-    let files = archived_files(dir.path());
+    let root = dir.path().join("archive");
+    let files = common::files_under(&root);
     assert!(!files.is_empty(), "nothing was archived");
     for file in &files {
+        let file = file.strip_prefix(&root).expect("below root");
         let parts: Vec<String> = file
             .components()
             .map(|part| part.as_os_str().to_string_lossy().into_owned())
@@ -1201,8 +1343,9 @@ async fn a_keyless_pushed_record_lands_under_its_source_and_org_by_default() {
 }
 
 /// A file the store refuses for good at upload is read back and dead-lettered
-/// a record at a time: every record reaches the DLQ intact, none is dropped,
-/// and the commit moves past them once the DLQ confirms them.
+/// a record at a time, one with a newline of its own included: every record
+/// reaches the DLQ intact, none is dropped, and the commit moves past them
+/// once the DLQ confirms them.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_file_the_store_refuses_at_upload_dead_letters_every_record() {
     if common::in_own_process(module_path!(), scalo::test_name!()).await {
@@ -1232,14 +1375,16 @@ async fn a_file_the_store_refuses_at_upload_dead_letters_every_record() {
     dead_letter_to(&mut config, &kafka.name("dlq"));
     let (manager, metrics) = metrics();
 
-    kafka.produce("events", &records(0..20)).await;
+    let mut sent = records(0..20);
+    sent.push(b"{\"id\":20,\n  \"note\":\"two lines\"}".to_vec());
+    kafka.produce("events", &sent).await;
     let archiver = archiver(&config, &metrics).await;
     let running = tokio::spawn({
         let archiver = Arc::clone(&archiver);
         async move { archiver.run().await }
     });
     wait_until("the commit moved past every record", || async {
-        kafka.committed(GROUP, "events") == Some(20)
+        kafka.committed(GROUP, "events") == Some(21)
     })
     .await;
     assert!(
@@ -1253,22 +1398,25 @@ async fn a_file_the_store_refuses_at_upload_dead_letters_every_record() {
         0,
         "nothing is dropped"
     );
-    assert_eq!(counter(&manager, "messages_dlq_total"), 20);
+    assert!(
+        counter(&manager, "archive_errors_total") > 0,
+        "an upload the store refused is a failed attempt"
+    );
+    assert_eq!(counter(&manager, "messages_dlq_total"), 21);
     assert_eq!(counter(&manager, "messages_archived_total"), 0);
-    assert_dead_letters_are(&kafka.read_all("dlq"), &kafka.name("events"), 0..20);
+    // The DLQ writes a JSON object on one line, its line breaks as spaces.
+    sent[20] = b"{\"id\":20,   \"note\":\"two lines\"}".to_vec();
+    assert_dead_letters_are(&kafka.read_all("dlq"), &kafka.name("events"), &sent);
     assert!(
         store.keys(BUCKET).await.is_empty(),
         "nothing reached the store"
     );
 }
 
-/// Assert the DLQ `entries` are one per record of `ids`, each intact and
-/// carrying the routed destination a batch carries, not the file path.
-fn assert_dead_letters_are(
-    entries: &[Vec<u8>],
-    destination: &str,
-    ids_expected: std::ops::Range<u64>,
-) {
+/// Assert the DLQ `entries` are one per record of `expected`, whose ids run
+/// from 0, each intact and carrying the routed destination a batch carries,
+/// not the file path.
+fn assert_dead_letters_are(entries: &[Vec<u8>], destination: &str, expected: &[Vec<u8>]) {
     let mut dead: Vec<(u64, Vec<u8>)> = entries
         .iter()
         .map(|bytes| {
@@ -1285,11 +1433,11 @@ fn assert_dead_letters_are(
     dead.sort();
     assert_eq!(
         dead.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
-        ids_expected.collect::<Vec<_>>(),
+        (0..expected.len() as u64).collect::<Vec<_>>(),
         "one dead letter per record"
     );
-    for (id, payload) in &dead {
-        assert_eq!(payload, &record(*id), "record {id} reached the DLQ intact");
+    for ((id, payload), record) in dead.iter().zip(expected) {
+        assert_eq!(payload, record, "record {id} reached the DLQ intact");
     }
 }
 
@@ -1352,7 +1500,11 @@ async fn a_file_refused_at_upload_drops_only_the_record_no_dlq_can_hold() {
     );
     assert_eq!(counter(&manager, "messages_dlq_total"), 20);
     assert_eq!(counter(&manager, "messages_archived_total"), 0);
-    assert_dead_letters_are(&kafka.read_all("dlq"), &kafka.name("events"), 0..20);
+    assert_dead_letters_are(
+        &kafka.read_all("dlq"),
+        &kafka.name("events"),
+        &records(0..20),
+    );
     assert!(
         store.keys(BUCKET).await.is_empty(),
         "nothing reached the store"
@@ -1445,6 +1597,237 @@ async fn the_push_listener_refuses_pushes_while_the_governor_holds_intake() {
         ids(&store.lines(BUCKET).await),
         vec![0, 2],
         "only the pushes the listener answered are archived"
+    );
+}
+
+/// Uncompressed NDJSON into `store`, staged under `spool`, with no DLQ.
+fn held_to(store: &common::HeldStore, spool: &Path) -> Config {
+    let mut config = Config::default();
+    config.archive.destination = "minio://archive/archive".to_string();
+    config.archive.minio = Some(store.config());
+    config.compression = Compression::NONE;
+    config.buffer.spool_dir = spool.display().to_string();
+    config.dlq.enabled = false;
+    config
+}
+
+/// How many records [`backlog_to`] leaves on its topic.
+const BACKLOG: u64 = 1200;
+
+/// [`held_to`], reading a topic that holds [`BACKLOG`] small records.
+async fn backlog_to(kafka: &KafkaFixture, store: &common::HeldStore, spool: &Path) -> Config {
+    kafka.create_topic("events", &[]).await;
+    let payloads: Vec<Vec<u8>> = (0..BACKLOG).map(|id| padded(id, 8)).collect();
+    kafka.produce("events", &payloads).await;
+    let mut config = held_to(store, spool);
+    config.kafka.brokers = vec![kafka.bootstrap.clone()];
+    config.kafka.group_id = kafka.name(GROUP);
+    config.kafka.topics = vec![kafka.name("events")];
+    config.kafka.batch_size = 50;
+    config
+}
+
+/// An archiver on `config` with its intake caps cut from `limit_bytes` of
+/// memory, which nothing the process uses moves, and no hold ended by
+/// `max_hold_secs` alone.
+async fn capped_archiver(
+    config: Config,
+    metrics: &Arc<ArchiverMetrics>,
+    limit_bytes: u64,
+) -> Arc<Archiver> {
+    let reserving = |limit_bytes| {
+        Arc::new(MemoryGuard::with_usage_source(
+            MemoryGuardConfig {
+                limit_bytes,
+                ..MemoryGuardConfig::default()
+            },
+            UsageSource::Reservations,
+        ))
+    };
+    let governor = SelfRegulationConfig {
+        max_hold_secs: 1,
+        ..SelfRegulationConfig::default()
+    }
+    .build(reserving(0))
+    .expect("self-regulation is on by default");
+    Arc::new(
+        Archiver::new(
+            SharedConfig::new(config),
+            Arc::clone(metrics),
+            reserving(limit_bytes),
+            Some(&governor),
+            None,
+        )
+        .await
+        .expect("archiver"),
+    )
+}
+
+/// On Kafka the cap on waiting uploads holds for as long as the store answers
+/// nothing, and every record is archived once it does.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn waiting_uploads_pause_a_kafka_consumer_until_the_store_answers() {
+    if common::in_own_process(module_path!(), scalo::test_name!()).await {
+        return;
+    }
+    init_logs();
+    let Some(kafka) = common::acquire_kafka("held_uploads").await else {
+        return;
+    };
+    let store = common::HeldStore::start().await;
+    let spool = tempfile::TempDir::new().expect("spool");
+    let mut config = backlog_to(&kafka, &store, spool.path()).await;
+    config.archive.max_writers = 16;
+    // A file for each record.
+    config.routing.expression_fields = Some(vec!["id".to_string()]);
+    config.buffer.flush_age_secs = 1;
+    // A quarter of 8 MiB at 8 KiB an upload, then what one batch, the 64 hot
+    // buffers and the open writers still turn into files.
+    let most_waiting = 256 + 50 + 64 + 16;
+    let (manager, metrics) = metrics();
+    let archiver = capped_archiver(config, &metrics, 8 * 1024 * 1024).await;
+    let running = tokio::spawn({
+        let archiver = Arc::clone(&archiver);
+        async move { archiver.run().await }
+    });
+
+    let waiting = || gauge(&manager, "uploads_pending").unwrap_or(0.0);
+    wait_until("the uploads near their cap", || async {
+        waiting() >= 0.8 * 256.0
+    })
+    .await;
+    // Past several of the holds `max_hold_secs` would end.
+    tokio::time::sleep(Duration::from_secs(8)).await;
+    assert!(
+        waiting() <= f64::from(most_waiting),
+        "{} uploads wait, and the cap allows {most_waiting}",
+        waiting()
+    );
+
+    store.release();
+    // The writers keep the last files open, and the stop closes them.
+    wait_until("the rest of the backlog is archived", || async {
+        store.lines().len() as u64 >= BACKLOG - 16
+    })
+    .await;
+    stop(&archiver, running).await;
+    assert_eq!(ids(&store.lines()), (0..BACKLOG).collect::<Vec<_>>());
+}
+
+/// The offsets one open file holds reach their cap long before it rolls, so a
+/// paused consumer closes it, and the backlog is read without a roll interval
+/// between each cap's worth.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_consumer_paused_by_its_open_files_closes_them() {
+    if common::in_own_process(module_path!(), scalo::test_name!()).await {
+        return;
+    }
+    init_logs();
+    let Some(kafka) = common::acquire_kafka("held_open_files").await else {
+        return;
+    };
+    let store = common::HeldStore::start().await;
+    store.release();
+    let spool = tempfile::TempDir::new().expect("spool");
+    let mut config = backlog_to(&kafka, &store, spool.path()).await;
+    config.routing.mode = "topic".to_string();
+    let (_manager, metrics) = metrics();
+    // Holds 256 records, a quarter of 32 KiB at 32 bytes each.
+    let archiver = capped_archiver(config, &metrics, 32 * 1024).await;
+    let running = tokio::spawn({
+        let archiver = Arc::clone(&archiver);
+        async move { archiver.run().await }
+    });
+
+    // All but the last cap's worth, which nothing pauses on.
+    wait_until("the backlog is archived", || async {
+        store.lines().len() >= 900
+    })
+    .await;
+    stop(&archiver, running).await;
+    // The stop can come before the last records are read, and those stay uncommitted.
+    let committed = kafka.committed(GROUP, "events").expect("a commit");
+    let committed = u64::try_from(committed).expect("an offset");
+    assert_eq!(ids(&store.lines()), (0..committed).collect::<Vec<_>>());
+}
+
+/// Uploads that wait on a store that answers nothing pause intake at their cap,
+/// whatever their size, and every record answered is archived once it recovers.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn waiting_uploads_pause_intake_until_the_store_answers() {
+    if common::in_own_process(module_path!(), scalo::test_name!()).await {
+        return;
+    }
+    init_logs();
+    let store = common::HeldStore::start().await;
+    let spool = tempfile::TempDir::new().expect("spool");
+    let listen = format!("127.0.0.1:{}", common::free_low_port(&[]));
+    let mut config = held_to(&store, spool.path());
+    config.archive.max_writers = 16;
+    // A file for each record.
+    config.routing.expression_fields = Some(vec!["id".to_string()]);
+    config.buffer.flush_age_secs = 1;
+    config.transport = TRANSPORT_GRPC.to_string();
+    config.grpc.listen = Some(listen.clone());
+    config.kafka.batch_size = 10;
+    // A quarter of 8 MiB at 8 KiB an upload, then what one batch, the 64 hot
+    // buffers and the open writers still turn into files.
+    let most_waiting = 256 + 10 + 64 + 16;
+    let (manager, metrics) = metrics();
+    let archiver = capped_archiver(config, &metrics, 8 * 1024 * 1024).await;
+    let running = tokio::spawn({
+        let archiver = Arc::clone(&archiver);
+        async move { archiver.run().await }
+    });
+    let sender = GrpcTransport::new(&GrpcConfig {
+        endpoint: Some(format!("http://{listen}")),
+        ..GrpcConfig::default()
+    })
+    .await
+    .expect("sender");
+
+    // The id of each push the listener answered, `None` for one it refused.
+    let push = |id: u64| {
+        let sender = &sender;
+        async move {
+            let sent = sender.send("traffic", padded(id, 8).into()).await;
+            matches!(sent, SendResult::Ok).then_some(id)
+        }
+    };
+    wait_until("the listener takes pushes", || async {
+        push(0).await.is_some()
+    })
+    .await;
+    let mut answered = vec![0];
+    // At once, so the listener queues more than the loop has written.
+    let sent = futures::future::join_all((1..3000).map(push)).await;
+    answered.extend(sent.into_iter().flatten());
+    let waiting = || gauge(&manager, "uploads_pending").unwrap_or(0.0);
+    let mut later = 3000..3400;
+    while let Some(id) = push(later.next().expect("waiting uploads never paused intake")).await {
+        answered.push(id);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert!(
+        (0.8 * 256.0..=f64::from(most_waiting)).contains(&waiting()),
+        "{} uploads wait, and the cap allows {most_waiting}",
+        waiting()
+    );
+
+    store.release();
+    wait_until("intake resumes once the uploads land", || async {
+        push(3400).await.is_some()
+    })
+    .await;
+    answered.push(3400);
+    stop(&archiver, running).await;
+
+    let mut stored = ids(&store.lines());
+    stored.dedup();
+    assert_eq!(
+        stored, answered,
+        "every record the listener answered, and no other"
     );
 }
 
@@ -1819,8 +2202,24 @@ async fn a_deeply_nested_record_with_no_dlq_is_dropped_and_the_rest_are_archived
     if common::in_own_process(module_path!(), scalo::test_name!()).await {
         return;
     }
+    Box::pin(push_deep_records("too_deep_no_dlq", false)).await;
+}
+
+/// With the intake spool on its sender was told the record is safe, so it is
+/// archived under its topic instead.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_deeply_nested_record_the_spool_holds_is_archived_under_its_topic() {
+    if common::in_own_process(module_path!(), scalo::test_name!()).await {
+        return;
+    }
+    Box::pin(push_deep_records("too_deep_spooled", true)).await;
+}
+
+/// Push records nested past the parse depth between two others over `grpc`,
+/// with expression routing, and check where each went.
+async fn push_deep_records(test: &str, spooled: bool) {
     init_logs();
-    let Some(store) = common::acquire_s3_store("too_deep_no_dlq").await else {
+    let Some(store) = common::acquire_s3_store(test).await else {
         return;
     };
     store.create_bucket(BUCKET).await;
@@ -1830,7 +2229,9 @@ async fn a_deeply_nested_record_with_no_dlq_is_dropped_and_the_rest_are_archived
     let mut config = archive_to(&store, spool.path());
     config.transport = TRANSPORT_GRPC.to_string();
     config.grpc.listen = Some(format!("127.0.0.1:{port}"));
+    config.grpc.spool.enabled = spooled;
     config.routing.mode = "expression".to_string();
+    let (dropped, written) = if spooled { (0, 4) } else { (2, 2) };
     let (manager, metrics) = metrics();
 
     let archiver = archiver(&config, &metrics).await;
@@ -1863,12 +2264,9 @@ async fn a_deeply_nested_record_with_no_dlq_is_dropped_and_the_rest_are_archived
     }
     push(record(1)).await;
 
-    wait_until("both deep records were dropped", || async {
-        counter(&manager, "messages_dropped_total") >= 2
-    })
-    .await;
-    wait_until("both records around them were written", || async {
-        counter(&manager, "messages_written_total") >= 2
+    wait_until("every record was written or dropped", || async {
+        counter(&manager, "messages_dropped_total") >= dropped
+            && counter(&manager, "messages_written_total") >= written
     })
     .await;
     assert!(
@@ -1877,11 +2275,25 @@ async fn a_deeply_nested_record_with_no_dlq_is_dropped_and_the_rest_are_archived
     );
     stop(&archiver, running).await;
 
-    assert_eq!(counter(&manager, "messages_dropped_total"), 2);
+    assert_eq!(counter(&manager, "messages_dropped_total"), dropped);
     assert_eq!(counter(&manager, "messages_dlq_total"), 0);
+    let (shallow, deep): (Vec<String>, Vec<String>) = store
+        .lines(BUCKET)
+        .await
+        .into_iter()
+        .partition(|line| line.len() < 10_000);
     assert_eq!(
-        ids(&store.lines(BUCKET).await),
+        ids(&shallow),
         vec![0, 1],
         "the records around the deep ones are archived"
     );
+    let mut deep: Vec<Vec<u8>> = deep.into_iter().map(String::into_bytes).collect();
+    deep.sort();
+    let mut expected = if spooled {
+        too_deep_records()
+    } else {
+        Vec::new()
+    };
+    expected.sort();
+    assert!(deep == expected, "{} deep records landed", deep.len());
 }
