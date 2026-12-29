@@ -144,7 +144,8 @@ async fn main() {
 // ===========================================================================
 
 fn verdict(sent: u64, archived: u64) -> Result<(), String> {
-    if sent > 0 && archived == sent {
+    // A record may be archived twice.
+    if sent > 0 && archived >= sent {
         return Ok(());
     }
     Err(format!(
@@ -186,9 +187,9 @@ async fn scrape(addr: &str) -> std::io::Result<String> {
 async fn settle(addr: &str, sent: u64, limit: Duration) -> std::io::Result<u64> {
     let deadline = Instant::now() + limit;
     loop {
-        let archived = archived_in(&scrape(addr).await?);
-        if archived >= sent || Instant::now() >= deadline {
-            return Ok(archived);
+        let archived = scrape(addr).await.map(|page| archived_in(&page));
+        if archived.as_ref().is_ok_and(|n| *n >= sent) || Instant::now() >= deadline {
+            return archived;
         }
         tokio::time::sleep(Duration::from_secs(2)).await;
     }
@@ -425,8 +426,7 @@ mod tests {
             archiver_messages_written_total 9\n";
         assert_eq!(archived_in(exposition), 7);
 
-        for (sent, archived, passes) in [(7, 7, true), (7, 6, false), (7, 8, false), (0, 0, false)]
-        {
+        for (sent, archived, passes) in [(7, 7, true), (7, 6, false), (7, 8, true), (0, 0, false)] {
             assert_eq!(
                 verdict(sent, archived).is_ok(),
                 passes,
