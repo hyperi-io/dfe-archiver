@@ -23,8 +23,8 @@
     - none
     - zstd
     - lz4
-    - snappy
     - gzip
+    - snappy
     schema_path: compression.codec
   children:
   - kind: service

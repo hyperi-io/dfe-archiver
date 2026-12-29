@@ -16,7 +16,7 @@
 use dfe_archiver_core::KafkaMessage;
 use dfe_archiver_core::compression::{Codec, Compression, decompress_block};
 use dfe_archiver_core::config::RoutingConfig;
-use dfe_archiver_core::routing::{MAX_ROUTED_VALUE_BYTES, Router};
+use dfe_archiver_core::routing::{MAX_SEGMENT_BYTES, Router};
 use dfe_archiver_io::storage::{blocks_fill, decode_manifest};
 
 /// Largest decompressed block a body asks a codec to produce.
@@ -33,6 +33,10 @@ const CODECS: [Codec; 5] = [
 
 /// Expression fields the routing body routes by, in config order.
 const ROUTING_FIELDS: [&str; 2] = ["_org_id", "event.kind"];
+
+/// The most bytes the routing body lets a destination take: room for a topic
+/// and one field at their longest, never for both fields.
+const DESTINATION_LIMIT: usize = 2 * MAX_SEGMENT_BYTES + 32;
 
 /// The bytes an encoded segment stands for, `None` when the input is not
 /// canonical output: an escape without two upper-case hex digits.
@@ -113,11 +117,16 @@ pub fn routing(data: &[u8]) {
         }),
         default_segment: "default".to_string(),
     };
-    let router = Router::new(config);
+    let router = Router::new(config).with_max_destination(DESTINATION_LIMIT);
     let message = KafkaMessage::for_test(payload.to_vec(), topic, 0, 0);
     let Ok(outcome) = router.route(&message) else {
         return;
     };
+    assert!(
+        outcome.destination.len() <= DESTINATION_LIMIT,
+        "destination is {} bytes",
+        outcome.destination.len()
+    );
 
     let segments: Vec<&str> = outcome.destination.split('/').collect();
     for segment in &segments {
@@ -127,15 +136,13 @@ pub fn routing(data: &[u8]) {
             outcome.destination
         );
         assert!(
-            segment.len() <= 3 * MAX_ROUTED_VALUE_BYTES,
+            segment.len() <= MAX_SEGMENT_BYTES,
             "encoded segment is {} bytes",
             segment.len()
         );
-        let decoded = decode_segment(segment).expect("router wrote a non-canonical segment");
         assert!(
-            decoded.len() <= MAX_ROUTED_VALUE_BYTES,
-            "routed value is {} bytes",
-            decoded.len()
+            decode_segment(segment).is_some(),
+            "router wrote a non-canonical segment"
         );
         assert!(
             *segment != "." && *segment != "..",
@@ -143,7 +150,8 @@ pub fn routing(data: &[u8]) {
         );
     }
     if expression {
-        let topic_segment = !topic.is_empty() && topic.len() <= MAX_ROUTED_VALUE_BYTES;
+        let topic_segment = !topic.is_empty()
+            && dfe_archiver_core::routing::path_segment(topic).len() <= MAX_SEGMENT_BYTES;
         let expected = ROUTING_FIELDS.len() + usize::from(topic_segment);
         assert_eq!(
             segments.len(),

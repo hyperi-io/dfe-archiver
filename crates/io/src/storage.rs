@@ -6,9 +6,15 @@
 // License:      BUSL-1.1
 // Copyright:    (c) 2026 HYPERI PTY LIMITED
 
+use crate::volume;
 use async_trait::async_trait;
-use dfe_archiver_core::config::{ArchiveConfig, AzureConfig, GcsConfig, MinioConfig, S3Config};
-use dfe_archiver_core::storage::{Closed, PendingUpload, RecoveredFile, StorageBackend, confine};
+use dfe_archiver_core::config::{
+    ArchiveConfig, AzureConfig, Destination, GcsConfig, MAX_OBJECT_KEY_BYTES, MinioConfig,
+    S3Config, Store,
+};
+use dfe_archiver_core::storage::{
+    Closed, PendingUpload, RecoveredFile, StorageBackend, confine, unique_token,
+};
 use dfe_archiver_core::{Error, Result};
 use futures::{StreamExt, TryStreamExt};
 use object_store::aws::{AmazonS3Builder, AmazonS3ConfigKey};
@@ -20,6 +26,7 @@ use object_store::{
     ClientConfigKey, ClientOptions, MultipartUpload, ObjectStore, ObjectStoreExt, PutPayload,
 };
 use scalo::config::sensitive::SensitiveString;
+use scalo::metrics::counter;
 use scalo::tls::{ClientTls, ClientTlsConfig, TlsError, TlsException};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -28,7 +35,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use tokio::fs::OpenOptions;
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 use tokio::sync::Mutex;
-use tracing::{debug, info, trace, warn};
+use tracing::{debug, error, info, trace, warn};
 
 /// Default multipart chunk size: 8MB
 const DEFAULT_MULTIPART_CHUNK_SIZE: usize = 8 * 1024 * 1024;
@@ -37,14 +44,21 @@ const DEFAULT_MULTIPART_CHUNK_SIZE: usize = 8 * 1024 * 1024;
 /// many chunks.
 const UPLOAD_PART_CONCURRENCY: usize = 4;
 
-/// The longest object key S3, GCS and Azure accept, in bytes.
-const MAX_OBJECT_KEY_BYTES: usize = 1024;
-
 /// The directory under staging where files that are not uploaded are moved.
 const QUARANTINE_DIR: &str = "quarantine";
 
+/// Counts staged files the quarantine directory could not take.
+const QUARANTINE_FULL_TOTAL: &str = "staged_files_quarantine_full_total";
+
 /// The extension of a staged file.
 const STAGED_EXTENSION: &str = "part";
+
+/// The end of a staged file's name when the intake spool holds its records
+/// until it is uploaded.
+const SPOOLED_SUFFIX: &str = ".spooled.part";
+
+/// The end of a staged file's name when no source delivers its records again.
+const ONLY_COPY_SUFFIX: &str = ".only.part";
 
 /// Added to a staged file's name for its manifest, written once it is complete.
 const MANIFEST_SUFFIX: &str = ".json";
@@ -78,13 +92,23 @@ fn with_suffix(local: &Path, suffix: &str) -> PathBuf {
     PathBuf::from(name)
 }
 
-/// Write `manifest` beside the staged file `local`, whole or not at all.
-async fn write_manifest(local: &Path, manifest: &StagedManifest) -> std::io::Result<()> {
+/// Write `manifest` beside the staged file `local`, whole or not at all, and
+/// return its size.
+async fn write_manifest(local: &Path, manifest: &StagedManifest) -> std::io::Result<u64> {
     let body = serde_json::to_vec(manifest).map_err(std::io::Error::other)?;
+    let size = body.len() as u64;
     let path = with_suffix(local, MANIFEST_SUFFIX);
     let temp = with_suffix(&path, MANIFEST_TEMP_SUFFIX);
-    tokio::fs::write(&temp, body).await?;
-    tokio::fs::rename(&temp, &path).await
+    let written = async {
+        tokio::fs::write(&temp, body).await?;
+        tokio::fs::rename(&temp, &path).await
+    };
+    if let Err(e) = written.await {
+        // The error that matters is the one above, and the next start removes what is left.
+        let _ = tokio::fs::remove_file(&temp).await;
+        return Err(e);
+    }
+    Ok(size)
 }
 
 /// The manifest of the staged file `local`: `None` when it has none, which is
@@ -106,6 +130,42 @@ pub fn blocks_fill(blocks: &[u64], size: u64) -> bool {
         == Some(size)
 }
 
+/// Which records of the files a previous process staged the source delivers
+/// again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Redelivers {
+    /// Every one: their offsets were never committed.
+    All,
+    /// Those the intake spool held while their file was open, once its backlog
+    /// has replayed whole.
+    Spooled,
+    /// None of them.
+    Nothing,
+}
+
+impl Redelivers {
+    /// How the name of a file staged from this source ends.
+    const fn suffix(self) -> &'static str {
+        match self {
+            Self::All => ".part",
+            Self::Spooled => SPOOLED_SUFFIX,
+            Self::Nothing => ONLY_COPY_SUFFIX,
+        }
+    }
+
+    /// The source the staged file `local` came from.
+    fn of(local: &Path) -> Self {
+        let name = local.as_os_str().as_encoded_bytes();
+        if name.ends_with(SPOOLED_SUFFIX.as_bytes()) {
+            Self::Spooled
+        } else if name.ends_with(ONLY_COPY_SUFFIX.as_bytes()) {
+            Self::Nothing
+        } else {
+            Self::All
+        }
+    }
+}
+
 /// What opening staging found that a previous process left.
 #[derive(Debug, Default)]
 pub struct Recovery {
@@ -113,12 +173,29 @@ pub struct Recovery {
     pub complete: Vec<RecoveredFile>,
     /// Files removed because the source delivers their records again.
     pub replayed: u64,
+    /// Files never completed, kept until the intake spool's backlog has replayed.
+    pub kept: u64,
     /// Files never completed, moved to quarantine.
     pub incomplete: u64,
     /// Files whose manifest could not be read, moved to quarantine.
     pub corrupt: u64,
-    /// Files removed because the quarantine directory was at its cap.
-    pub quarantine_full: u64,
+    /// Files left in staging, because the quarantine directory could not take
+    /// them, whose names still say the intake spool holds their records.
+    pub misnamed: u64,
+}
+
+impl Recovery {
+    /// Count a misnamed file, and return how many files `placed` moved.
+    fn moved(&mut self, placed: Quarantined) -> u64 {
+        match placed {
+            Quarantined::Moved => 1,
+            Quarantined::Left { misnamed } => {
+                self.misnamed += u64::from(misnamed);
+                0
+            }
+            Quarantined::Gone => 0,
+        }
+    }
 }
 
 /// Where [`Staging::quarantine`] put a file.
@@ -126,8 +203,13 @@ pub struct Recovery {
 pub enum Quarantined {
     /// Moved into the quarantine directory.
     Moved,
-    /// Removed, because the quarantine directory was at its cap.
-    Full,
+    /// Left in staging, because the quarantine directory was at its cap or
+    /// could not take it. `misnamed` when its name still says the intake spool
+    /// holds its records.
+    Left {
+        /// The file could not be renamed.
+        misnamed: bool,
+    },
     /// There was no file to move.
     Gone,
 }
@@ -144,17 +226,26 @@ pub struct Staging {
     /// has to stay under the spool volume's size limit, past which kubelet
     /// evicts the pod and the volume with it.
     quarantine_bytes_cap: u64,
+    /// The source of each file staged.
+    source: Redelivers,
+    /// The disk the volume gives a file at a time.
+    block_bytes: u64,
+    /// The disk every staged file and its manifest take.
     bytes: Arc<AtomicU64>,
     /// Files done with whose removal failed, still counted in `bytes` until
     /// [`retry_removals`](Self::retry_removals) removes them.
     stranded: Arc<parking_lot::Mutex<Vec<Stranded>>>,
+    /// Files a previous process left open, until the backlog that holds their
+    /// records has replayed. `None` once settled.
+    kept: Arc<parking_lot::Mutex<Option<Vec<Stranded>>>>,
 }
 
-/// A staged file done with that could not be removed.
+/// A staged file no upload owns.
 #[derive(Debug)]
 struct Stranded {
     local: PathBuf,
-    size: u64,
+    /// What it is counted as in the staging total.
+    disk: u64,
 }
 
 impl Staging {
@@ -168,26 +259,62 @@ impl Staging {
         let dir = dir.into();
         std::fs::create_dir_all(&dir)?;
         Ok(Self {
+            block_bytes: volume::block_bytes(&dir),
             dir,
             quarantine_bytes_cap,
+            source: Redelivers::All,
             bytes: Arc::new(AtomicU64::new(0)),
             stranded: Arc::new(parking_lot::Mutex::new(Vec::new())),
+            kept: Arc::default(),
         })
+    }
+
+    /// The disk a file of `size` bytes takes: whole blocks.
+    fn disk(&self, size: u64) -> u64 {
+        size.next_multiple_of(self.block_bytes)
+    }
+
+    /// The disk the file at `path` takes, or 0 when there is none.
+    fn disk_of(&self, path: &Path) -> u64 {
+        std::fs::metadata(path).map_or(0, |meta| self.disk(meta.len()))
+    }
+
+    /// The disk the files directly in `dir` take, or 0 when it does not exist.
+    fn disk_under(&self, dir: &Path) -> u64 {
+        std::fs::read_dir(dir).map_or(0, |entries| {
+            entries
+                .filter_map(|entry| entry.ok()?.metadata().ok())
+                .filter(std::fs::Metadata::is_file)
+                .map(|meta| self.disk(meta.len()))
+                .sum()
+        })
+    }
+
+    /// Name each file staged from now on for `source`, which the next start's
+    /// [`recover`](Self::recover) reads.
+    #[must_use]
+    pub fn sourced(mut self, source: Redelivers) -> Self {
+        self.source = source;
+        self
     }
 
     /// Settle what a previous process left in staging, before anything new is
     /// staged.
     ///
-    /// With `replayed`, the source delivers those files' records again because
-    /// their offsets were never committed, so the files are removed. Otherwise
-    /// nothing delivers them again: a complete file is returned to upload, and
-    /// one never completed, or whose manifest cannot be read, is quarantined.
+    /// A file whose records the source delivers again is removed, and one the
+    /// intake spool is to replay is kept for
+    /// [`settle_kept`](Self::settle_kept). For the rest, a complete file is
+    /// returned to upload, and one never completed, or whose manifest cannot be
+    /// read, is quarantined. What `redelivers` says applies only to a file
+    /// staged from the same source.
     ///
     /// # Errors
     /// Returns an error when the directory cannot be read.
-    pub fn recover(&self, replayed: bool) -> Result<Recovery> {
+    pub fn recover(&self, redelivers: Redelivers) -> Result<Recovery> {
         let mut recovery = Recovery::default();
         let mut staged = Vec::new();
+        let mut manifests = Vec::new();
+        let mut kept = Vec::new();
         for entry in std::fs::read_dir(&self.dir)? {
             let path = entry?.path();
             if !path.is_file() {
@@ -198,11 +325,26 @@ impl Staging {
             } else if path.to_string_lossy().ends_with(MANIFEST_TEMP_SUFFIX) {
                 // A manifest never finished: its file is incomplete, and handled as one.
                 remove_quietly(&path);
+            } else if path.to_string_lossy().ends_with(MANIFEST_SUFFIX) {
+                manifests.push(path);
+            }
+        }
+        for manifest in manifests {
+            if !staged.contains(&manifest.with_extension("")) {
+                remove_quietly(&manifest);
             }
         }
         for local in staged {
             let manifest = read_manifest(&local);
-            if replayed {
+            let same_source = Redelivers::of(&local) == redelivers;
+            if redelivers == Redelivers::Spooled && same_source && manifest.is_none() {
+                let disk = self.disk_of(&local);
+                self.bytes.fetch_add(disk, Ordering::Relaxed);
+                kept.push(Stranded { local, disk });
+                recovery.kept += 1;
+                continue;
+            }
+            if redelivers == Redelivers::All && same_source {
                 remove_quietly(&local);
                 remove_quietly(&with_suffix(&local, MANIFEST_SUFFIX));
                 recovery.replayed += 1;
@@ -216,57 +358,108 @@ impl Staging {
                     remove_quietly(&with_suffix(&local, MANIFEST_SUFFIX));
                 }
                 Some(Ok(manifest)) if blocks_fill(&manifest.blocks, size) => {
-                    self.bytes.fetch_add(size, Ordering::Relaxed);
+                    let disk =
+                        self.disk(size) + self.disk_of(&with_suffix(&local, MANIFEST_SUFFIX));
+                    self.bytes.fetch_add(disk, Ordering::Relaxed);
                     recovery.complete.push(RecoveredFile {
                         local,
                         path: manifest.path,
                         size,
+                        disk,
                         blocks: manifest.blocks,
                     });
                 }
                 Some(_) => {
-                    recovery.corrupt += 1;
-                    if self.quarantine(&local) == Quarantined::Full {
-                        recovery.quarantine_full += 1;
-                    }
+                    let placed = self.quarantine(&local);
+                    recovery.corrupt += recovery.moved(placed);
                 }
+                // Quarantined even when empty: appends aren't synced, so a power loss can
+                // empty a file that held records.
                 None => {
-                    recovery.incomplete += 1;
-                    if self.quarantine(&local) == Quarantined::Full {
-                        recovery.quarantine_full += 1;
-                    }
+                    let placed = self.quarantine(&local);
+                    recovery.incomplete += recovery.moved(placed);
                 }
             }
+        }
+        if redelivers == Redelivers::Spooled {
+            *self.kept.lock() = Some(kept);
         }
         Ok(recovery)
     }
 
+    /// The disk counted for the files kept for the intake spool's replay, or
+    /// `None` once they are settled.
+    #[must_use]
+    pub fn kept_bytes(&self) -> Option<u64> {
+        let kept = self.kept.lock();
+        let files = kept.as_ref()?;
+        Some(files.iter().map(|file| file.disk).sum())
+    }
+
+    /// Take the kept files off the staging total.
+    pub fn uncount_kept(&self) {
+        for file in self.kept.lock().iter_mut().flatten() {
+            let disk = std::mem::take(&mut file.disk);
+            self.bytes.fetch_sub(disk, Ordering::Relaxed);
+        }
+    }
+
+    /// Settle the files kept for the intake spool's replay: removed when it was
+    /// `whole`, and quarantined when a block of it was not handed on.
+    #[must_use]
+    pub fn settle_kept(&self, whole: bool) -> Recovery {
+        let mut recovery = Recovery::default();
+        for file in self.kept.lock().take().unwrap_or_default() {
+            if whole {
+                remove_quietly(&file.local);
+                recovery.replayed += 1;
+            } else {
+                let placed = self.quarantine(&file.local);
+                recovery.incomplete += recovery.moved(placed);
+            }
+            self.bytes.fetch_sub(file.disk, Ordering::Relaxed);
+        }
+        recovery
+    }
+
     /// Move a staged file and its manifest into the quarantine directory for
-    /// an operator, or remove them when it is at its byte cap.
+    /// an operator, or leave them in staging, counted and logged, when it is at
+    /// its byte cap. Each start tries a file left there again.
     #[must_use]
     pub fn quarantine(&self, local: &Path) -> Quarantined {
         let manifest = with_suffix(local, MANIFEST_SUFFIX);
-        let Ok(size) = std::fs::metadata(local).map(|meta| meta.len()) else {
-            remove_quietly(&manifest);
-            return Quarantined::Gone;
+        let size = match std::fs::metadata(local) {
+            Ok(meta) => meta.len(),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                remove_quietly(&manifest);
+                return Quarantined::Gone;
+            }
+            Err(e) => {
+                counter!(QUARANTINE_FULL_TOTAL).increment(1);
+                error!(local = %local.display(), error = %e, "Could not read a staged file's size, so it stays in staging");
+                return Quarantined::Left {
+                    misnamed: Redelivers::of(local) == Redelivers::Spooled,
+                };
+            }
         };
         let dir = self.dir.join(QUARANTINE_DIR);
-        let held = dir_bytes(&dir);
-        let moved = held.saturating_add(size) <= self.quarantine_bytes_cap
+        let held = self.disk_under(&dir);
+        let taken = self.disk(size) + self.disk_of(&manifest);
+        let moved = held.saturating_add(taken) <= self.quarantine_bytes_cap
             && std::fs::create_dir_all(&dir).is_ok()
             && local
                 .file_name()
                 .is_some_and(|name| std::fs::rename(local, dir.join(name)).is_ok());
         if !moved {
-            remove_quietly(local);
-            remove_quietly(&manifest);
-            warn!(
-                local = %local.display(),
+            let (kept, misnamed) = keep_as_only_copy(local, &manifest);
+            counter!(QUARANTINE_FULL_TOTAL).increment(1);
+            error!(
+                local = %kept.display(),
                 quarantine_bytes = held,
                 cap = self.quarantine_bytes_cap,
-                "The quarantine directory is full or cannot take a staged file, so it is removed"
+                "The quarantine directory is full or cannot take a staged file, so it stays in staging, outside the staging cap; the next start tries again"
             );
-            return Quarantined::Full;
+            return Quarantined::Left { misnamed };
         }
         if let Some(name) = manifest.file_name()
             && manifest.exists()
@@ -278,26 +471,27 @@ impl Staging {
     }
 
     /// Refuse a volume with less than `required` bytes free, unless recovery
-    /// kept files to upload: only a running process uploads them, so refusing
-    /// then would keep the backlog on disk for good. A write that later finds
-    /// the disk full is held and retried while the uploads free it.
+    /// kept files to upload or the intake spool has a `backlog`: only a running
+    /// process clears either, so refusing then would keep it on disk for good.
+    /// A write that later finds the disk full is held and retried while the
+    /// uploads free it.
     ///
     /// # Errors
     /// [`Error::Storage`] when the room is short or the free space cannot be read.
-    pub fn ensure_room(&self, required: u64) -> Result<()> {
-        let available = fs2::available_space(&self.dir).map_err(|e| {
+    pub fn ensure_room(&self, required: u64, backlog: bool) -> Result<()> {
+        let available = volume::free_bytes(&self.dir).map_err(|e| {
             Error::storage_with(
                 format!("reading the free space under {}", self.dir.display()),
                 e,
             )
         })?;
-        self.room_for(available, required)
+        self.room_for(available, required, backlog)
     }
 
     /// [`ensure_room`](Self::ensure_room) with the free space already read.
-    fn room_for(&self, available: u64, required: u64) -> Result<()> {
+    fn room_for(&self, available: u64, required: u64, backlog: bool) -> Result<()> {
         let staged = self.bytes.load(Ordering::Relaxed);
-        if staged == 0 && available < required {
+        if staged == 0 && !backlog && available < required {
             return Err(Error::storage(format!(
                 "insufficient disk space under {}: {available} bytes free, {required} required",
                 self.dir.display()
@@ -309,13 +503,14 @@ impl Staging {
                 available,
                 staged,
                 required,
-                "The spool volume is short of free space; starting to upload what a previous process staged, and a write that finds the disk full waits for those uploads"
+                "The spool volume is short of free space; starting to archive what a previous process left, and a write that finds the disk full waits for those uploads"
             );
         }
         Ok(())
     }
 
-    /// Bytes staged and not yet uploaded or discarded.
+    /// The disk taken by files not yet uploaded or discarded, their manifests
+    /// included.
     #[must_use]
     pub fn bytes(&self) -> Arc<AtomicU64> {
         Arc::clone(&self.bytes)
@@ -327,14 +522,14 @@ impl Staging {
         &self.dir
     }
 
-    /// Remove a staged file done with, and its manifest, counting its `size`
-    /// off the total once the file is gone. One that cannot be removed stays
-    /// counted, because it still holds the disk, and is retried by
+    /// Remove a staged file done with, and its manifest, counting the `disk`
+    /// they took off the total once the file is gone. One that cannot be
+    /// removed stays counted and is retried by
     /// [`retry_removals`](Self::retry_removals).
-    async fn remove(&self, local: &Path, size: u64) {
+    async fn remove(&self, local: &Path, disk: u64) {
         match remove_staged(local).await {
             Ok(()) => {
-                self.bytes.fetch_sub(size, Ordering::Relaxed);
+                self.bytes.fetch_sub(disk, Ordering::Relaxed);
             }
             Err(e) => {
                 warn!(
@@ -344,7 +539,7 @@ impl Staging {
                 );
                 self.stranded.lock().push(Stranded {
                     local: local.to_path_buf(),
-                    size,
+                    disk,
                 });
             }
         }
@@ -358,7 +553,7 @@ impl Staging {
         for file in pending {
             match remove_staged(&file.local).await {
                 Ok(()) => {
-                    self.bytes.fetch_sub(file.size, Ordering::Relaxed);
+                    self.bytes.fetch_sub(file.disk, Ordering::Relaxed);
                 }
                 Err(e) => {
                     debug!(local = %file.local.display(), error = %e, "A staged file still cannot be removed");
@@ -374,15 +569,29 @@ impl Staging {
     /// A local file name no other staged file shares, this process's or a
     /// previous one's whose files are still here.
     fn next_file(&self) -> PathBuf {
-        static NEXT: AtomicU64 = AtomicU64::new(0);
-        static PROCESS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-        // RandomState is seeded from the OS, so a restarted PID 1 still names its files apart.
-        let process = PROCESS.get_or_init(|| {
-            std::hash::BuildHasher::hash_one(&std::hash::RandomState::new(), std::process::id())
-        });
-        let n = NEXT.fetch_add(1, Ordering::Relaxed);
-        self.dir
-            .join(format!("{process:016x}-{n}.{STAGED_EXTENSION}"))
+        let token = unique_token();
+        self.dir.join(format!("{token}{}", self.source.suffix()))
+    }
+}
+
+/// Rename an open file staged from the intake spool so that no later replay
+/// settles it, and return its path and whether that failed. A file with a
+/// manifest keeps its name, because no replay settles one.
+fn keep_as_only_copy(local: &Path, manifest: &Path) -> (PathBuf, bool) {
+    if Redelivers::of(local) != Redelivers::Spooled || manifest.exists() {
+        return (local.to_path_buf(), false);
+    }
+    // "x.spooled.part" loses both extensions.
+    let renamed = with_suffix(
+        &local.with_extension("").with_extension(""),
+        ONLY_COPY_SUFFIX,
+    );
+    match std::fs::rename(local, &renamed) {
+        Ok(()) => (renamed, false),
+        Err(e) => {
+            warn!(local = %local.display(), error = %e, "Could not rename a staged file the quarantine directory cannot take");
+            (local.to_path_buf(), true)
+        }
     }
 }
 
@@ -409,17 +618,6 @@ fn remove_quietly(path: &Path) {
     {
         warn!(path = %path.display(), error = %e, "Could not remove a staged file");
     }
-}
-
-/// The bytes of the files directly in `dir`, or 0 when it does not exist.
-fn dir_bytes(dir: &Path) -> u64 {
-    std::fs::read_dir(dir).map_or(0, |entries| {
-        entries
-            .filter_map(|entry| entry.ok()?.metadata().ok())
-            .filter(std::fs::Metadata::is_file)
-            .map(|meta| meta.len())
-            .sum()
-    })
 }
 
 /// Classify an object store error: refused for good when the same object can
@@ -542,12 +740,7 @@ impl StorageBackend for FileBackend {
             .create_new(true)
             .open(&full_path)
             .await
-            .map_err(|e| match e.kind() {
-                std::io::ErrorKind::AlreadyExists => Error::AlreadyExists {
-                    path: path.to_string(),
-                },
-                _ => refuse_name(e),
-            })?;
+            .map_err(refuse_name)?;
         debug!(path = %full_path.display(), "Created file");
 
         Ok(())
@@ -662,6 +855,8 @@ struct OpenFile {
     local: PathBuf,
     file: tokio::fs::File,
     size: u64,
+    /// What it is counted as in the staging total.
+    disk: u64,
     /// The length of each block appended, in order.
     blocks: Vec<u64>,
 }
@@ -669,9 +864,10 @@ struct OpenFile {
 /// Cloud object store backend.
 ///
 /// Supports S3, `MinIO`, GCS, and Azure Blob via the `object_store` crate.
-/// A file is written to [`Staging`] and uploaded whole once it closes, in
-/// `chunk_size` parts, so the store is never on the write path and a failed
-/// upload can be tried again from the local copy with fresh credentials.
+/// A file is written to [`Staging`] and uploaded whole once it closes, in one
+/// request or, past `chunk_size`, in parts of it, so the store is never on the
+/// write path and a failed upload can be tried again from the local copy with
+/// fresh credentials.
 pub struct ObjectStoreBackend {
     store: Arc<dyn ObjectStore>,
     prefix: String,
@@ -1435,6 +1631,8 @@ struct StagedUpload {
     path: String,
     local: PathBuf,
     size: u64,
+    /// What the copy and its manifest are counted as in the staging total.
+    disk: u64,
     /// The length of each block appended, in order.
     blocks: Vec<u64>,
     chunk_size: usize,
@@ -1451,11 +1649,11 @@ impl StagedUpload {
         !self.removed.swap(true, Ordering::AcqRel)
     }
 
-    /// Remove the local copy and its manifest, and count its bytes off the
-    /// staging total once it is gone.
+    /// Remove the local copy and its manifest, and count their disk off the
+    /// staging total once the copy is gone.
     async fn remove_local(&self) {
         if self.give_up() {
-            self.staging.remove(&self.local, self.size).await;
+            self.staging.remove(&self.local, self.disk).await;
         }
     }
 
@@ -1470,8 +1668,8 @@ impl StagedUpload {
         }
     }
 
-    /// Stream the local copy into one multipart upload, aborting the upload on
-    /// any failure so no part is left behind in the store.
+    /// Put the local copy in the store: whole in one request when it fits one
+    /// part, otherwise as a multipart upload.
     async fn upload(&self) -> Result<()> {
         // An empty file holds no record, so it puts no object.
         if self.size == 0 {
@@ -1480,6 +1678,47 @@ impl StagedUpload {
         let file = tokio::fs::File::open(&self.local)
             .await
             .map_err(|e| self.local_error("opening", e))?;
+        match usize::try_from(self.size) {
+            Ok(size) if size <= self.chunk_size => self.put_whole(file, size).await,
+            _ => self.put_parts(file).await,
+        }
+    }
+
+    /// Put a local copy of `size` bytes in one request, which leaves nothing in
+    /// the store when it fails.
+    async fn put_whole(&self, mut file: tokio::fs::File, size: usize) -> Result<()> {
+        // One byte over, so a copy longer than was written is caught too.
+        let mut body = vec![0u8; size + 1];
+        let read = fill(&mut file, &mut body)
+            .await
+            .map_err(|e| self.local_error("reading", e))?;
+        self.require_whole(read as u64)?;
+        body.truncate(size);
+        self.store
+            .put(&self.object_path, PutPayload::from(body))
+            .await
+            .map(|_| ())
+            .map_err(|e| store_error(self.backend_name, "upload", &self.path, e))
+    }
+
+    /// Refuse a local copy that read back as other than the bytes staged, which
+    /// would reach the store as if it were whole.
+    fn require_whole(&self, read: u64) -> Result<()> {
+        if read == self.size {
+            return Ok(());
+        }
+        Err(self.local_error(
+            "reading",
+            std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                format!("{read} of {} bytes", self.size),
+            ),
+        ))
+    }
+
+    /// Stream the local copy into one multipart upload, aborting the upload on
+    /// any failure so no part is left behind in the store.
+    async fn put_parts(&self, file: tokio::fs::File) -> Result<()> {
         let mut upload = self
             .store
             .put_multipart(&self.object_path)
@@ -1558,17 +1797,7 @@ impl StagedUpload {
         while let Some(joined) = in_flight.join_next().await {
             self.part_outcome(joined)?;
         }
-        if read_total != self.size {
-            // A short copy would reach the store as if it were whole.
-            return Err(self.local_error(
-                "reading",
-                std::io::Error::new(
-                    std::io::ErrorKind::UnexpectedEof,
-                    format!("{read_total} of {} bytes", self.size),
-                ),
-            ));
-        }
-        Ok(())
+        self.require_whole(read_total)
     }
 }
 
@@ -1624,7 +1853,7 @@ impl PendingUpload for StagedUpload {
         if !self.give_up() {
             return false;
         }
-        self.staging.bytes.fetch_sub(self.size, Ordering::Relaxed);
+        self.staging.bytes.fetch_sub(self.disk, Ordering::Relaxed);
         let staging = self.staging.clone();
         let local = self.local.clone();
         // Blocking filesystem calls, so off the runtime's worker threads.
@@ -1664,6 +1893,7 @@ impl StorageBackend for ObjectStoreBackend {
                 local,
                 file,
                 size: 0,
+                disk: 0,
                 blocks: Vec::new(),
             },
         );
@@ -1691,9 +1921,11 @@ impl StorageBackend for ObjectStoreBackend {
         })?;
         staged.size += data.len() as u64;
         staged.blocks.push(data.len() as u64);
+        let disk = self.staging.disk(staged.size);
         self.staging
             .bytes
-            .fetch_add(data.len() as u64, Ordering::Relaxed);
+            .fetch_add(disk - staged.disk, Ordering::Relaxed);
+        staged.disk = disk;
         trace!(path = %path, bytes = data.len(), "Staged bytes");
         Ok(())
     }
@@ -1736,6 +1968,7 @@ impl StorageBackend for ObjectStoreBackend {
             local,
             mut file,
             size,
+            mut disk,
             blocks,
         } = staged;
         file.flush().await.map_err(|e| {
@@ -1747,12 +1980,19 @@ impl StorageBackend for ObjectStoreBackend {
             blocks,
         };
         // Only a restart reads the manifest, so a file without one still uploads.
-        if let Err(e) = write_manifest(&local, &manifest).await {
-            warn!(
+        match write_manifest(&local, &manifest).await {
+            Ok(manifest_size) => {
+                let manifest_disk = self.staging.disk(manifest_size);
+                self.staging
+                    .bytes
+                    .fetch_add(manifest_disk, Ordering::Relaxed);
+                disk += manifest_disk;
+            }
+            Err(e) => warn!(
                 local = %local.display(),
                 error = %e,
-                "Could not write a staged file's manifest; a restart before it uploads quarantines it"
-            );
+                "Could not write a staged file's manifest; a restart before it uploads quarantines it, or removes it once the intake spool has replayed its records"
+            ),
         }
 
         Ok(Closed::Pending(Box::new(StagedUpload {
@@ -1761,6 +2001,7 @@ impl StorageBackend for ObjectStoreBackend {
             path: path.to_string(),
             local,
             size,
+            disk,
             blocks: manifest.blocks,
             chunk_size: self.chunk_size,
             backend_name: self.backend_name,
@@ -1782,6 +2023,7 @@ impl StorageBackend for ObjectStoreBackend {
             path: file.path,
             local: file.local,
             size: file.size,
+            disk: file.disk,
             blocks: file.blocks,
             chunk_size: self.chunk_size,
             backend_name: self.backend_name,
@@ -1795,7 +2037,7 @@ impl StorageBackend for ObjectStoreBackend {
             return;
         };
         drop(staged.file);
-        self.staging.remove(&staged.local, staged.size).await;
+        self.staging.remove(&staged.local, staged.disk).await;
     }
 
     async fn exists(&self, path: &str) -> Result<bool> {
@@ -1883,97 +2125,45 @@ impl BackendFactory {
     ///
     /// Returns an error when the destination scheme is unsupported or its client cannot be built.
     pub fn new(config: &ArchiveConfig, staging: &Staging) -> Result<Self> {
-        let dest = &config.destination;
+        let Destination {
+            store,
+            bucket,
+            path,
+        } = Destination::parse(&config.destination)?;
         let chunk_size = if config.multipart_chunk_size > 0 {
             config.multipart_chunk_size
         } else {
             DEFAULT_MULTIPART_CHUNK_SIZE
         };
+        let transport = StoreTransport::from(config);
+        let prefix = path.to_string();
 
-        if dest.starts_with("file://") {
-            let path = dest.strip_prefix("file://").unwrap_or(dest);
-            Ok(Self::File(PathBuf::from(path)))
-        } else if dest.starts_with("s3://") {
-            let rest = dest.strip_prefix("s3://").unwrap_or("");
-            let (bucket, prefix) = parse_bucket_prefix(rest);
-
-            let mut s3_config = config.s3.clone().unwrap_or_default();
-            fill_bucket(&mut s3_config.bucket, bucket);
-
-            Ok(Self::Store(ObjectStoreBackend::new_s3(
-                &s3_config,
-                &StoreTransport::from(config),
-                prefix.to_string(),
-                chunk_size,
-                staging,
-            )?))
-        } else if dest.starts_with("minio://") {
-            let rest = dest.strip_prefix("minio://").unwrap_or("");
-            let (bucket, prefix) = parse_bucket_prefix(rest);
-
-            let mut minio_config = config.minio.clone().ok_or_else(|| {
-                Error::Config("minio:// destination requires minio config section".to_string())
-            })?;
-
-            fill_bucket(&mut minio_config.bucket, bucket);
-
-            Ok(Self::Store(ObjectStoreBackend::new_minio(
-                &minio_config,
-                &StoreTransport::from(config),
-                prefix.to_string(),
-                chunk_size,
-                staging,
-            )?))
-        } else if dest.starts_with("gs://") || dest.starts_with("gcs://") {
-            // Both spellings, because `ArchiveConfig::backend_name()` labels either
-            // as "gcs" and a destination must mean the same thing to both.
-            let rest = dest
-                .strip_prefix("gs://")
-                .or_else(|| dest.strip_prefix("gcs://"))
-                .unwrap_or("");
-            let (bucket, prefix) = parse_bucket_prefix(rest);
-
-            let mut gcs_config = config.gcs.clone().unwrap_or_default();
-            fill_bucket(&mut gcs_config.bucket, bucket);
-
-            Ok(Self::Store(ObjectStoreBackend::new_gcs(
-                &gcs_config,
-                &StoreTransport::from(config),
-                prefix.to_string(),
-                chunk_size,
-                staging,
-            )?))
-        } else if dest.starts_with("az://") || dest.starts_with("azure://") {
-            let rest = if let Some(r) = dest.strip_prefix("az://") {
-                r
-            } else {
-                dest.strip_prefix("azure://").unwrap_or("")
-            };
-            let (container, prefix) = parse_bucket_prefix(rest);
-
-            let mut azure_config = config.azure.clone().unwrap_or_default();
-            fill_bucket(&mut azure_config.container, container);
-
-            Ok(Self::Store(ObjectStoreBackend::new_azure(
-                &azure_config,
-                &StoreTransport::from(config),
-                prefix.to_string(),
-                chunk_size,
-                staging,
-            )?))
-        } else if dest.contains("://") {
-            // URL-shaped but not a scheme this implements. The local-path branch
-            // below would create a directory named after the URL and archive into
-            // it, so a typo in `archive.destination` writes to ephemeral pod disk
-            // instead of the bucket with nothing downstream able to tell.
-            Err(Error::Config(format!(
-                "unsupported archive.destination scheme in '{dest}' \
-                 (supported: file://, s3://, minio://, gs://, gcs://, az://, azure://, \
-                 or a bare local path)"
-            )))
-        } else {
-            Ok(Self::File(PathBuf::from(dest)))
-        }
+        let backend = match store {
+            Store::File => return Ok(Self::File(PathBuf::from(path))),
+            Store::S3 => {
+                let mut s3 = config.s3.clone().unwrap_or_default();
+                fill_bucket(&mut s3.bucket, bucket);
+                ObjectStoreBackend::new_s3(&s3, &transport, prefix, chunk_size, staging)
+            }
+            Store::Minio => {
+                let mut minio = config.minio.clone().ok_or_else(|| {
+                    Error::Config("minio:// destination requires minio config section".to_string())
+                })?;
+                fill_bucket(&mut minio.bucket, bucket);
+                ObjectStoreBackend::new_minio(&minio, &transport, prefix, chunk_size, staging)
+            }
+            Store::Gcs => {
+                let mut gcs = config.gcs.clone().unwrap_or_default();
+                fill_bucket(&mut gcs.bucket, bucket);
+                ObjectStoreBackend::new_gcs(&gcs, &transport, prefix, chunk_size, staging)
+            }
+            Store::Azure => {
+                let mut azure = config.azure.clone().unwrap_or_default();
+                fill_bucket(&mut azure.container, bucket);
+                ObjectStoreBackend::new_azure(&azure, &transport, prefix, chunk_size, staging)
+            }
+        }?;
+        Ok(Self::Store(backend))
     }
 
     /// A backend of its own for one writer.
@@ -1994,14 +2184,6 @@ impl BackendFactory {
 fn fill_bucket(configured: &mut String, from_url: &str) {
     if configured.is_empty() {
         *configured = from_url.to_string();
-    }
-}
-
-/// Parse bucket and prefix from URL path
-fn parse_bucket_prefix(path: &str) -> (&str, &str) {
-    match path.find('/') {
-        Some(idx) => (&path[..idx], &path[idx + 1..]),
-        None => (path, ""),
     }
 }
 
@@ -2121,8 +2303,8 @@ mod tests {
             .await
             .expect_err("second create must not clobber");
         assert!(
-            matches!(err, Error::AlreadyExists { .. }),
-            "expected AlreadyExists, got {err:?}"
+            matches!(&err, Error::Io(e) if e.kind() == std::io::ErrorKind::AlreadyExists),
+            "{err:?}"
         );
 
         let content = std::fs::read(temp_dir.path().join("hour/06-0001.jsonl")).expect("read");
@@ -2161,17 +2343,6 @@ mod tests {
             .await
             .expect("list big cap");
         assert_eq!(big_cap.len(), 10, "limit > available returns all");
-    }
-
-    #[tokio::test]
-    async fn test_parse_bucket_prefix() {
-        assert_eq!(parse_bucket_prefix("bucket"), ("bucket", ""));
-        assert_eq!(parse_bucket_prefix("bucket/prefix"), ("bucket", "prefix"));
-        assert_eq!(
-            parse_bucket_prefix("bucket/path/to/prefix"),
-            ("bucket", "path/to/prefix")
-        );
-        assert_eq!(parse_bucket_prefix(""), ("", ""));
     }
 
     #[test]
@@ -2241,7 +2412,7 @@ mod tests {
             .append("events/a.jsonl", b"two\n")
             .await
             .expect("append");
-        assert_eq!(staging.bytes().load(Ordering::Relaxed), 8);
+        assert_eq!(staging.bytes().load(Ordering::Relaxed), staging.block_bytes);
 
         let closed = backend.close("events/a.jsonl").await.expect("close");
         assert!(
@@ -2274,6 +2445,51 @@ mod tests {
             0,
             "the local copy is removed once the store holds the file"
         );
+    }
+
+    /// The staging total is the disk the files and their manifests take, not
+    /// the bytes in them, and a restart counts the same.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_staging_total_is_the_disk_its_files_take() {
+        use std::os::unix::fs::MetadataExt as _;
+
+        let dir = TempDir::new().expect("create temp dir");
+        let open = || Staging::open(dir.path().join("uploads"), u64::MAX).expect("staging");
+        let staging = open();
+        let block = usize::try_from(staging.block_bytes).expect("a block size");
+        let (_store, backend) = in_memory(&staging);
+        for (index, size) in [1, block - 1, block, block + 1, 3 * block]
+            .into_iter()
+            .enumerate()
+        {
+            let path = format!("events/{index}.jsonl");
+            backend.create(&path).await.expect("create");
+            // Two appends, so the second fills what is left of a block first.
+            let bytes = vec![b'x'; size];
+            let (head, tail) = bytes.split_at(size / 2);
+            backend.append(&path, head).await.expect("append");
+            backend.append(&path, tail).await.expect("append");
+            drop(backend.close(&path).await.expect("close"));
+        }
+
+        let on_disk: u64 = std::fs::read_dir(staging.dir())
+            .expect("dir")
+            .map(|entry| {
+                let file = std::fs::File::open(entry.expect("entry").path()).expect("open");
+                // A filesystem that allocates late reports no blocks until a sync.
+                file.sync_all().expect("sync");
+                file.metadata().expect("metadata").blocks() * 512
+            })
+            .sum();
+        // Files of 1, 1, 1, 2 and 3 blocks, and a manifest of one each.
+        assert_eq!(on_disk, 13 * staging.block_bytes);
+        assert_eq!(staging.bytes().load(Ordering::Relaxed), on_disk);
+
+        let restarted = open();
+        let recovery = restarted.recover(Redelivers::Nothing).expect("recover");
+        assert_eq!(recovery.complete.len(), 5);
+        assert_eq!(restarted.bytes().load(Ordering::Relaxed), on_disk);
     }
 
     /// Each appended block reads back whole and in order, so a compressed
@@ -2700,10 +2916,12 @@ mod tests {
         std::fs::create_dir(&local).expect("a directory in its place");
         std::fs::write(local.join("pin"), b"").expect("pin the directory");
 
+        // The copy and its manifest, a block each.
+        let held = 2 * staging.block_bytes;
         upload.discard().await;
-        assert_eq!(staging.bytes().load(Ordering::Relaxed), 5);
+        assert_eq!(staging.bytes().load(Ordering::Relaxed), held);
         assert_eq!(staging.retry_removals().await, 1, "still a directory");
-        assert_eq!(staging.bytes().load(Ordering::Relaxed), 5);
+        assert_eq!(staging.bytes().load(Ordering::Relaxed), held);
 
         std::fs::remove_dir_all(&local).expect("clear the directory");
         std::fs::write(&local, b"held\n").expect("the copy back");
@@ -2749,7 +2967,7 @@ mod tests {
         leave_staged(&first, &[b"one\n"], b"two\n").await;
 
         let staging = Staging::open(dir.path().join("uploads"), u64::MAX).expect("staging");
-        let recovery = staging.recover(true).expect("recover");
+        let recovery = staging.recover(Redelivers::All).expect("recover");
         assert_eq!(recovery.replayed, 2);
         assert_eq!(recovery.complete, Vec::<RecoveredFile>::new());
         assert_eq!(recovery.incomplete, 0);
@@ -2757,14 +2975,108 @@ mod tests {
         assert_eq!(staging.bytes().load(Ordering::Relaxed), 0);
 
         // Nothing kept to upload, so a short volume refuses at once.
-        staging.room_for(100, 100).expect("exactly the room needed");
+        staging
+            .room_for(100, 100, false)
+            .expect("exactly the room needed");
         let short = staging
-            .room_for(100, 101)
+            .room_for(100, 101, false)
             .expect_err("one byte short of the room");
         assert!(
             short.to_string().contains("insufficient disk space"),
             "{short}"
         );
+        // Records waiting in the intake spool are cleared only by a running process.
+        staging
+            .room_for(100, 101, true)
+            .expect("a spool to archive never refuses the start");
+    }
+
+    /// An open file the intake spool held the records of is kept and counted
+    /// until the spool has replayed, then removed after a whole replay and
+    /// quarantined after any other. A complete one uploads whatever the source.
+    #[tokio::test]
+    async fn recovery_keeps_an_open_spooled_file_until_the_replay_is_settled() {
+        let holds_open_file = |dir: PathBuf| {
+            std::fs::read_dir(dir).is_ok_and(|mut entries| {
+                entries.any(|entry| {
+                    std::fs::read(entry.expect("entry").path()).is_ok_and(|body| body == b"half")
+                })
+            })
+        };
+        for (from, redelivers, whole, kept) in [
+            (Redelivers::Spooled, Redelivers::Spooled, true, 1),
+            (Redelivers::Spooled, Redelivers::Spooled, false, 1),
+            (Redelivers::All, Redelivers::Spooled, true, 0),
+            (Redelivers::Nothing, Redelivers::Spooled, true, 0),
+            (Redelivers::Nothing, Redelivers::All, true, 0),
+            (Redelivers::Spooled, Redelivers::Nothing, true, 0),
+            (Redelivers::Spooled, Redelivers::All, true, 0),
+        ] {
+            let case = format!("from: {from:?}, {redelivers:?}, whole: {whole}");
+            let dir = TempDir::new().expect("create temp dir");
+            let open = || Staging::open(dir.path().join("uploads"), u64::MAX).expect("staging");
+            leave_staged(&open().sourced(from), &[b"one\n"], b"half").await;
+
+            let staging = open();
+            let recovery = staging.recover(redelivers).expect("recover");
+            assert_eq!(
+                (recovery.kept, recovery.incomplete, recovery.replayed),
+                (kept, 1 - kept, 0),
+                "{case}"
+            );
+            assert_eq!(recovery.complete.len(), 1, "{case}");
+            let complete = recovery.complete[0].disk;
+            let bytes = staging.bytes();
+            let counted = staging.kept_bytes().unwrap_or(0);
+            assert_eq!(counted > 0, kept == 1, "{case}");
+            assert_eq!(bytes.load(Ordering::Relaxed), complete + counted, "{case}");
+            let in_place = holds_open_file(staging.dir().to_path_buf());
+            assert_eq!(in_place, kept == 1, "{case}");
+
+            let settled = staging.settle_kept(whole);
+            let removed = if whole { kept } else { 0 };
+            assert_eq!(
+                (settled.replayed, settled.incomplete),
+                (removed, kept - removed),
+                "{case}"
+            );
+            assert_eq!(bytes.load(Ordering::Relaxed), complete, "{case}");
+            let quarantined = holds_open_file(staging.dir().join(QUARANTINE_DIR));
+            assert_eq!(quarantined, removed == 0, "{case}");
+            assert_eq!(staging.kept_bytes(), None, "{case}");
+        }
+    }
+
+    /// A kept file taken off the total is settled without being taken off twice.
+    #[tokio::test]
+    async fn an_uncounted_kept_file_is_still_settled() {
+        let dir = TempDir::new().expect("create temp dir");
+        let open = || Staging::open(dir.path().join("uploads"), u64::MAX).expect("staging");
+        let (_store, backend) = in_memory(&open().sourced(Redelivers::Spooled));
+        backend.create("events/open.jsonl").await.expect("create");
+        let appended = backend.append("events/open.jsonl", b"half").await;
+        appended.expect("append");
+
+        let staging = open();
+        let recovery = staging.recover(Redelivers::Spooled).expect("recover");
+        assert_eq!(recovery.kept, 1);
+        staging.uncount_kept();
+        assert_eq!(staging.kept_bytes(), Some(0));
+        assert_eq!(staging.settle_kept(false).incomplete, 1);
+        assert_eq!(staging.bytes().load(Ordering::Relaxed), 0);
+    }
+
+    /// A manifest whose file is gone is removed at start, and no other is.
+    #[tokio::test]
+    async fn recovery_removes_a_manifest_with_no_file() {
+        let dir = TempDir::new().expect("create temp dir");
+        let staging = Staging::open(dir.path().join("uploads"), u64::MAX).expect("staging");
+        leave_staged(&staging, &[b"one\n"], b"half").await;
+        let orphan = staging.dir().join("gone.part.json");
+        std::fs::write(&orphan, b"{}").expect("write");
+        let recovery = staging.recover(Redelivers::Nothing).expect("recover");
+        assert_eq!(recovery.complete.len(), 1, "its own manifest was removed");
+        assert!(!orphan.exists());
     }
 
     /// With no source to deliver them again, a complete file is handed back
@@ -2776,17 +3088,17 @@ mod tests {
         leave_staged(&first, &[b"one\n", b"two\n"], b"half").await;
 
         let staging = Staging::open(dir.path().join("uploads"), u64::MAX).expect("staging");
-        let mut recovery = staging.recover(false).expect("recover");
+        let mut recovery = staging.recover(Redelivers::Nothing).expect("recover");
         assert_eq!(recovery.incomplete, 1, "{recovery:?}");
         assert_eq!(recovery.replayed, 0);
         assert_eq!(recovery.complete.len(), 1, "{recovery:?}");
         let file = recovery.complete.remove(0);
         assert_eq!(file.path, "events/complete.jsonl");
         assert_eq!(file.blocks, vec![4, 4]);
-        assert_eq!(staging.bytes().load(Ordering::Relaxed), 8);
+        assert_eq!(staging.bytes().load(Ordering::Relaxed), file.disk);
         // Only a running process uploads the kept file, so no shortage of room refuses the start.
         staging
-            .room_for(0, u64::MAX)
+            .room_for(0, u64::MAX, false)
             .expect("a backlog to upload never refuses the start");
         let quarantined: Vec<Vec<u8>> = std::fs::read_dir(staging.dir().join(QUARANTINE_DIR))
             .expect("quarantine dir")
@@ -2840,7 +3152,7 @@ mod tests {
         drop(close_unreached(&backend, "events/empty.jsonl").await);
 
         let staging = Staging::open(dir.path().join("uploads"), u64::MAX).expect("staging");
-        let recovery = staging.recover(false).expect("recover");
+        let recovery = staging.recover(Redelivers::Nothing).expect("recover");
 
         assert_eq!(recovery.complete, Vec::<RecoveredFile>::new());
         assert_eq!(recovery.corrupt + recovery.incomplete, 0, "{recovery:?}");
@@ -2870,12 +3182,15 @@ mod tests {
         );
     }
 
-    /// The quarantine cap is the one passed to `open`: a file that fits moves
-    /// in, and the next that would pass it is removed with its manifest.
+    /// The quarantine cap is the one passed to `open`, in disk taken: a file
+    /// that fits moves in, and the next that would pass it stays in staging with
+    /// its manifest.
     #[tokio::test]
     async fn quarantine_holds_up_to_the_cap_it_was_opened_with() {
         let dir = TempDir::new().expect("create temp dir");
-        let staging = Staging::open(dir.path().join("uploads"), 10).expect("staging");
+        // Room for one 8-byte file and its manifest, a block each.
+        let cap = 3 * volume::block_bytes(dir.path());
+        let staging = Staging::open(dir.path().join("uploads"), cap).expect("staging");
         let files: Vec<PathBuf> = ["a", "b"]
             .iter()
             .map(|name| {
@@ -2887,25 +3202,70 @@ mod tests {
             .collect();
 
         assert_eq!(staging.quarantine(&files[0]), Quarantined::Moved);
-        assert_eq!(staging.quarantine(&files[1]), Quarantined::Full);
-        assert!(!files[1].exists(), "the file past the cap is removed");
+        let left = Quarantined::Left { misnamed: false };
+        assert_eq!(staging.quarantine(&files[1]), left);
+        assert!(files[1].exists(), "the file past the cap stays");
         assert!(
-            !with_suffix(&files[1], MANIFEST_SUFFIX).exists(),
-            "and so is its manifest"
+            with_suffix(&files[1], MANIFEST_SUFFIX).exists(),
+            "and so does its manifest"
         );
+    }
+
+    /// An open file a full quarantine cannot take after a damaged replay stays
+    /// in staging and off its total. A later whole replay does not settle it,
+    /// and it moves once the quarantine has room.
+    #[tokio::test]
+    async fn an_open_file_a_full_quarantine_cannot_take_outlives_later_replays() {
+        let dir = TempDir::new().expect("create temp dir");
+        let open = |cap| Staging::open(dir.path().join("uploads"), cap).expect("staging");
+        let (_store, backend) = in_memory(&open(0).sourced(Redelivers::Spooled));
+        backend.create("events/open.jsonl").await.expect("create");
+        let appended = backend.append("events/open.jsonl", b"half").await;
+        appended.expect("append");
+
+        for (start, whole) in [("damaged", false), ("whole", true), ("whole again", true)] {
+            let staging = open(0);
+            let recovery = staging.recover(Redelivers::Spooled).expect("recover");
+            assert_eq!(recovery.kept, u64::from(start == "damaged"), "{start}");
+            let settled = staging.settle_kept(whole);
+            assert_eq!(
+                (settled.replayed, settled.incomplete, settled.misnamed),
+                (0, 0, 0),
+                "{start}"
+            );
+            assert_eq!(staging.bytes().load(Ordering::Relaxed), 0, "{start}");
+            let bodies: Vec<Vec<u8>> = std::fs::read_dir(staging.dir())
+                .expect("dir")
+                .map(|entry| entry.expect("entry").path())
+                .filter(|path| path.is_file())
+                .map(|path| std::fs::read(path).expect("read"))
+                .collect();
+            assert_eq!(bodies, vec![b"half".to_vec()], "{start}");
+        }
+
+        let staging = open(u64::MAX);
+        let recovery = staging.recover(Redelivers::Spooled).expect("recover");
+        assert_eq!((recovery.kept, recovery.incomplete), (0, 1));
+        let quarantined = std::fs::read_dir(staging.dir().join(QUARANTINE_DIR));
+        assert_eq!(quarantined.expect("quarantine dir").count(), 1);
     }
 
     /// A manifest that cannot be read, or that disagrees with its file, says
     /// nothing reliable about where the file belongs, so it is quarantined.
     #[tokio::test]
     async fn a_file_with_an_unreadable_manifest_is_quarantined() {
-        let cases: [(&str, &[u8]); 3] = [
-            ("not json", b"{not json"),
-            ("blocks short of the file", br#"{"path":"p","blocks":[3]}"#),
+        // `None` keeps the manifest and empties the file it describes.
+        let cases: [(&str, Option<&[u8]>); 4] = [
+            ("not json", Some(b"{not json")),
+            (
+                "blocks short of the file",
+                Some(br#"{"path":"p","blocks":[3]}"#),
+            ),
             (
                 "blocks that wrap to the file's 4 bytes",
-                br#"{"path":"p","blocks":[18446744073709551615,5]}"#,
+                Some(br#"{"path":"p","blocks":[18446744073709551615,5]}"#),
             ),
+            ("a file cut to nothing", None),
         ];
         for (case, body) in cases {
             let dir = TempDir::new().expect("create temp dir");
@@ -2916,10 +3276,16 @@ mod tests {
                 .map(|entry| entry.expect("entry").path())
                 .find(|path| path.to_string_lossy().ends_with(MANIFEST_SUFFIX))
                 .expect("a manifest");
-            std::fs::write(&manifest, body).expect("corrupt the manifest");
+            if let Some(body) = body {
+                std::fs::write(&manifest, body).expect("corrupt the manifest");
+            } else {
+                let name = manifest.to_string_lossy();
+                let local = name.strip_suffix(MANIFEST_SUFFIX).expect("a suffix");
+                std::fs::write(local, b"").expect("empty the staged file");
+            }
 
             let staging = Staging::open(dir.path().join("uploads"), u64::MAX).expect("staging");
-            let recovery = staging.recover(false).expect("recover");
+            let recovery = staging.recover(Redelivers::Nothing).expect("recover");
             assert_eq!(recovery.corrupt, 1, "{case}: {recovery:?}");
             assert_eq!(recovery.complete, Vec::<RecoveredFile>::new(), "{case}");
             assert_eq!(
@@ -3032,17 +3398,8 @@ mod tests {
     async fn a_failed_completion_aborts_the_multipart_upload() {
         let (_dir, staging) = staging();
         let aborts = Arc::new(AtomicU64::new(0));
-        let store = Arc::new(FailingCompletion {
-            inner: object_store::memory::InMemory::new(),
-            aborts: Arc::clone(&aborts),
-        });
-        let backend = ObjectStoreBackend::with_store(
-            store as Arc<dyn ObjectStore>,
-            "archive".to_string(),
-            "failing",
-            5 * 1024 * 1024,
-            &staging,
-        );
+        // Parts of 3 bytes, so the 4-byte file takes two.
+        let backend = failing_completion(3, &aborts, &staging);
         backend.create("events/a.jsonl").await.expect("create");
         backend
             .append("events/a.jsonl", b"one\n")
@@ -3057,18 +3414,78 @@ mod tests {
         assert_eq!(aborts.load(Ordering::Relaxed), 1, "the upload is aborted");
         assert_eq!(
             staging.bytes().load(Ordering::Relaxed),
-            4,
+            2 * staging.block_bytes,
             "the staged copy is kept for the next attempt"
         );
     }
 
-    /// A staged copy that is gone or shorter than written cannot be uploaded
-    /// by any retry, and a short one never reaches the store as if whole.
+    /// A backend whose store fails every multipart completion and takes a
+    /// single put.
+    fn failing_completion(
+        chunk_size: usize,
+        aborts: &Arc<AtomicU64>,
+        staging: &Staging,
+    ) -> ObjectStoreBackend {
+        ObjectStoreBackend::with_store(
+            Arc::new(FailingCompletion {
+                inner: object_store::memory::InMemory::new(),
+                aborts: Arc::clone(aborts),
+            }),
+            "archive".to_string(),
+            "failing",
+            chunk_size,
+            staging,
+        )
+    }
+
+    /// A file of up to one part goes in one request, with no multipart upload.
+    #[tokio::test]
+    async fn a_file_that_fits_one_part_is_put_in_one_request() {
+        for (size, whole) in [(1, true), (4, true), (5, false)] {
+            let (_dir, staging) = staging();
+            let aborts = Arc::new(AtomicU64::new(0));
+            let backend = failing_completion(4, &aborts, &staging);
+            backend.create("events/a.jsonl").await.expect("create");
+            let bytes = &b"12345"[..size];
+            backend
+                .append("events/a.jsonl", bytes)
+                .await
+                .expect("append");
+            let Closed::Pending(upload) = backend.close("events/a.jsonl").await.expect("close")
+            else {
+                unreachable!("an object-store file is staged");
+            };
+
+            assert_eq!(upload.attempt().await.is_ok(), whole, "{size} bytes");
+            assert_eq!(aborts.load(Ordering::Relaxed), u64::from(!whole));
+            assert_eq!(
+                backend.exists("events/a.jsonl").await.expect("head"),
+                whole,
+                "{size} bytes"
+            );
+        }
+    }
+
+    /// A staged copy that is gone, or not the length written, cannot be uploaded
+    /// by any retry, and never reaches the store as if whole.
     #[tokio::test]
     async fn a_missing_or_short_staged_copy_is_unreadable_for_good() {
         let (_dir, staging) = staging();
-        let (store, backend) = in_memory(&staging);
-        for (name, damage) in [("gone", 0usize), ("short", 3)] {
+        let store = Arc::new(object_store::memory::InMemory::new());
+        // An 11-byte file, in one request and in parts.
+        for (name, damage, chunk_size) in [
+            ("gone", None, 64),
+            ("short", Some(&b"012"[..]), 64),
+            ("long", Some(&b"0123456789\n+"[..]), 64),
+            ("short-in-parts", Some(&b"012"[..]), 4),
+        ] {
+            let backend = ObjectStoreBackend::with_store(
+                Arc::clone(&store) as Arc<dyn ObjectStore>,
+                "archive".to_string(),
+                "memory",
+                chunk_size,
+                &staging,
+            );
             let path = format!("events/{name}.jsonl");
             backend.create(&path).await.expect("create");
             backend
@@ -3083,10 +3500,10 @@ mod tests {
                 .map(|entry| entry.expect("entry").path())
                 .find(|path| path.extension().is_some_and(|ext| ext == STAGED_EXTENSION))
                 .expect("the staged copy");
-            if damage == 0 {
-                std::fs::remove_file(&local).expect("remove the copy");
+            if let Some(bytes) = damage {
+                std::fs::write(&local, bytes).expect("damage the copy");
             } else {
-                std::fs::write(&local, &b"0123456789\n"[..damage]).expect("shorten the copy");
+                std::fs::remove_file(&local).expect("remove the copy");
             }
 
             let err = upload.attempt().await.expect_err("unreadable");
@@ -3300,31 +3717,6 @@ mod tests {
         assert!(result.is_err(), "minio:// without config should fail");
     }
 
-    /// `ArchiveConfig::backend_name()` accepts `gcs://` as a GCS destination and
-    /// labels every sink metric `backend="gcs"`, so `create_backend` has to
-    /// agree. Matching only `gs://` sends `gcs://bucket/prefix` to the catch-all
-    /// and archives into a local directory of that name -- data bound for a
-    /// cloud bucket on ephemeral pod disk, with the metrics claiming GCS.
-    #[test]
-    fn test_create_backend_agrees_with_backend_name_on_gcs_alias() {
-        let config = ArchiveConfig {
-            destination: "gcs://some-bucket/prefix".to_string(),
-            ..Default::default()
-        };
-        assert_eq!(config.backend_name(), "gcs", "backend_name claims gcs");
-
-        let (_dir, staging) = staging();
-        match create_backend(&config, &staging) {
-            // No GCS credentials here, so a client build error is acceptable.
-            Err(_) => {}
-            Ok(backend) => assert_eq!(
-                backend.name(),
-                "gcs",
-                "gcs:// must not be silently downgraded to a local directory"
-            ),
-        }
-    }
-
     /// An SDK told by the environment to skip certificate checks is refused in
     /// production and only warned about elsewhere.
     #[test]
@@ -3363,13 +3755,9 @@ mod tests {
         }
     }
 
-    /// `use_emulator` plus an `endpoint` used to archive somewhere else entirely.
-    ///
-    /// `object_store`'s emulator branch reads `AZURITE_BLOB_STORAGE_URL` and never
-    /// looks at `with_endpoint`, so the endpoint was dropped in silence and the
-    /// client addressed `http://127.0.0.1:10000` -- or, failing that,
-    /// `devstoreaccount1.blob.core.windows.net`, which really resolves. Rather
-    /// than guess which the operator meant, say so.
+    /// `use_emulator` with an `endpoint` needs a credential, because
+    /// `object_store`'s emulator branch reads `AZURITE_BLOB_STORAGE_URL` and
+    /// ignores the endpoint.
     #[test]
     fn test_azure_emulator_with_endpoint_needs_a_credential() {
         let config = AzureConfig {

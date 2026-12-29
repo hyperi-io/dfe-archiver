@@ -6,6 +6,7 @@
 // License:      BUSL-1.1
 // Copyright:    (c) 2026 HYPERI PTY LIMITED
 
+use dfe_archiver_io::SpoolStats;
 use scalo::metrics::groups::{AppMetrics, BufferMetrics, ConsumerMetrics, SinkMetrics};
 use scalo::metrics::{
     self, FlushTrigger, MetricsManager, ServiceMetrics, TransportKind, counter, gauge, histogram,
@@ -17,8 +18,6 @@ use std::time::Instant;
 /// Why records were dropped: the `reason` label of `messages_dropped_total`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DropReason {
-    /// The store or the writer refused them for good, with no DLQ to take them.
-    Refused,
     /// No DLQ backend can hold their dead letter.
     DlqTooLarge,
     /// Nested past the parse depth, with no DLQ to take them.
@@ -29,18 +28,12 @@ pub enum DropReason {
 
 impl DropReason {
     /// Every reason, each pre-registered at zero so a dashboard sees the set.
-    pub const ALL: [Self; 4] = [
-        Self::Refused,
-        Self::DlqTooLarge,
-        Self::TooDeep,
-        Self::Unreplayable,
-    ];
+    pub const ALL: [Self; 3] = [Self::DlqTooLarge, Self::TooDeep, Self::Unreplayable];
 
     /// The label value.
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
-            Self::Refused => "refused",
             Self::DlqTooLarge => "dlq_too_large",
             Self::TooDeep => "too_deep",
             Self::Unreplayable => "unreplayable",
@@ -90,20 +83,17 @@ pub enum RemovalReason {
     /// The source delivers its records again, because their offsets were never
     /// committed.
     Replayed,
-    /// The quarantine directory was at its size cap.
-    QuarantineFull,
 }
 
 impl RemovalReason {
     /// Every reason, each pre-registered at zero.
-    pub const ALL: [Self; 2] = [Self::Replayed, Self::QuarantineFull];
+    pub const ALL: [Self; 1] = [Self::Replayed];
 
     /// The label value.
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Replayed => "replayed",
-            Self::QuarantineFull => "quarantine_full",
         }
     }
 }
@@ -165,6 +155,7 @@ impl ArchiverMetrics {
             "Total messages received from Kafka",
         );
         Self::register_delivery(manager);
+        Self::register_intake_spool(manager);
         let _ = manager.counter("messages_dlq_total", "Total messages sent to DLQ");
         let _ = manager.counter("files_created_total", "Total archive files created");
         let _ = manager.counter("files_closed_total", "Total archive files closed (rolled)");
@@ -230,6 +221,10 @@ impl ArchiverMetrics {
             "custom",
         );
         let _ = manager.counter(
+            "routing_topic_fallback_total",
+            "Records whose topic is too long to name a folder, archived under a path without it",
+        );
+        let _ = manager.counter(
             "writer_evictions_total",
             "Archive writers evicted from the max_writers LRU and closed",
         );
@@ -253,6 +248,51 @@ impl ArchiverMetrics {
         }
     }
 
+    /// Register what the direct transport's intake spool holds and has done.
+    fn register_intake_spool(manager: &MetricsManager) {
+        for (name, description) in [
+            ("intake_spool_bytes", "Bytes the intake spool holds on disk"),
+            (
+                "intake_spool_backlog_bytes",
+                "The part of intake_spool_bytes a previous process left and this one has not yet replayed",
+            ),
+            (
+                "intake_spool_records",
+                "Records the intake spool holds until their archive files complete, those not yet replayed left out",
+            ),
+            (
+                "intake_spool_oldest_seconds",
+                "Age of the oldest block in the intake spool with a record not archived, the backlog's included",
+            ),
+            (
+                "intake_spool_set_aside",
+                "Damaged parts of the intake spool set aside and still on its volume, which can hold answered records. A damaged entry length sets aside the rest of its segment, up to about 4 MiB",
+            ),
+            (
+                "intake_spool_cut_tails",
+                "Last blocks that were not whole at a start, kept on the spool's volume. A write a kill or a power loss cut short looks like this, and so does disk damage to an answered last block",
+            ),
+        ] {
+            let _ = manager.gauge(name, description);
+        }
+        for (name, description) in [
+            (
+                "intake_spool_replayed_total",
+                "Records a previous process left in the intake spool, archived by this one",
+            ),
+            (
+                "intake_spool_refused_total",
+                "Pushed records refused because the intake spool could not keep them, for the sender to retry",
+            ),
+            (
+                "intake_spool_missing_total",
+                "Records known missing from the intake spool, from a gap between two replayed blocks, so a lower bound",
+            ),
+        ] {
+            let _ = manager.counter(name, description);
+        }
+    }
+
     /// Register how records end: written, confirmed or dropped, and the uploads
     /// still between written and confirmed.
     fn register_delivery(manager: &MetricsManager) {
@@ -266,7 +306,7 @@ impl ArchiverMetrics {
         );
         let _ = manager.counter_with_labels(
             "messages_dropped_total",
-            "Records dropped for good, by reason: refused by the store or the writer, too large for every DLQ backend, nested too deep, or written nowhere on a source that cannot deliver them again",
+            "Records dropped for good, by reason: too large for every DLQ backend, nested too deep, or written nowhere on a source that cannot deliver them again",
             &["reason"],
             "custom",
         );
@@ -279,7 +319,7 @@ impl ArchiverMetrics {
         );
         let _ = manager.gauge(
             "staged_bytes",
-            "Bytes of archive files staged locally and not yet uploaded",
+            "Disk taken by archive files staged locally and not yet uploaded, and their manifests",
         );
         let _ = manager.counter(
             "staged_files_recovered_total",
@@ -294,6 +334,10 @@ impl ArchiverMetrics {
         for reason in QuarantineReason::ALL {
             counter!("staged_files_quarantined_total", "reason" => reason.as_str()).increment(0);
         }
+        let _ = manager.counter(
+            "staged_files_quarantine_full_total",
+            "Staged files the quarantine directory could not take, left in staging and tried again at each start",
+        );
         let _ = manager.counter_with_labels(
             "staged_files_removed_total",
             "Staged files a previous process left, removed at startup, by reason",
@@ -393,6 +437,19 @@ impl ArchiverMetrics {
     /// Publish the bytes of staged files not yet uploaded.
     pub fn set_staged_bytes(&self, staged_bytes: u64) {
         gauge!("staged_bytes").set(staged_bytes as f64);
+    }
+
+    /// Publish what the intake spool holds and has done.
+    pub fn set_intake_spool(&self, spool: SpoolStats) {
+        gauge!("intake_spool_bytes").set(spool.bytes as f64);
+        gauge!("intake_spool_backlog_bytes").set(spool.backlog_bytes as f64);
+        gauge!("intake_spool_records").set(spool.records as f64);
+        gauge!("intake_spool_oldest_seconds").set(spool.oldest_secs as f64);
+        gauge!("intake_spool_set_aside").set(spool.set_aside as f64);
+        gauge!("intake_spool_cut_tails").set(spool.cut_tails as f64);
+        counter!("intake_spool_replayed_total").absolute(spool.replayed);
+        counter!("intake_spool_refused_total").absolute(spool.refused);
+        counter!("intake_spool_missing_total").absolute(spool.missing);
     }
 
     // -- Layer 3: Archiver-specific -----------------------------------
@@ -542,6 +599,11 @@ impl ArchiverMetrics {
     /// field name no source sets, not a tenant named after `default_segment`.
     pub fn record_routing_fallback(&self, field: &str) {
         counter!("routing_fallback_total", "field" => field.to_string()).increment(1);
+    }
+
+    /// Record a record whose topic was too long to name a folder.
+    pub fn record_topic_fallback(&self) {
+        counter!("routing_topic_fallback_total").increment(1);
     }
 
     /// Record hot buffer eviction
@@ -793,6 +855,8 @@ mod tests {
 
         let mut emitted = emitted_names(include_str!("metrics.rs"));
         emitted.extend(emitted_names(include_str!("archiver.rs")));
+        // The io crate records it, under a constant.
+        emitted.insert("staged_files_quarantine_full_total");
         assert!(emitted.len() > 30, "the scan found {emitted:?}");
         let missing: Vec<&str> = emitted
             .into_iter()
@@ -860,6 +924,7 @@ mod tests {
         m.record_commit_error();
         m.record_routing_error();
         m.record_routing_fallback("_org_id");
+        m.record_topic_fallback();
         m.record_eviction();
         m.set_unique_destinations(5);
         m.set_last_batch_timestamp();
@@ -879,14 +944,49 @@ mod tests {
         m.set_memory_usage(0, 0);
     }
 
-    /// Verify EPS calculation doesn't panic and produces non-negative values
+    /// The gauge reads the records received since it was last set over the time
+    /// since then, and a call inside a second changes neither.
     #[test]
     fn test_eps_calculation() {
-        let m = ArchiverMetrics::default();
+        let manager =
+            MetricsManager::with_config(scalo::metrics::MetricsConfig::offline("archiver"));
+        let m = ArchiverMetrics::register(&manager, "abc");
+        let rate = || -> f64 {
+            let page = manager.render();
+            page.lines()
+                .find_map(|line| line.strip_prefix("archiver_events_per_second "))
+                .unwrap_or_else(|| panic!("no rate on the page:\n{page}"))
+                .parse()
+                .expect("a number")
+        };
+        let ten_seconds_ago = || {
+            let from = std::time::Instant::now()
+                .checked_sub(std::time::Duration::from_secs(10))
+                .expect("the host has been up for ten seconds");
+            *m.eps_last_update.lock() = from;
+            from
+        };
+
+        // A last update still to come is no time ago, however slow the host.
+        *m.eps_last_update.lock() =
+            std::time::Instant::now() + std::time::Duration::from_secs(3600);
         m.record_received(1000);
         m.update_eps();
-        // Counter should be reset after update
+        assert!(rate().abs() < f64::EPSILON, "set within a second");
+
         m.record_received(500);
+        let from = ten_seconds_ago();
         m.update_eps();
+        // The rate is over at least ten seconds, and at most the time since `from`.
+        let slowest = 1500.0 / from.elapsed().as_secs_f64();
+        let busy = rate();
+        assert!(
+            (slowest..=150.0).contains(&busy),
+            "1500 over ten seconds: {busy}"
+        );
+
+        ten_seconds_ago();
+        m.update_eps();
+        assert!(rate().abs() < f64::EPSILON, "nothing received since");
     }
 }
