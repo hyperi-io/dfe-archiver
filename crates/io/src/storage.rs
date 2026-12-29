@@ -26,6 +26,7 @@ use object_store::{
     ClientConfigKey, ClientOptions, MultipartUpload, ObjectStore, ObjectStoreExt, PutPayload,
 };
 use scalo::config::sensitive::SensitiveString;
+use scalo::http_client::{InsecureEndpoint, require_secure_url};
 use scalo::metrics::counter;
 use scalo::tls::{ClientTls, ClientTlsConfig, TlsError, TlsException};
 use std::collections::HashMap;
@@ -1212,23 +1213,24 @@ impl StoreTransport {
     }
 
     /// `archive.tls` for `backend`, taking `public_cloud` as its exception when
-    /// the section names none and its profile takes one.
+    /// the section names none and runs the default profile.
     fn client_tls(
         &self,
         backend: &str,
         public_cloud: Option<TlsException>,
     ) -> std::result::Result<ClientTls, TlsError> {
         let mut tls = self.tls.client_tls()?;
+        // Only the default profile needs it: `cnsa2-strict` takes none and `public-web` has it all.
         if let Some(exception) = public_cloud
             && tls.exception.is_none()
-            && tls.profile.takes_exceptions()
+            && tls.profile == scalo::tls::CryptoProfile::DEFAULT
         {
             tls = tls.with_exception(exception);
         }
         Ok(tls.with_connection(backend))
     }
 
-    /// Refuse a plain `http://` `endpoint` off loopback at `setting` when
+    /// Refuse an `endpoint` that is not https off loopback at `setting` when
     /// `is_production`, unless `allow_insecure_transport` opts in. `None` is
     /// an endpoint whose host is not known here, held to the same rule.
     fn check_endpoint(
@@ -1241,11 +1243,14 @@ impl StoreTransport {
         if !is_production || self.allow_insecure_transport {
             return Ok(());
         }
-        if endpoint.is_some_and(|endpoint| !plaintext_off_loopback(endpoint)) {
+        // A string that is no URL passes, as object_store refuses it.
+        if endpoint.is_some_and(|endpoint| {
+            require_secure_url(endpoint, false) != Err(InsecureEndpoint::Plaintext)
+        }) {
             return Ok(());
         }
         Err(Error::Config(format!(
-            "{backend}: {setting} is plain HTTP off loopback, which sends the archive and the \
+            "{backend}: {setting} is not https off loopback, which sends the archive and the \
              store credential unencrypted and is not permitted in production -- use https, or \
              set archive.allow_insecure_transport to opt in"
         )))
@@ -1303,24 +1308,6 @@ fn host_under(endpoint: &str, domain: &str) -> bool {
                     .strip_suffix(domain)
                     .is_some_and(|name| name.ends_with('.'))
         })
-}
-
-/// Whether `endpoint` is a plain `http://` URL whose host is not loopback.
-fn plaintext_off_loopback(endpoint: &str) -> bool {
-    let Ok(url) = reqwest::Url::parse(endpoint) else {
-        // object_store refuses an endpoint it cannot parse.
-        return false;
-    };
-    if url.scheme() != "http" {
-        return false;
-    }
-    let host = url.host_str().unwrap_or_default();
-    let host = host.trim_start_matches('[').trim_end_matches(']');
-    let loopback = host.eq_ignore_ascii_case("localhost")
-        || host
-            .parse::<std::net::IpAddr>()
-            .is_ok_and(|ip| ip.is_loopback());
-    !loopback
 }
 
 /// An `object_store` connector that builds each store client on scalo's
@@ -4229,11 +4216,13 @@ mod tests {
                 Some("operator-ca"),
             ),
             ("cnsa2-strict", None, Some(gcs_public_cloud()), None),
+            ("public-web", None, Some(gcs_public_cloud()), None),
         ];
         for (profile, configured, public_cloud, want) in cases {
             let tls = transport(profile, configured)
                 .client_tls("gcs", public_cloud)
                 .unwrap();
+            scalo::tls::build_client_tls(&tls).expect(profile);
             assert_eq!(
                 tls.exception.as_ref().map(TlsException::name),
                 want,
@@ -4273,6 +4262,14 @@ mod tests {
         }
         assert!(refused(false, None, true));
         assert!(!refused(false, None, false));
+        assert!(!refused(
+            false,
+            Some("http://[::ffff:127.0.0.1]:9000"),
+            true
+        ));
+        // A host and port with no scheme reads as a URL of another scheme.
+        assert!(refused(false, Some("minio.internal:9000"), true));
+        assert!(!refused(false, Some("minio.internal"), true));
     }
 
     /// The refusal reaches the backend: a `minio://` store on plain HTTP off loopback

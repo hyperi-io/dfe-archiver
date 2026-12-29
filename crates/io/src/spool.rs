@@ -82,7 +82,6 @@ const UNREADABLE_DIR: &str = "corrupt-blocks";
 
 /// The extension of a block kept there, and of one still being written.
 const KEPT_EXTENSION: &str = "block";
-const PARTIAL_EXTENSION: &str = "partial";
 
 /// The first sequence number of a block archived from the front. No block on
 /// disk carries one, so the next start sees no gap where they were taken.
@@ -607,16 +606,25 @@ fn keep_block(dir: &Path, block: &[u8]) -> std::io::Result<PathBuf> {
         hasher.finish(),
         block.len()
     ));
-    let partial = file.with_extension(PARTIAL_EXTENSION);
     std::fs::create_dir_all(dir)?;
-    let kept = write_synced(&partial, block)
-        .and_then(|()| std::fs::rename(&partial, &file))
-        .and_then(|()| std::fs::File::open(dir)?.sync_all());
-    if kept.is_err() {
-        // The error that matters is the one above, and a retry writes over what is left.
-        let _ = std::fs::remove_file(&partial);
+    scalo::io::write_durable(&file, block)?;
+    Ok(file)
+}
+
+/// Remove the unfinished copies under `dir`, whose blocks are still queued
+/// because a block is popped only once its file is whole.
+fn remove_unfinished(dir: &Path) {
+    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let file = entry.path();
+        // `partial` is the name earlier releases wrote under, `tmp` is `write_durable`'s.
+        if file
+            .extension()
+            .is_some_and(|ext| ext == "partial" || ext == "tmp")
+            && let Err(e) = std::fs::remove_file(&file)
+        {
+            warn!(file = %file.display(), error = %e, "Could not remove an unfinished spool block copy");
+        }
     }
-    kept.map(|()| file)
 }
 
 /// Write `bytes` to `file`, on disk when this returns.
@@ -884,6 +892,7 @@ impl BlockSpool {
         let front = this.spool.peek().await;
         this.replaying = !matches!(front, Ok(None));
         this.note_backlog(front.ok().flatten().as_deref().and_then(Stamp::read));
+        remove_unfinished(&this.settings.path.join(UNREADABLE_DIR));
         this.count_set_aside();
         this.publish_bytes();
         let short = !this.has_room(0);
@@ -1918,9 +1927,18 @@ mod tests {
         .write(&mut short);
         spool.spool.push(&short).await.expect("push");
         append_each(&mut spool, &["good"]).await;
+        let kept_dir = spool.settings.path.join(UNREADABLE_DIR);
         drop(spool);
+        // What a process killed part way through keeping a block leaves.
+        std::fs::create_dir_all(&kept_dir).expect("create");
+        let unfinished =
+            ["0123-5.partial", ".0123-5.block.1.0.tmp"].map(|name| kept_dir.join(name));
+        for file in &unfinished {
+            std::fs::write(file, b"par").expect("write");
+        }
 
         let mut spool = open(dir.path()).await;
+        assert!(unfinished.iter().all(|file| !file.exists()), "left behind");
         assert_eq!(payloads(&replay_all(&mut spool).await), ["good"]);
         assert_eq!(spool.shared().stats().set_aside, 2);
         let mut kept: Vec<Vec<u8>> = SetAside::under(&spool.settings.path)

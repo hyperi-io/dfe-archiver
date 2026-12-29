@@ -24,7 +24,7 @@ workspace = true
 [dependencies]
 dfe-archiver-core = { workspace = true }
 # kafka and grpc are the only transports `validate_config` accepts.
-scalo = { workspace = true, features = ["transport-kafka", "transport-grpc", "metrics", "governor", "memory", "spool", "tls"] }
+scalo = { workspace = true, features = ["transport-kafka", "transport-grpc", "metrics", "governor", "memory", "spool", "tls", "http"] }
 
 object_store = { workspace = true }
 # The store client object_store would build, on scalo's TLS config. Default

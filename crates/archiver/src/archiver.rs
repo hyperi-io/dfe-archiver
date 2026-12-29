@@ -2137,6 +2137,11 @@ impl Archiver {
             .set_component("buffer_depth", self.intake_depth());
         self.scaling
             .set_component("memory", self.memory_guard.pressure_ratio());
+        // The memory gate reads these, not the component above.
+        self.scaling.set_memory(
+            self.memory_guard.current_bytes(),
+            self.memory_guard.limit_bytes(),
+        );
         self.metrics
             .set_scaling_memory_pressure(self.memory_guard.pressure_ratio());
         self.metrics
@@ -4306,6 +4311,23 @@ mod tests {
                 .any(|line| line == "archiver_archive_errors_total 1"),
             "the failed close was not counted:\n{rendered}"
         );
+    }
+
+    #[tokio::test]
+    async fn a_guard_near_its_limit_serves_full_scaling_pressure() {
+        let manager = scalo::metrics::MetricsManager::with_config(
+            scalo::metrics::MetricsConfig::offline("archiver"),
+        );
+        let metrics = Arc::new(ArchiverMetrics::register(&manager, "test"));
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let archiver = unconnected(dir.path(), TRANSPORT_KAFKA, 64, &metrics).await;
+        let guard = &archiver.memory_guard;
+
+        guard.add_bytes(guard.limit_bytes() / 10 * 9);
+        archiver.refresh_gauges();
+
+        let served = archiver.scaling.calculate();
+        assert!((served - 100.0).abs() < f64::EPSILON, "served {served}");
     }
 
     /// The `buffer_depth` term is the largest of held records, staged bytes and

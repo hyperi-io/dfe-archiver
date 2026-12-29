@@ -36,6 +36,7 @@
 #   - Starts the passed-in archiver binary in background
 #   - Waits for archiver readiness probe
 #   - Runs pgo-driver to produce messages for the configured duration
+#   - Fails unless the archiver archived every record the driver sent
 #   - Cleans up (traps EXIT): kills archiver, removes container, removes
 #     the temp archive directory
 
