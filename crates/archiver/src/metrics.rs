@@ -6,9 +6,10 @@
 // License:      BUSL-1.1
 // Copyright:    (c) 2026 HYPERI PTY LIMITED
 
-use metrics::{counter, gauge, histogram};
 use scalo::metrics::groups::{AppMetrics, BufferMetrics, ConsumerMetrics, SinkMetrics};
-use scalo::metrics::{FlushTrigger, MetricsManager, ServiceMetrics, TransportKind};
+use scalo::metrics::{
+    self, FlushTrigger, MetricsManager, ServiceMetrics, TransportKind, counter, gauge, histogram,
+};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Instant;
@@ -815,7 +816,7 @@ mod tests {
             ("archiver_routing_fallback_total", vec!["field"]),
             (
                 "archiver_pipeline_delivery_guarantee",
-                vec!["guarantee", "reason", "listener"],
+                vec!["guarantee", "reason", "listener", "source"],
             ),
         ] {
             let Some(descriptor) = manifest.metrics.iter().find(|m| m.name == name) else {

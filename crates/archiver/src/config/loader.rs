@@ -236,6 +236,14 @@ pub fn validate_config(config: &Config) -> Result<()> {
 
     require_dlq_topic_names(config)?;
 
+    // The direct transport has no DLQ, so its settings reach nothing there.
+    if !config.is_direct() {
+        config
+            .dlq
+            .validate()
+            .map_err(|e| Error::Config(format!("dlq: {e}")))?;
+    }
+
     Ok(())
 }
 
@@ -462,7 +470,7 @@ mod tests {
                 Some("dfe_archiver_dlq"),
                 "{dlq:?}"
             );
-            assert_eq!(dlq_config.max_payload_bytes, None, "{dlq:?}");
+            assert_eq!(dlq_config.max_payload_bytes, Some(1 << 30), "{dlq:?}");
         }
     }
 
@@ -494,6 +502,39 @@ mod tests {
                     assert!(!valid, "{case}: {e}");
                     assert!(e.to_string().contains("dlq.kafka.routing"), "{case}: {e}");
                 }
+            }
+        }
+    }
+
+    /// The direct transport turns the DLQ off, so its settings are checked on Kafka alone.
+    #[test]
+    fn a_dlq_with_nowhere_to_write_is_refused() {
+        use scalo::dlq::DlqMode as M;
+        // (transport, mode, file backend, kafka backend, dlq enabled, accepted)
+        let cases = [
+            ("kafka", M::Cascade, true, true, true, true),
+            ("kafka", M::KafkaOnly, false, true, true, true),
+            ("kafka", M::KafkaOnly, true, false, true, false),
+            ("kafka", M::FileOnly, false, true, true, false),
+            ("kafka", M::Cascade, false, false, true, false),
+            ("kafka", M::Cascade, false, false, false, true),
+            ("grpc", M::KafkaOnly, true, false, true, true),
+        ];
+        for (transport, mode, file, kafka, enabled, accepted) in cases {
+            let mut config = Config {
+                transport: transport.to_string(),
+                ..Default::default()
+            };
+            config.kafka.brokers = vec!["localhost:9092".to_string()];
+            config.dlq.mode = mode;
+            config.dlq.file.enabled = file;
+            config.dlq.kafka.enabled = kafka;
+            config.dlq.enabled = enabled;
+            let got = validate_config(&config).map_err(|e| e.to_string());
+            let case = format!("{transport} {mode:?} file={file} kafka={kafka} enabled={enabled}");
+            assert_eq!(got.is_ok(), accepted, "{case}: {got:?}");
+            if let Err(e) = got {
+                assert!(e.contains("dlq: "), "{case}: {e}");
             }
         }
     }

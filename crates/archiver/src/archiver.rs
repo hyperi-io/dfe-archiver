@@ -3569,6 +3569,8 @@ mod tests {
         };
         kafka.sizing.producer.message_max_bytes = Some(4096);
         let config = DlqConfig {
+            // Unset, a payload over the ceiling is cut to fit it.
+            max_payload_bytes: Some(usize::MAX),
             mode: DlqMode::KafkaOnly,
             file: FileDlqConfig {
                 enabled: false,

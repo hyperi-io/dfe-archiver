@@ -210,6 +210,35 @@ fn config_check_in(dir: &std::path::Path, home: &std::path::Path, args: &[&str])
     printed
 }
 
+/// The DLQ settings the deployment writes load, gRPC-only and on the bus.
+#[test]
+fn the_deployed_dlq_settings_load() {
+    let work = tempfile::TempDir::new().expect("tempdir");
+    let grpc_only: &[(&str, &str)] = &[
+        ("DFE_ARCHIVER_TRANSPORT", "grpc"),
+        ("DFE_ARCHIVER_GRPC_LISTEN", "0.0.0.0:6000"),
+        ("DFE_ARCHIVER_GRPC__ALLOW_INSECURE_TRANSPORT", "true"),
+        ("DFE_ARCHIVER_DLQ_ENABLED", "false"),
+    ];
+    let bus: &[(&str, &str)] = &[
+        ("DFE_ARCHIVER_KAFKA_BROKERS", "broker:9092"),
+        ("DFE_ARCHIVER_DLQ_TOPIC", "dfe_archiver_dlq"),
+        ("DFE_ARCHIVER_DLQ_MODE", "kafka_only"),
+    ];
+    for vars in [grpc_only, bus] {
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_dfe-archiver"))
+            .arg("config-check")
+            .current_dir(work.path())
+            .env("HOME", work.path())
+            .env_remove("DFE_ARCHIVER_CONFIG")
+            .envs(vars.iter().copied())
+            .output()
+            .expect("the binary runs");
+        let printed = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{vars:?}:\n{printed}");
+    }
+}
+
 /// The `.env` the binary reads is the working directory's, only when no config
 /// file is named.
 ///
