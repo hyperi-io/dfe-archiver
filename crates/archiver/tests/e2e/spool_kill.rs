@@ -262,11 +262,13 @@ impl Deployment {
         }
     }
 
-    /// Push one block from one sender until it is answered.
-    async fn push_one(&mut self, sender: &GrpcTransport) {
+    /// Push `count` records at once from one sender until they are answered.
+    /// Only one alone is sure to be one spool entry, as a receive takes whatever
+    /// records have come so far.
+    async fn push_one(&mut self, sender: &GrpcTransport, count: u64) {
         let mut answered = Vec::new();
         while answered.is_empty() {
-            answered = push_block(sender, &self.next).await;
+            answered = push_block(sender, &self.next, count).await;
         }
         self.answered.extend(answered);
     }
@@ -372,7 +374,7 @@ async fn push_until(stop: &AtomicBool, next: &AtomicU64, endpoint: String) -> Ve
     let sender = sender(endpoint).await;
     let mut answered = Vec::new();
     while !stop.load(Ordering::Relaxed) {
-        answered.extend(push_block(&sender, next).await);
+        answered.extend(push_block(&sender, next, PUSH_RECORDS).await);
     }
     answered
 }
@@ -386,11 +388,11 @@ async fn sender(endpoint: String) -> GrpcTransport {
     .expect("sender")
 }
 
-/// Push one block of new records. Returns their ids once it is answered `Ok`,
-/// and none after a short wait when it is not.
-async fn push_block(sender: &GrpcTransport, next: &AtomicU64) -> Vec<u64> {
-    let first = next.fetch_add(PUSH_RECORDS, Ordering::Relaxed);
-    let ids = first..first + PUSH_RECORDS;
+/// Push one block of `count` new records. Returns their ids once it is answered
+/// `Ok`, and none after a short wait when it is not.
+async fn push_block(sender: &GrpcTransport, next: &AtomicU64, count: u64) -> Vec<u64> {
+    let first = next.fetch_add(count, Ordering::Relaxed);
+    let ids = first..first + count;
     let block: Vec<Record> = ids.clone().map(record).collect();
     let pushed = tokio::time::timeout(Duration::from_secs(5), sender.send_batch(&block));
     if matches!(pushed.await, Ok(SendResult::Ok)) {
@@ -602,7 +604,7 @@ async fn an_answered_push_is_already_synced() {
     let segment = volume.path().join("intake").join("0.q");
     let mut size = 0;
     for push in 1..=20 {
-        deployment.push_one(&sender).await;
+        deployment.push_one(&sender, PUSH_RECORDS).await;
         assert_eq!(unsynced_pages(&segment), Some(0), "push {push}");
         let grown = std::fs::metadata(&segment).expect("the segment").len();
         assert!(grown > size, "push {push} is not in the segment");
@@ -790,9 +792,9 @@ async fn a_damaged_block_waits_for_room_to_be_set_aside() {
     deployment.config.buffer.min_free_spool_bytes = Some(1);
     let roll = std::mem::replace(&mut deployment.config.archive.roll_interval_secs, NO_ROLL);
     let process = deployment.start().await;
-    // One push on its own is one block, so these are the front block's records.
+    // One record on its own is the front block's only one.
     let sender = sender(deployment.endpoint()).await;
-    deployment.push_one(&sender).await;
+    deployment.push_one(&sender, 1).await;
     let first = deployment.answered.clone();
     deployment.push(2000).await;
     process.kill();
@@ -885,12 +887,15 @@ async fn a_damaged_length_costs_only_its_segment_through_a_restart() {
     while bytes(&segment) < 2 * MIB {
         deployment.push(1000).await;
     }
-    // A block at a time to its end, to know which one opens the next segment.
     let sender = sender(deployment.endpoint()).await;
+    while bytes(&segment) < 4 * MIB - 64 * 1024 {
+        deployment.push_one(&sender, PUSH_RECORDS).await;
+    }
+    // A record at a time to its end, to know which one opens the next segment.
     let mut first = BTreeSet::new();
     while bytes(&intake.join("1.q")) == 0 {
         first.clone_from(&deployment.answered);
-        deployment.push_one(&sender).await;
+        deployment.push_one(&sender, 1).await;
     }
     deployment.push(5000).await;
     process.kill();
