@@ -20,10 +20,12 @@
 //! - `PGO_DRIVER_RPS` (default 5000) -- messages per second
 //! - `PGO_DRIVER_BATCH_LINGER_MS` (default 10) -- librdkafka batching
 //! - `PGO_DRIVER_ORG_CARDINALITY` (default 32) -- distinct routing keys
+//! - `PGO_DRIVER_METRICS_ADDR` (default `127.0.0.1:9091`) -- the archiver's metrics listener
+//! - `PGO_DRIVER_SETTLE_SECS` (default 300) -- longest wait for the archiver to file every record
 //!
 //! Exit codes:
-//! - 0: workload completed for full duration
-//! - 1: fatal setup error (broker unreachable, producer init)
+//! - 0: the archiver filed as many records as were sent
+//! - 1: the producer could not start, or the archiver filed a different count
 
 #![allow(clippy::expect_used)] // workload driver, not library code
 
@@ -34,6 +36,8 @@ use std::time::{Duration, Instant};
 
 use rdkafka::ClientConfig;
 use rdkafka::producer::{FutureProducer, FutureRecord, Producer};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
 use tokio::task::JoinSet;
 use tokio::time::{MissedTickBehavior, interval};
 
@@ -121,7 +125,74 @@ async fn main() {
     }
 
     stats.report();
-    println!("pgo-driver: complete");
+
+    let sent = stats.sent.load(Ordering::Relaxed);
+    let limit = Duration::from_secs(cfg.settle_secs);
+    let outcome = match settle(&cfg.metrics_addr, sent, limit).await {
+        Ok(archived) => verdict(sent, archived),
+        Err(e) => Err(format!("reading the archiver's metrics: {e}")),
+    };
+    if let Err(e) = outcome {
+        eprintln!("pgo-driver: {e}");
+        std::process::exit(1);
+    }
+    println!("pgo-driver: complete, {sent} records archived");
+}
+
+// ===========================================================================
+// What arrived
+// ===========================================================================
+
+fn verdict(sent: u64, archived: u64) -> Result<(), String> {
+    // A record may be archived twice.
+    if sent > 0 && archived >= sent {
+        return Ok(());
+    }
+    Err(format!(
+        "sent {sent} records and the archiver archived {archived}"
+    ))
+}
+
+/// The archiver's count of records in confirmed files, from its exposition.
+fn archived_in(exposition: &str) -> u64 {
+    exposition
+        .lines()
+        .filter_map(|line| {
+            let (series, value) = line.rsplit_once(' ')?;
+            let name = series.split('{').next()?;
+            (name == "messages_archived_total").then(|| value.parse::<u64>().ok())?
+        })
+        .sum()
+}
+
+/// GET `/metrics` from `addr`.
+async fn scrape(addr: &str) -> std::io::Result<String> {
+    let request = async {
+        let mut stream = TcpStream::connect(addr).await?;
+        let head = format!("GET /metrics HTTP/1.0\r\nHost: {addr}\r\n\r\n");
+        stream.write_all(head.as_bytes()).await?;
+        let mut response = String::new();
+        stream.read_to_string(&mut response).await?;
+        if !response.starts_with("HTTP/1.0 200") && !response.starts_with("HTTP/1.1 200") {
+            let status = response.lines().next().unwrap_or_default();
+            return Err(std::io::Error::other(format!("answered {status}")));
+        }
+        Ok(response)
+    };
+    tokio::time::timeout(Duration::from_secs(5), request).await?
+}
+
+/// Polls `addr` until the archiver has filed `sent` records or `limit` passes,
+/// since a file counts when it closes.
+async fn settle(addr: &str, sent: u64, limit: Duration) -> std::io::Result<u64> {
+    let deadline = Instant::now() + limit;
+    loop {
+        let archived = scrape(addr).await.map(|page| archived_in(&page));
+        if archived.as_ref().is_ok_and(|n| *n >= sent) || Instant::now() >= deadline {
+            return archived;
+        }
+        tokio::time::sleep(Duration::from_secs(2)).await;
+    }
 }
 
 // ===========================================================================
@@ -136,6 +207,8 @@ struct Config {
     rps: u32,
     batch_linger_ms: u32,
     org_cardinality: u32,
+    metrics_addr: String,
+    settle_secs: u64,
 }
 
 impl Config {
@@ -147,6 +220,8 @@ impl Config {
             rps: env_u32("PGO_DRIVER_RPS", 5000),
             batch_linger_ms: env_u32("PGO_DRIVER_BATCH_LINGER_MS", 10),
             org_cardinality: env_u32("PGO_DRIVER_ORG_CARDINALITY", 32),
+            metrics_addr: env_str("PGO_DRIVER_METRICS_ADDR", "127.0.0.1:9091"),
+            settle_secs: env_u64("PGO_DRIVER_SETTLE_SECS", 300),
         }
     }
 }
@@ -338,4 +413,25 @@ fn large_payloads(org_cardinality: u32) -> Vec<Vec<u8>> {
         out.push(buf);
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{archived_in, verdict};
+
+    #[test]
+    fn the_workload_fails_unless_the_archiver_filed_every_record_sent() {
+        let exposition = "# TYPE messages_archived_total counter\n\
+            messages_archived_total 7\n\
+            archiver_messages_written_total 9\n";
+        assert_eq!(archived_in(exposition), 7);
+
+        for (sent, archived, passes) in [(7, 7, true), (7, 6, false), (7, 8, true), (0, 0, false)] {
+            assert_eq!(
+                verdict(sent, archived).is_ok(),
+                passes,
+                "{sent} sent, {archived} archived"
+            );
+        }
+    }
 }

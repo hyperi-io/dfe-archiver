@@ -105,4 +105,4 @@ The deployment contract's ScaledObject scales on CPU alone and declares no raw K
 
 `buffer_depth` is the largest of three counts, each over [its cap](delivery.md#holding-costs-memory): the records whose offsets this pod holds, the staged bytes and the waiting uploads. Any one of them pauses intake. It gives all 30 points at `self_regulation.pause_above` of a cap, 0.8 by default. On `grpc` with the intake spool off, or with `kafka.acknowledgements.enabled: false`, the pod holds no offsets. A `file://` destination stages and uploads nothing.
 
-`memory` is the guard's pressure ratio. An open sink circuit zeroes the composite. scalo's memory gate (`scaling.memory_gate_threshold`) sets the composite to 100, and reads the memory guard only with `scaling.runtime_feed: true`, which is off by default.
+`memory` is the guard's pressure ratio. An open sink circuit zeroes the composite. scalo's memory gate (`scaling.memory_gate_threshold`) sets the composite to 100 once the guard holds that share of its limit.

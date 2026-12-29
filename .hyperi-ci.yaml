@@ -39,7 +39,7 @@ test:
     tier: all
     features:
       - "default"
-      - "jemalloc"
+      - "jemalloc,pgo-driver"
 
 build:
   enabled: true

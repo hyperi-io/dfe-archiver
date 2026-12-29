@@ -94,7 +94,7 @@ The store SDKs read the `AWS_*`, `GOOGLE_*` and `AZURE_*` variables ([storage.md
 
 ## scalo runtime variables
 
-For the metrics listener `--metrics-addr` wins over `METRICS_ADDR`, and both win over `DFE_ARCHIVER_METRICS__ADDRESS` and `metrics.address`. The memory gate reads the memory guard only with `DFE_ARCHIVER_SCALING__RUNTIME_FEED=true`, and does nothing otherwise.
+For the metrics listener `--metrics-addr` wins over `METRICS_ADDR`, and both win over `DFE_ARCHIVER_METRICS__ADDRESS` and `metrics.address`. The memory gate reads the memory guard about once a second, whatever `DFE_ARCHIVER_SCALING__RUNTIME_FEED` says.
 
 | Variable | Sets | Default |
 |---|---|---|
