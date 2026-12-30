@@ -233,6 +233,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "backon"
+version = "1.7.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "bb749c29d5eec277b9d87fa91883d43b3c11057adf8c4c6e1a257943ecbcdf9b"
+dependencies = [
+ "fastrand",
+ "gloo-timers",
+ "tokio",
+]
+
+[[package]]
 name = "base64"
 version = "0.22.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -967,6 +978,18 @@ dependencies = [
  "libc",
  "r-efi 7.2.0",
  "rand_core 0.10.1",
+ "wasm-bindgen",
+]
+
+[[package]]
+name = "gloo-timers"
+version = "0.4.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a4460540da666acdb5722b2a62ac47d18f627fcfc0c728d04dc7226b3f6d40a7"
+dependencies = [
+ "futures-channel",
+ "futures-core",
+ "js-sys",
  "wasm-bindgen",
 ]
 
@@ -2823,6 +2846,8 @@ dependencies = [
  "rustls",
  "rustls-pki-types",
  "rustls-platform-verifier",
+ "serde",
+ "serde_json",
  "sync_wrapper",
  "tokio",
  "tokio-rustls",
@@ -3039,6 +3064,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "94a762e0d877991e5943311765ffe4308d0c0d9a30d11bafe1b6009bade969b7"
 dependencies = [
  "arc-swap",
+ "backon",
  "base64 0.23.1",
  "bytes",
  "crc32c",
@@ -3053,6 +3079,7 @@ dependencies = [
  "governor",
  "grippo",
  "http",
+ "httpdate",
  "hyper-rustls",
  "hyper-util",
  "jiff",
@@ -3075,6 +3102,7 @@ dependencies = [
  "prost-build",
  "prost-types",
  "rdkafka",
+ "reqwest",
  "rmpv",
  "rustix",
  "rustls",
