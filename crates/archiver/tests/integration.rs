@@ -18,6 +18,8 @@
 #[path = "common/mod.rs"]
 mod common;
 
+#[path = "integration/allocator.rs"]
+mod allocator;
 #[path = "integration/archive.rs"]
 mod archive;
 #[path = "integration/archive_objects.rs"]
