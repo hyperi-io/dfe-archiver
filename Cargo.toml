@@ -108,7 +108,7 @@ futures = ">=0.3.34, <0.4"
 dotenvy = ">=0.15.7, <0.16"
 
 # The -ctl half gives scalo's memory guard its live heap bytes.
-tikv-jemallocator = ">=0.8.0, <0.9"
+tikv-jemallocator = { version = ">=0.8.0, <0.9", features = ["background_threads"] }
 tikv-jemalloc-ctl = { version = ">=0.8.0, <0.9", features = ["stats"] }
 
 tempfile = ">=3.27, <4"
