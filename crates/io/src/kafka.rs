@@ -57,7 +57,7 @@ impl TransportAdapter {
             "Creating Kafka transport via scalo"
         );
 
-        let hs_config = convert_config(config);
+        let hs_config = consumer_config(config);
         let transport = KafkaTransport::receiver(&hs_config)
             .await
             .map_err(|e| Error::transport_with("transport creation failed", e))?
@@ -232,6 +232,30 @@ pub fn is_state_topic(topic: &str) -> bool {
         .is_some_and(|rest| rest.ends_with(STATE_TOPIC_SUFFIX))
 }
 
+/// The most one fetch asks for. A larger record still arrives.
+const FETCH_BYTES: i32 = 1_048_576;
+const MESSAGE_MAX: &str = "message.max.bytes";
+
+/// [`convert_config`], set to fetch from Kafka in small blocks.
+fn consumer_config(config: &KafkaConfig) -> scalo::transport::KafkaConfig {
+    let mut consumer = convert_config(config);
+    consumer.sizing.consumer.fetch_max_bytes = Some(FETCH_BYTES);
+    consumer.sizing.consumer_librdkafka.extend(
+        [
+            ("queued.max.messages.kbytes", "16384".to_string()),
+            ("fetch.queue.backoff.ms", "50".to_string()),
+        ]
+        .map(|(key, value)| (key.to_string(), value)),
+    );
+    // librdkafka refuses a client whose `message.max.bytes` is over its `fetch.max.bytes`.
+    let fetch = config.librdkafka_overrides.get("fetch.max.bytes");
+    consumer.librdkafka_overrides.insert(
+        MESSAGE_MAX.to_string(),
+        fetch.cloned().unwrap_or_else(|| FETCH_BYTES.to_string()),
+    );
+    consumer
+}
+
 /// Convert local config to the scalo transport config.
 ///
 /// Public because the DLQ producer rides the SAME conversion as the consumer
@@ -294,9 +318,9 @@ mod tests {
     use dfe_archiver_core::config::KafkaConfig;
     use rdkafka::ClientContext;
     use rdkafka::statistics::{Partition, Statistics, Topic};
-    use scalo::transport::kafka::{StatsContext, total_consumer_lag};
+    use scalo::transport::kafka::{KafkaTransport, StatsContext, total_consumer_lag};
 
-    use super::convert_config;
+    use super::{MESSAGE_MAX, consumer_config, convert_config};
 
     fn overrides(pairs: &[(&str, &str)]) -> HashMap<String, String> {
         pairs
@@ -326,6 +350,74 @@ mod tests {
                 ("statistics.interval.ms", "5000"),
             ])
         );
+    }
+
+    /// The fetch settings the consumer runs with, and a client librdkafka builds from them.
+    #[tokio::test]
+    async fn the_consumer_fetches_in_small_blocks_unless_an_override_says_otherwise() {
+        const KEYS: [&str; 4] = [
+            "fetch.max.bytes",
+            MESSAGE_MAX,
+            "queued.max.messages.kbytes",
+            "fetch.queue.backoff.ms",
+        ];
+        // The operator's overrides, and the value of each key.
+        type Case = (&'static [(&'static str, &'static str)], [&'static str; 4]);
+        let cases: [Case; 9] = [
+            (&[], ["1048576", "1048576", "16384", "50"]),
+            (
+                &[("fetch.max.bytes", "2097152")],
+                ["2097152", "2097152", "16384", "50"],
+            ),
+            (
+                &[("fetch.max.bytes", "262144")],
+                ["262144", "262144", "16384", "50"],
+            ),
+            (
+                &[("message.max.bytes", "8388608")],
+                ["1048576", "1048576", "16384", "50"],
+            ),
+            (
+                &[
+                    ("fetch.max.bytes", "8388608"),
+                    ("message.max.bytes", "4194304"),
+                ],
+                ["8388608", "8388608", "16384", "50"],
+            ),
+            (
+                &[
+                    ("fetch.max.bytes", "262144"),
+                    ("message.max.bytes", "8388608"),
+                ],
+                ["262144", "262144", "16384", "50"],
+            ),
+            (
+                &[("fetch.max.bytes", "0x40000")],
+                ["0x40000", "0x40000", "16384", "50"],
+            ),
+            (
+                &[("queued.max.messages.kbytes", "2048")],
+                ["1048576", "1048576", "2048", "50"],
+            ),
+            (
+                &[("fetch.queue.backoff.ms", "1000")],
+                ["1048576", "1048576", "16384", "1000"],
+            ),
+        ];
+        for (own, want) in cases {
+            let consumer = consumer_config(&KafkaConfig {
+                brokers: vec!["127.0.0.1:1".into()],
+                topics: vec!["events_land".into()],
+                librdkafka_overrides: overrides(own),
+                ..KafkaConfig::default()
+            });
+            let mut runs = consumer.sizing.resolved_consumer_map();
+            runs.extend(consumer.librdkafka_overrides.clone());
+            let runs = KEYS.map(|key| runs.get(key).map_or("", String::as_str));
+            assert_eq!(runs, want, "{own:?}");
+            let built = KafkaTransport::receiver(&consumer).await;
+            assert!(built.is_ok(), "{own:?}: {:?}", built.err());
+        }
     }
 
     /// `kafka.tls` is scalo's client section, handed to the transport whole.
