@@ -311,7 +311,7 @@
           }
         },
         "librdkafka_overrides": {
-          "description": "Raw librdkafka properties for the consumer and the DLQ producer,\nwinning over every setting scalo derives. `message.max.bytes` here sets\nthe DLQ producer's record ceiling, and a dead letter over it is screened\nout before the write. `statistics.interval.ms` stays 5000 unless this\nmap names it.",
+          "description": "Raw librdkafka properties for the consumer and the DLQ producer,\nwinning over every setting scalo derives. `message.max.bytes` here is\nthe DLQ producer's record ceiling alone, and a dead letter over it is\nscreened out before the write. The consumer's always equals its\n`fetch.max.bytes`. `statistics.interval.ms` stays 5000 unless this map\nnames it.",
           "type": "object",
           "additionalProperties": {
             "type": "string"

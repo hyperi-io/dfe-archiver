@@ -313,10 +313,11 @@ $defs:
       librdkafka_overrides:
         description: |-
           Raw librdkafka properties for the consumer and the DLQ producer,
-          winning over every setting scalo derives. `message.max.bytes` here sets
-          the DLQ producer's record ceiling, and a dead letter over it is screened
-          out before the write. `statistics.interval.ms` stays 5000 unless this
-          map names it.
+          winning over every setting scalo derives. `message.max.bytes` here is
+          the DLQ producer's record ceiling alone, and a dead letter over it is
+          screened out before the write. The consumer's always equals its
+          `fetch.max.bytes`. `statistics.interval.ms` stays 5000 unless this map
+          names it.
         type: object
         additionalProperties:
           type: string
